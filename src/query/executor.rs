@@ -275,9 +275,12 @@ impl QueryExecutor {
         
         // Check if we're in a failed transaction
         if session.get_transaction_status().await == TransactionStatus::InFailedTransaction {
-            // Only ROLLBACK is allowed in a failed transaction
+            // Only transaction-ending statements are allowed in a failed transaction
             use crate::query::{QueryTypeDetector, QueryType};
-            if !matches!(QueryTypeDetector::detect_query_type(query), QueryType::Rollback) {
+            if !matches!(
+                QueryTypeDetector::detect_query_type(query),
+                QueryType::Rollback | QueryType::Commit
+            ) {
                 return Err(PgSqliteError::Protocol(
                     "current transaction is aborted, commands ignored until end of transaction block".to_string()
                 ));
@@ -2329,8 +2332,11 @@ impl QueryExecutor {
         // Check if we're in a failed transaction
         let current_status = session.get_transaction_status().await;
         if current_status == TransactionStatus::InFailedTransaction {
-            // Only ROLLBACK is allowed in a failed transaction
-            if !matches!(QueryTypeDetector::detect_query_type(query), QueryType::Rollback) {
+            // COMMIT of an aborted transaction rolls it back, like ROLLBACK.
+            if !matches!(
+                QueryTypeDetector::detect_query_type(query),
+                QueryType::Rollback | QueryType::Commit
+            ) {
                 return Err(PgSqliteError::Protocol(
                     "current transaction is aborted, commands ignored until end of transaction block".to_string()
                 ));
@@ -2369,20 +2375,20 @@ impl QueryExecutor {
                 }
             }
             QueryType::Commit => {
-                // Can't commit a failed transaction
-                if current_status == TransactionStatus::InFailedTransaction {
-                    return Err(PgSqliteError::Protocol(
-                        "current transaction is aborted, commands ignored until end of transaction block".to_string()
-                    ));
-                }
-                tracing::debug!("Executing COMMIT command");
-                db.commit_with_session(&session.id).await?;
-                tracing::debug!("COMMIT executed successfully");
-                
-                // Update transaction status to Idle
+                let tag = if current_status == TransactionStatus::InFailedTransaction {
+                    tracing::debug!("Rolling back failed transaction on COMMIT");
+                    db.rollback_with_session(&session.id)
+                        .await
+                        .map_err(|e| PgSqliteError::Protocol(e.to_string()))?;
+                    "ROLLBACK"
+                } else {
+                    tracing::debug!("Executing COMMIT command");
+                    db.commit_with_session(&session.id).await?;
+                    "COMMIT"
+                };
+
                 *session.transaction_status.write().await = TransactionStatus::Idle;
-                tracing::debug!("Transaction status updated to Idle");
-                framed.send(BackendMessage::CommandComplete { tag: "COMMIT".to_string() }).await
+                framed.send(BackendMessage::CommandComplete { tag: tag.to_string() }).await
                     .map_err(PgSqliteError::Io)?;
             }
             QueryType::Rollback => {

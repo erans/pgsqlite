@@ -519,11 +519,8 @@ where
             match &__v29e_msg {
                 FrontendMessage::Sync => {
                     __v29e_error_state = false;
-                    // Implicit rollback on Sync: clear any failed-transaction state.
-                    let cur = *session.transaction_status.read().await;
-                    if cur == TransactionStatus::InFailedTransaction {
-                        session.set_transaction_status(TransactionStatus::Idle).await;
-                    }
+                    // Sync only reports the transaction status. A failed
+                    // transaction stays failed until ROLLBACK/COMMIT completes it.
                     framed
                         .send(BackendMessage::ReadyForQuery {
                             status: *session.transaction_status.read().await,
@@ -531,13 +528,6 @@ where
                         .await?;
                     framed.flush().await?;
                     continue;
-                }
-                // A simple Query reply is self-contained (it always ends with its
-                // own ReadyForQuery), so accepting it cannot desynchronise the
-                // stream. Being lenient here avoids hanging a client that skips
-                // Sync after a failed extended sequence.
-                FrontendMessage::Query(_) => {
-                    __v29e_error_state = false;
                 }
                 FrontendMessage::Terminate => {
                     __v29e_error_state = false;
@@ -785,17 +775,8 @@ where
                 }
             }
             FrontendMessage::Sync => {
-                // PostgreSQL implicitly rolls back a FAILED transaction on Sync.
-                // Reset to Idle so a later query is not rejected with
-                // "current transaction is aborted" (which pgjdbc surfaces as
-                // "unexpected message from server"). An explicit transaction
-                // (InTransaction) must survive Sync, so only InFailedTransaction
-                // is cleared here.
-                let cur = *session.transaction_status.read().await;
-                if cur == TransactionStatus::InFailedTransaction {
-                    session.set_transaction_status(TransactionStatus::Idle).await;
-                }
-                // Send ReadyForQuery to indicate we're ready for more commands
+                // Sync only reports the current transaction status. A failed
+                // transaction stays failed until ROLLBACK/COMMIT completes it.
                 framed
                     .send(BackendMessage::ReadyForQuery {
                         status: *session.transaction_status.read().await,
