@@ -69,7 +69,6 @@ SELECT json_build_object('age', 30) AS number_value;
 SELECT json_build_object('active', true) AS bool_value;
 SELECT json_build_object('data', NULL) AS null_value;
 SELECT json_build_object('id', 1, 'name', 'John') AS multi_pair_object;
-SELECT jsonb_build_object('id', 1, 'name', 'John') AS jsonb_object;
 SELECT json_build_object() AS empty_object;
 SELECT json_build_object('a"b', 1) AS escaped_key_object;
 

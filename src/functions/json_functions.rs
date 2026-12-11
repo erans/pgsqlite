@@ -13,18 +13,20 @@ fn value_ref_to_json(value: ValueRef<'_>) -> String {
 }
 
 /// Render a SQLite value as a JSON object key string (escaped by the caller).
-fn value_ref_to_key(value: ValueRef<'_>) -> String {
+fn value_ref_to_key(value: ValueRef<'_>) -> Result<String> {
     match value {
-        ValueRef::Null => "null".to_string(),
-        ValueRef::Integer(i) => i.to_string(),
-        ValueRef::Real(f) => f.to_string(),
-        ValueRef::Text(s) => String::from_utf8_lossy(s).into_owned(),
-        ValueRef::Blob(b) => format!("\\x{}", hex::encode(b)),
+        ValueRef::Null => Err(rusqlite::Error::UserFunctionError(
+            "null value not allowed for object key".into(),
+        )),
+        ValueRef::Integer(i) => Ok(i.to_string()),
+        ValueRef::Real(f) => Ok(f.to_string()),
+        ValueRef::Text(s) => Ok(String::from_utf8_lossy(s).into_owned()),
+        ValueRef::Blob(b) => Ok(format!("\\x{}", hex::encode(b))),
     }
 }
 
-/// Shared by `json_build_object` and `jsonb_build_object`; emits pairs in
-/// argument order, preserving duplicate keys.
+/// Build a JSON object, emitting pairs in argument order and preserving
+/// duplicate keys (PostgreSQL json semantics).
 fn json_build_object_impl(ctx: &rusqlite::functions::Context<'_>) -> Result<String> {
     let len = ctx.len();
     if !len.is_multiple_of(2) {
@@ -39,7 +41,7 @@ fn json_build_object_impl(ctx: &rusqlite::functions::Context<'_>) -> Result<Stri
         if i > 0 {
             out.push_str(", ");
         }
-        let key = value_ref_to_key(ctx.get_raw(i));
+        let key = value_ref_to_key(ctx.get_raw(i))?;
         out.push_str(&serde_json::to_string(&key).unwrap());
         out.push_str(": ");
         out.push_str(&value_ref_to_json(ctx.get_raw(i + 1)));
@@ -177,16 +179,8 @@ pub fn register_json_functions(conn: &Connection) -> Result<()> {
     )?;
     
     // json_build_object(variadic "any") - Build JSON object from key-value pairs
-    // jsonb_build_object is registered as an alias.
     conn.create_scalar_function(
         "json_build_object",
-        -1,
-        FunctionFlags::SQLITE_UTF8,
-        json_build_object_impl,
-    )?;
-
-    conn.create_scalar_function(
-        "jsonb_build_object",
         -1,
         FunctionFlags::SQLITE_UTF8,
         json_build_object_impl,
@@ -1726,6 +1720,38 @@ mod tests {
     }
     
     #[test]
+    fn test_jsonb_build_object_is_not_registered() {
+        let conn = Connection::open_in_memory().unwrap();
+        register_json_functions(&conn).unwrap();
+
+        // jsonb has different key ordering and duplicate-key semantics; do not
+        // expose it as an alias for json_build_object.
+        assert!(
+            conn.query_row::<String, _, _>(
+                "SELECT jsonb_build_object('a', 1)",
+                [],
+                |row| row.get(0)
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn test_json_build_object_rejects_null_keys() {
+        let conn = Connection::open_in_memory().unwrap();
+        register_json_functions(&conn).unwrap();
+
+        assert!(
+            conn.query_row::<String, _, _>(
+                "SELECT json_build_object(NULL, 1)",
+                [],
+                |row| row.get(0)
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn test_json_build_object() {
         let conn = Connection::open_in_memory().unwrap();
         register_json_functions(&conn).unwrap();
@@ -1794,12 +1820,6 @@ mod tests {
             .query_row("SELECT json_build_object()", [], |row| row.get(0))
             .unwrap();
         assert_eq!(empty, "{}");
-        
-        // jsonb_build_object is an alias
-        assert_eq!(
-            build(&conn, "SELECT jsonb_build_object('d', 'abc')"),
-            serde_json::json!({"d": "abc"})
-        );
         
         // Odd argument count is rejected
         assert!(

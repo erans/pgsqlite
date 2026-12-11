@@ -114,16 +114,24 @@ async fn test_json_build_object_variadic() {
         serde_json::json!({})
     );
 
-    // jsonb_build_object is an alias
-    assert_eq!(
-        json_scalar(&client, "SELECT jsonb_build_object('d', 'abc')").await,
-        serde_json::json!({"d": "abc"})
-    );
-
     // Odd argument count is rejected
     assert!(
         client
             .query("SELECT json_build_object('k')", &[])
+            .await
+            .is_err()
+    );
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn test_json_build_object_rejects_null_key() {
+    let (client, server_handle) = start_test_server().await;
+
+    assert!(
+        client
+            .query("SELECT json_build_object(NULL, 1)", &[])
             .await
             .is_err()
     );
