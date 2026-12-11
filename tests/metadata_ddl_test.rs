@@ -57,11 +57,11 @@ async fn create_table_if_not_exists_is_a_metadata_noop_simple_protocol() {
     let client = connect(port).await;
 
     client
-        .simple_query("CREATE TABLE t (id INT)")
+        .simple_query("CREATE TABLE ifne_simple (id INT)")
         .await
         .unwrap();
     client
-        .simple_query("CREATE TABLE IF NOT EXISTS t (id TEXT, extra TEXT)")
+        .simple_query("CREATE TABLE IF NOT EXISTS ifne_simple (id TEXT, extra TEXT)")
         .await
         .unwrap();
 
@@ -70,7 +70,7 @@ async fn create_table_if_not_exists_is_a_metadata_noop_simple_protocol() {
     let _ = server.await;
 
     assert_eq!(
-        metadata_columns(&db_path, "t"),
+        metadata_columns(&db_path, "ifne_simple"),
         vec![("id".to_string(), "INT".to_string())]
     );
     assert!(
@@ -87,11 +87,14 @@ async fn create_table_if_not_exists_is_a_metadata_noop_extended_protocol() {
     let client = connect(port).await;
 
     client
-        .execute("CREATE TABLE t (id INT)", &[])
+        .execute("CREATE TABLE ifne_extended (id INT)", &[])
         .await
         .unwrap();
     client
-        .execute("CREATE TABLE IF NOT EXISTS t (id TEXT, extra TEXT)", &[])
+        .execute(
+            "CREATE TABLE IF NOT EXISTS ifne_extended (id TEXT, extra TEXT)",
+            &[],
+        )
         .await
         .unwrap();
 
@@ -100,7 +103,7 @@ async fn create_table_if_not_exists_is_a_metadata_noop_extended_protocol() {
     let _ = server.await;
 
     assert_eq!(
-        metadata_columns(&db_path, "t"),
+        metadata_columns(&db_path, "ifne_extended"),
         vec![("id".to_string(), "INT".to_string())]
     );
     assert!(
@@ -117,28 +120,28 @@ async fn alter_column_add_and_rename_keep_numeric_constraints() {
     let client = connect(port).await;
 
     client
-        .simple_query("CREATE TABLE t (id INT PRIMARY KEY)")
+        .simple_query("CREATE TABLE numeric_meta (id INT PRIMARY KEY)")
         .await
         .unwrap();
     client
-        .simple_query("ALTER TABLE t ADD COLUMN amount NUMERIC(5,2)")
+        .simple_query("ALTER TABLE numeric_meta ADD COLUMN amount NUMERIC(5,2)")
         .await
         .unwrap();
     assert!(
         client
-            .simple_query("INSERT INTO t (id, amount) VALUES (1, 1234.56)")
+            .simple_query("INSERT INTO numeric_meta (id, amount) VALUES (1, 1234.56)")
             .await
             .is_err(),
         "ADD COLUMN must record numeric precision"
     );
 
     client
-        .simple_query("ALTER TABLE t RENAME COLUMN amount TO total")
+        .simple_query("ALTER TABLE numeric_meta RENAME COLUMN amount TO total")
         .await
         .unwrap();
     assert!(
         client
-            .simple_query("INSERT INTO t (id, total) VALUES (2, 1234.56)")
+            .simple_query("INSERT INTO numeric_meta (id, total) VALUES (2, 1234.56)")
             .await
             .is_err(),
         "RENAME COLUMN must move numeric precision to the new name"
@@ -157,23 +160,23 @@ async fn alter_column_updates_string_and_array_metadata() {
     let client = connect(port).await;
 
     client
-        .simple_query("CREATE TABLE t (id INT PRIMARY KEY, name VARCHAR(3), tags TEXT[])")
+        .simple_query("CREATE TABLE types_meta (id INT PRIMARY KEY, name VARCHAR(3), tags TEXT[])")
         .await
         .unwrap();
     client
-        .simple_query("ALTER TABLE t RENAME COLUMN name TO title")
+        .simple_query("ALTER TABLE types_meta RENAME COLUMN name TO title")
         .await
         .unwrap();
     client
-        .simple_query("ALTER TABLE t RENAME COLUMN tags TO labels")
+        .simple_query("ALTER TABLE types_meta RENAME COLUMN tags TO labels")
         .await
         .unwrap();
     client
-        .simple_query("ALTER TABLE t ADD COLUMN code VARCHAR(4)")
+        .simple_query("ALTER TABLE types_meta ADD COLUMN code VARCHAR(4)")
         .await
         .unwrap();
     client
-        .simple_query("ALTER TABLE t ADD COLUMN nums INTEGER[]")
+        .simple_query("ALTER TABLE types_meta ADD COLUMN nums INTEGER[]")
         .await
         .unwrap();
 
@@ -183,7 +186,7 @@ async fn alter_column_updates_string_and_array_metadata() {
 
     let conn = rusqlite::Connection::open(&db_path).unwrap();
     let string_columns: Vec<String> = conn
-        .prepare("SELECT column_name FROM __pgsqlite_string_constraints WHERE table_name = 't' ORDER BY column_name")
+        .prepare("SELECT column_name FROM __pgsqlite_string_constraints WHERE table_name = 'types_meta' ORDER BY column_name")
         .unwrap()
         .query_map([], |row| row.get(0))
         .unwrap()
@@ -195,7 +198,7 @@ async fn alter_column_updates_string_and_array_metadata() {
     );
 
     let array_columns: Vec<String> = conn
-        .prepare("SELECT column_name FROM __pgsqlite_array_types WHERE table_name = 't' ORDER BY column_name")
+        .prepare("SELECT column_name FROM __pgsqlite_array_types WHERE table_name = 'types_meta' ORDER BY column_name")
         .unwrap()
         .query_map([], |row| row.get(0))
         .unwrap()
@@ -221,33 +224,33 @@ async fn alter_column_add_rename_drop_enum_keeps_triggers_in_sync() {
         .await
         .unwrap();
     client
-        .simple_query("CREATE TABLE t (id INT PRIMARY KEY)")
+        .simple_query("CREATE TABLE enum_meta (id INT PRIMARY KEY)")
         .await
         .unwrap();
     client
-        .simple_query("ALTER TABLE t ADD COLUMN m mood")
+        .simple_query("ALTER TABLE enum_meta ADD COLUMN m mood")
         .await
         .unwrap();
     assert!(
         client
-            .simple_query("INSERT INTO t (id, m) VALUES (1, 'angry')")
+            .simple_query("INSERT INTO enum_meta (id, m) VALUES (1, 'angry')")
             .await
             .is_err()
     );
 
     client
-        .simple_query("ALTER TABLE t RENAME COLUMN m TO feeling")
+        .simple_query("ALTER TABLE enum_meta RENAME COLUMN m TO feeling")
         .await
         .unwrap();
     assert!(
         client
-            .simple_query("INSERT INTO t (id, feeling) VALUES (2, 'angry')")
+            .simple_query("INSERT INTO enum_meta (id, feeling) VALUES (2, 'angry')")
             .await
             .is_err()
     );
 
     client
-        .simple_query("ALTER TABLE t DROP COLUMN feeling")
+        .simple_query("ALTER TABLE enum_meta DROP COLUMN feeling")
         .await
         .unwrap();
 
@@ -258,7 +261,7 @@ async fn alter_column_add_rename_drop_enum_keeps_triggers_in_sync() {
     let conn = rusqlite::Connection::open(&db_path).unwrap();
     let trigger_count: i64 = conn
         .query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 't'",
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'enum_meta'",
             [],
             |row| row.get(0),
         )
@@ -266,7 +269,7 @@ async fn alter_column_add_rename_drop_enum_keeps_triggers_in_sync() {
     assert_eq!(trigger_count, 0);
     let usage_count: i64 = conn
         .query_row(
-            "SELECT COUNT(*) FROM __pgsqlite_enum_usage WHERE table_name = 't'",
+            "SELECT COUNT(*) FROM __pgsqlite_enum_usage WHERE table_name = 'enum_meta'",
             [],
             |row| row.get(0),
         )
@@ -284,11 +287,11 @@ async fn alter_column_drop_removes_numeric_constraints() {
     let client = connect(port).await;
 
     client
-        .simple_query("CREATE TABLE t (id INT PRIMARY KEY, amount NUMERIC(5,2))")
+        .simple_query("CREATE TABLE drop_meta (id INT PRIMARY KEY, amount NUMERIC(5,2))")
         .await
         .unwrap();
     client
-        .simple_query("ALTER TABLE t DROP COLUMN amount")
+        .simple_query("ALTER TABLE drop_meta DROP COLUMN amount")
         .await
         .unwrap();
 
@@ -299,7 +302,7 @@ async fn alter_column_drop_removes_numeric_constraints() {
     let conn = rusqlite::Connection::open(&db_path).unwrap();
     let count: i64 = conn
         .query_row(
-            "SELECT COUNT(*) FROM __pgsqlite_numeric_constraints WHERE table_name = 't' AND column_name = 'amount'",
+            "SELECT COUNT(*) FROM __pgsqlite_numeric_constraints WHERE table_name = 'drop_meta' AND column_name = 'amount'",
             [],
             |row| row.get(0),
         )
