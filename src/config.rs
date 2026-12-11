@@ -206,15 +206,15 @@ impl Config {
 
     /// Build the ordered list of (database_name, sqlite_path) pairs this server serves.
     ///
-    /// - `--in-memory`: single in-memory database.
+    /// - `--in-memory`: single in-memory database named `main`.
     /// - `--databases a=/x/a.sdb,b=/y/b.sdb`: multi-database mode; each entry may
     ///   also be a bare path (name derived from the file stem).
-    /// - otherwise: single `--database` path, name derived from the file stem
-    ///   (kept loose for backward compatibility — single-db mode does not validate
-    ///   the StartupMessage database name).
+    /// - otherwise: single `--database` path, still named `main` for backward
+    ///   compatibility (single-db mode does not validate the StartupMessage
+    ///   database name).
     pub fn database_registry(&self) -> Vec<(String, String)> {
         if self.in_memory {
-            return vec![(IN_MEMORY_DB_NAME.to_string(), self.resolve_db_path())];
+            return vec![("main".to_string(), self.resolve_db_path())];
         }
         if !self.databases.is_empty() {
             self.databases
@@ -229,10 +229,7 @@ impl Config {
                 })
                 .collect()
         } else {
-            vec![(
-                Self::db_name_from_path(&self.database),
-                self.database.clone(),
-            )]
+            vec![("main".to_string(), self.database.clone())]
         }
     }
 

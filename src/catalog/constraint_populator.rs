@@ -339,6 +339,34 @@ struct DefaultInfo {
     default_expr: String,
 }
 
+/// Split the column-definition list of a CREATE TABLE statement on top-level
+/// commas, leaving commas inside type parameters such as DECIMAL(10,2) alone.
+fn column_definitions(create_sql: &str) -> Vec<&str> {
+    let Some(caps) = TABLE_REGEX.captures(create_sql) else {
+        return Vec::new();
+    };
+    let Some(columns) = caps.get(1).map(|m| m.as_str()) else {
+        return Vec::new();
+    };
+
+    let mut definitions = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    for (idx, ch) in columns.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            ',' if depth == 0 => {
+                definitions.push(&columns[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    definitions.push(&columns[start..]);
+    definitions
+}
+
 /// Parse table constraints from CREATE TABLE statement
 fn parse_table_constraints(table_name: &str, create_sql: &str) -> Vec<ConstraintInfo> {
     let mut constraints = Vec::new();
@@ -459,11 +487,26 @@ fn parse_table_constraints(table_name: &str, create_sql: &str) -> Vec<Constraint
         }
     }
 
-    // Parse inline FOREIGN KEY constraints (column REFERENCES table(column))
+    // Parse inline FOREIGN KEY constraints (column REFERENCES table(column)).
+    // Only look at column definitions, never the whole CREATE TABLE text:
+    // otherwise a table-level FOREIGN KEY (...) REFERENCES ... is mistaken for
+    // an inline one and a bogus `<column>_fkey` is added.
     info!("Checking for inline foreign keys with regex");
-    for cap in INLINE_FOREIGN_KEY_REGEX.captures_iter(create_sql) {
-        if let (Some(column_name), Some(ref_table), Some(ref_column)) =
-            (cap.get(1), cap.get(2), cap.get(3)) {
+    for definition in column_definitions(create_sql) {
+        let trimmed = definition.trim_start();
+        let upper = trimmed.to_uppercase();
+        if upper.starts_with("FOREIGN ")
+            || upper.starts_with("CONSTRAINT ")
+            || upper.starts_with("PRIMARY ")
+            || upper.starts_with("UNIQUE ")
+            || upper.starts_with("CHECK ")
+        {
+            continue;
+        }
+        if let Some(cap) = INLINE_FOREIGN_KEY_REGEX.captures(definition)
+            && let (Some(column_name), Some(ref_table), Some(ref_column)) =
+                (cap.get(1), cap.get(2), cap.get(3))
+        {
             info!("Found inline foreign key: {} REFERENCES {}({})", column_name.as_str(), ref_table.as_str(), ref_column.as_str());
             let constraint_name = format!("{}_{}_fkey", table_name, column_name.as_str());
             constraints.push(ConstraintInfo {

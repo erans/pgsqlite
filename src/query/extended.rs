@@ -536,19 +536,12 @@ impl ExtendedQueryHandler {
                cleaned_query.contains("pg_namespace") || cleaned_query.contains("pg_enum") ||
                cleaned_query.contains("pg_constraint") || cleaned_query.contains("pg_depend") ||
                cleaned_query.contains("pg_database") {
-                // v47fix: Parse 阶段即用 catalog interceptor 探测真实列数，
-                // 避免在 extended 协议下 fd_len=0，导致 Describe(Portal) 直接发
-                // NoData(0列)，客户端(dbx/DataGrip)据此把 Execute 结果按 0 列
-                // 丢弃，表列表/对象列表等节点空白。truth probe 只在
-                // Describe(Statement) 运行，而 dbx 走 Describe(Portal)，必须
-                // 让 Parse 阶段就把 field_descriptions 设为正确列数。
-                match Self::v29i_probe_catalog_columns(session, &cleaned_query).await {
-                    Some(cols) => Self::v29i_fields_from_columns(&cols),
-                    None => {
-                        info!("PARSE: catalog query probed empty, leaving 0 field_descriptions: {}", cleaned_query);
-                        Vec::new()
-                    }
-                }
+                // Leave catalog field descriptions empty at Parse. Describe will
+                // derive the real column names and types; filling them here
+                // with name-only probe data would type every catalog column
+                // as text and break binary clients (e.g. attnum, oid casts).
+                info!("PARSE: deferring catalog field descriptions to Describe: {}", cleaned_query);
+                Vec::new()
             } else {
                 // Try to get field descriptions
                 // For parameterized queries, substitute dummy values
@@ -1985,9 +1978,21 @@ impl ExtendedQueryHandler {
                 let type_oid = match lower.as_str() {
                     "attnotnull" | "atthasdef" | "attbyval" | "atthasmissing"
                     | "attisdropped" | "attislocal" | "not_null" | "has_default"
-                    | "is_not_null" | "has_def" => PgType::Bool.to_oid(),
+                    | "is_not_null" | "has_def" | "condeferrable" | "condeferred"
+                    | "convalidated" | "conislocal" => PgType::Bool.to_oid(),
                     "attidentity" | "attgenerated" | "attalign" | "attstorage"
                     | "attcompression" => PgType::Char.to_oid(),
+                    "attnum" => PgType::Int2.to_oid(),
+                    "ordinal_position" | "position_in_unique_constraint"
+                    | "character_maximum_length" | "character_octet_length"
+                    | "numeric_precision" | "numeric_precision_radix"
+                    | "numeric_scale" | "datetime_precision"
+                    | "interval_precision" | "identity_start"
+                    | "identity_increment" | "identity_maximum"
+                    | "identity_minimum" | "cardinality" | "oid" | "datdba"
+                    | "encoding" | "datconnlimit" | "datfrozenxid"
+                    | "datminmxid" | "dattablespace" => PgType::Int4.to_oid(),
+                    "count" | "count(*)" => PgType::Int8.to_oid(),
                     _ => PgType::Text.to_oid(),
                 };
                 FieldDescription {
@@ -2103,7 +2108,7 @@ impl ExtendedQueryHandler {
                     || query_text.contains("pg_database") || query_text.contains("information_schema"))
             {
                 if let Some(cols) = Self::v29i_probe_catalog_columns(session, &query_text).await {
-                    if fd_len != cols.len() {
+                    if fd_len > 0 && fd_len != cols.len() {
                         warn!(
                             "v29i truth probe: statement '{}' announced {} fields but the catalog returns {} -> realigning. query: {}",
                             name, fd_len, cols.len(), query_text

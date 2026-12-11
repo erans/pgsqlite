@@ -37,6 +37,69 @@ fn database_registry_names() -> Vec<String> {
         .unwrap_or_else(|| vec!["main".to_string()])
 }
 
+/// Replace the contents of single-quoted SQL strings with spaces so catalog
+/// fingerprints are only matched against SQL code, not user data.
+fn mask_string_literals(query: &str) -> String {
+    let mut masked = String::with_capacity(query.len());
+    let mut chars = query.chars().peekable();
+    let mut in_string = false;
+
+    while let Some(ch) = chars.next() {
+        if !in_string {
+            if ch == '\'' {
+                in_string = true;
+                masked.push(' ');
+            } else {
+                masked.push(ch);
+            }
+            continue;
+        }
+
+        if ch == '\'' {
+            if chars.peek() == Some(&'\'') {
+                masked.push(' ');
+                masked.push(' ');
+                chars.next();
+            } else {
+                in_string = false;
+                masked.push(' ');
+            }
+        } else {
+            masked.push(' ');
+        }
+    }
+
+    masked
+}
+
+fn catalog_references(lower_query: &str) -> (bool, bool) {
+    let has_catalog_tables = lower_query.contains("pg_catalog") || lower_query.contains("pg_type") ||
+        lower_query.contains("pg_namespace") || lower_query.contains("pg_range") ||
+        lower_query.contains("pg_tablespace") ||
+        lower_query.contains("pg_class") || lower_query.contains("pg_attribute") ||
+        lower_query.contains("pg_enum") ||
+        lower_query.contains("pg_description") || lower_query.contains("pg_roles") ||
+        lower_query.contains("pg_user") || lower_query.contains("pg_authid") ||
+        lower_query.contains("pg_stats") || lower_query.contains("pg_constraint") ||
+        lower_query.contains("pg_depend") || lower_query.contains("pg_sequence") ||
+        lower_query.contains("pg_trigger") || lower_query.contains("pg_settings") ||
+        lower_query.contains("pg_collation") ||
+        lower_query.contains("pg_replication_slots") ||
+        lower_query.contains("pg_shdepend") ||
+        lower_query.contains("pg_statistic") ||
+        lower_query.contains("information_schema") ||
+        lower_query.contains("pg_stat_") || lower_query.contains("pg_database") ||
+        lower_query.contains("pg_foreign_data_wrapper");
+
+    let has_system_functions = lower_query.contains("to_regtype") ||
+        lower_query.contains("pg_get_constraintdef") || lower_query.contains("pg_table_is_visible") ||
+        lower_query.contains("format_type") || lower_query.contains("pg_get_expr") ||
+        lower_query.contains("pg_get_userbyid") || lower_query.contains("pg_get_indexdef") ||
+        lower_query.contains("pg_size_pretty");
+
+    (has_catalog_tables, has_system_functions)
+}
+
 /// Intercepts and handles queries to pg_catalog tables
 pub struct CatalogInterceptor;
 
@@ -1911,8 +1974,9 @@ impl CatalogInterceptor {
 
 pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Arc<SessionState>>) -> Option<Result<DbResponse, PgSqliteError>> {
         debug!("INTERCEPT_QUERY: {}", query);
-        // Quick check to avoid parsing if not a catalog query
-        let lower_query = query.to_lowercase();
+        // Match catalog fingerprints only outside string literals: clients may
+        // store SQL text in ordinary tables (issue #106).
+        let lower_query = mask_string_literals(query).to_lowercase();
         debug!("INTERCEPT: lower_query = {}", lower_query);
         
         // Check for cache status query
@@ -1932,6 +1996,13 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
            lower_query.trim() == "select version()" {
             return None;
         }
+
+        let (has_catalog_tables, has_system_functions) = catalog_references(&lower_query);
+        if !has_catalog_tables && !has_system_functions {
+            debug!("INTERCEPT: Returning None (no catalog references outside string literals)");
+            return None;
+        }
+
         // === v38: pgjdbc DatabaseMetaData 固定模板拦截 ===
         if let Some(r) = Self::v38_jdbc_metadata(query, &db).await {
             println!("INTERCEPT: v38 jdbc-metadata handled");
@@ -1986,39 +2057,8 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
             return Some(r);
         }
 
-        // Check for catalog tables
-        let has_catalog_tables = lower_query.contains("pg_catalog") || lower_query.contains("pg_type") ||
-           lower_query.contains("pg_namespace") || lower_query.contains("pg_range") ||
-           lower_query.contains("pg_tablespace") ||
-           lower_query.contains("pg_class") || lower_query.contains("pg_attribute") ||
-           lower_query.contains("pg_enum") ||
-           lower_query.contains("pg_description") || lower_query.contains("pg_roles") ||
-           lower_query.contains("pg_user") || lower_query.contains("pg_authid") ||
-           lower_query.contains("pg_stats") || lower_query.contains("pg_constraint") ||
-           lower_query.contains("pg_depend") || lower_query.contains("pg_sequence") ||
-           lower_query.contains("pg_trigger") || lower_query.contains("pg_settings") ||
-           lower_query.contains("pg_collation") ||
-           lower_query.contains("pg_replication_slots") ||
-           lower_query.contains("pg_shdepend") ||
-           lower_query.contains("pg_statistic") ||
-           lower_query.contains("information_schema") ||
-           lower_query.contains("pg_stat_") || lower_query.contains("pg_database") ||
-           lower_query.contains("pg_foreign_data_wrapper");
-
-        // Check for system functions
-        let has_system_functions = lower_query.contains("to_regtype") ||
-           lower_query.contains("pg_get_constraintdef") || lower_query.contains("pg_table_is_visible") ||
-           lower_query.contains("format_type") || lower_query.contains("pg_get_expr") ||
-           lower_query.contains("pg_get_userbyid") || lower_query.contains("pg_get_indexdef") ||
-           lower_query.contains("pg_size_pretty");
-
         debug!("INTERCEPT: has_catalog_tables = {}, has_system_functions = {}", has_catalog_tables, has_system_functions);
 
-        if !has_catalog_tables && !has_system_functions {
-            debug!("INTERCEPT: Returning None (no catalog tables or system functions)");
-            return None;
-        }
-        
         debug!("Intercepting catalog query: {}", query);
         debug!("INTERCEPT: After debug, about to check LIMIT 0");
 
@@ -2659,13 +2699,18 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
                 };
             }
 
-            // Handle information_schema.schemata queries
-            if table_name.contains("information_schema.schemata") {
+            // Handle information_schema.schemata queries. SchemaPrefixTranslator
+            // rewrites the dotted name to the underscore form, so accept both.
+            if table_name.contains("information_schema.schemata")
+                || table_name.contains("information_schema_schemata")
+            {
                 return Some(Ok(Self::handle_information_schema_schemata_query(select, &db).await));
             }
 
             // Handle information_schema.key_column_usage queries
-            if table_name.contains("information_schema.key_column_usage") {
+            if table_name.contains("information_schema.key_column_usage")
+                || table_name.contains("information_schema_key_column_usage")
+            {
                 if let Some(ref session_state) = session {
                     return Some(Self::handle_information_schema_key_column_usage_query(select, &db, &session_state.id).await);
                 } else {
@@ -2674,7 +2719,9 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
             }
 
             // Handle information_schema.table_constraints queries
-            if table_name.contains("information_schema.table_constraints") {
+            if table_name.contains("information_schema.table_constraints")
+                || table_name.contains("information_schema_table_constraints")
+            {
                 if let Some(ref session_state) = session {
                     return Some(Self::handle_information_schema_table_constraints_query(select, &db, &session_state.id).await);
                 } else {
@@ -2683,7 +2730,9 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
             }
 
             // Handle information_schema.referential_constraints queries
-            if table_name.contains("information_schema.referential_constraints") {
+            if table_name.contains("information_schema.referential_constraints")
+                || table_name.contains("information_schema_referential_constraints")
+            {
                 if let Some(ref session_state) = session {
                     return Some(Self::handle_information_schema_referential_constraints_query_with_session(select, &db, &session_state.id).await);
                 } else {

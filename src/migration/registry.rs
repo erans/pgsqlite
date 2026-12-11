@@ -36,6 +36,7 @@ lazy_static! {
         register_v27_fix_pg_proc_types(&mut registry);
         register_v28_pg_class_full_columns(&mut registry);
         register_v29_information_schema_namespace(&mut registry);
+        register_v30_multi_database_registry(&mut registry);
 
         registry
     };
@@ -3261,9 +3262,11 @@ fn register_v29_information_schema_namespace(registry: &mut BTreeMap<u32, Migrat
         ])),
         dependencies: vec![28],
     });
+}
 
-    registry.insert(38, Migration {
-        version: 38,
+fn register_v30_multi_database_registry(registry: &mut BTreeMap<u32, Migration>) {
+    registry.insert(30, Migration {
+        version: 30,
         name: "multi_database_registry",
         description: "Add __pgsqlite_databases registry table and re-point pg_database view at it for multi-database support",
         up: MigrationAction::SqlBatch(&[
@@ -3293,6 +3296,12 @@ fn register_v29_information_schema_namespace(registry: &mut BTreeMap<u32, Migrat
             );
             "#,
             r#"
+            -- Keep the single-database view usable before main() syncs a
+            -- multi-database registry (tests and library callers use it too).
+            INSERT OR IGNORE INTO __pgsqlite_databases (oid, datname)
+            VALUES (1, 'main');
+            "#,
+            r#"
             -- Re-point pg_database at the registry table so every file can list
             -- all databases served by this process.
             DROP VIEW IF EXISTS pg_database;
@@ -3300,7 +3309,7 @@ fn register_v29_information_schema_namespace(registry: &mut BTreeMap<u32, Migrat
             "#,
             r#"
             UPDATE __pgsqlite_metadata
-            SET value = '38', updated_at = strftime('%s', 'now')
+            SET value = '30', updated_at = strftime('%s', 'now')
             WHERE key = 'schema_version';
             "#,
         ]),
@@ -3332,10 +3341,22 @@ fn register_v29_information_schema_namespace(registry: &mut BTreeMap<u32, Migrat
             "#,
             r#"
             UPDATE __pgsqlite_metadata
-            SET value = '37', updated_at = strftime('%s', 'now')
+            SET value = '29', updated_at = strftime('%s', 'now')
             WHERE key = 'schema_version';
             "#,
         ])),
         dependencies: vec![29],
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MIGRATIONS;
+
+    #[test]
+    fn migration_versions_are_contiguous() {
+        let versions: Vec<u32> = MIGRATIONS.keys().copied().collect();
+        let expected: Vec<u32> = (1..=*versions.last().unwrap()).collect();
+        assert_eq!(versions, expected);
+    }
 }
