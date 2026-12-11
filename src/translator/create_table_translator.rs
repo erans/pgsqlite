@@ -86,8 +86,15 @@ impl CreateTableTranslator {
             // No CHECK constraints to add anymore
             let final_columns = sqlite_columns;
 
-            // Reconstruct CREATE TABLE
-            let sqlite_sql = format!("CREATE TABLE {} ({})", table_name_for_output, final_columns);
+            // Reconstruct CREATE TABLE, preserving IF NOT EXISTS.
+            let name_start = captures.get(1).or_else(|| captures.get(2)).map_or(0, |m| m.start());
+            let header = pg_sql[..name_start]
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_uppercase();
+            let if_not_exists = if header.ends_with("IF NOT EXISTS") { "IF NOT EXISTS " } else { "" };
+            let sqlite_sql = format!("CREATE TABLE {}{} ({})", if_not_exists, table_name_for_output, final_columns);
             
             Ok(CreateTableResult {
                 sql: sqlite_sql,

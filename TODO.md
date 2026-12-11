@@ -376,6 +376,8 @@ This file tracks all future development tasks for the pgsqlite project. It serve
 - [x] Handle cases where columns exist in SQLite but not in __pgsqlite_schema
 - [x] Handle cases where __pgsqlite_schema has columns missing from SQLite table
 - [x] Validate column types match between schema metadata and SQLite PRAGMA table_info
+- [x] Keep metadata in sync for ALTER TABLE ADD/DROP/RENAME COLUMN (2026-12-11)
+- [x] Preserve CREATE TABLE IF NOT EXISTS without rewriting metadata for existing tables (2026-12-11)
 
 #### VARCHAR/NVARCHAR Length Constraints - COMPLETED (2025-07-09)
 - [x] Store VARCHAR(n) and NVARCHAR(n) length constraints in __pgsqlite_schema
