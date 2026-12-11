@@ -5557,14 +5557,15 @@ impl ExtendedQueryHandler {
         // Handle CREATE TABLE translation
         if query_starts_with_ignore_case(query, "CREATE TABLE") {
             // Use translator with connection for ENUM support
-            let (sqlite_sql, type_mappings, enum_columns, array_columns) = db.with_session_connection(&session.id, |conn| {
+            let (sqlite_sql, type_mappings, enum_columns, array_columns, store_metadata) = db.with_session_connection(&session.id, |conn| {
+                let store_metadata = crate::query::executor::should_store_create_table_metadata(conn, query);
                 let result = crate::translator::CreateTableTranslator::translate_with_connection_full(query, Some(conn))
                     .map_err(|e| rusqlite::Error::SqliteFailure(
                         rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
                         Some(format!("CREATE TABLE translation failed: {e}"))
                     ))?;
                 
-                Ok((result.sql, result.type_mappings, result.enum_columns, result.array_columns))
+                Ok((result.sql, result.type_mappings, result.enum_columns, result.array_columns, store_metadata))
             }).await
             .map_err(|e| PgSqliteError::Protocol(format!("Failed to translate CREATE TABLE: {e}")))?;
             
@@ -5574,7 +5575,7 @@ impl ExtendedQueryHandler {
             
             // Store the type mappings if we have any
             debug!("Type mappings count: {}", type_mappings.len());
-            if !type_mappings.is_empty() {
+            if store_metadata && !type_mappings.is_empty() {
                 // Extract table name from query
                 if let Some(table_name) = extract_table_name_from_create(query) {
                     // Initialize the metadata table if it doesn't exist
@@ -5697,7 +5698,7 @@ impl ExtendedQueryHandler {
             }
 
             // Populate PostgreSQL catalog tables with constraint information
-            if let Some(table_name) = extract_table_name_from_create(query) {
+            if store_metadata && let Some(table_name) = extract_table_name_from_create(query) {
                 db.with_session_connection(&session.id, |conn| {
                     // Populate pg_constraint, pg_attrdef, and pg_index tables
                     info!("Extended: About to populate constraints for table: {}", table_name);
@@ -6347,7 +6348,7 @@ fn extract_table_name_from_create(query: &str) -> Option<String> {
         // Remove quotes if present
         let table_name = table_name.trim_matches('"').trim_matches('\'');
         
-        if !table_name.is_empty() {
+        if !table_name.is_empty() && !table_name.to_ascii_lowercase().starts_with("__pgsqlite_") {
             Some(table_name.to_string())
         } else {
             None

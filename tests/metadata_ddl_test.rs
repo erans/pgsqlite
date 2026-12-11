@@ -1,0 +1,310 @@
+use std::sync::Arc;
+
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
+use tokio_postgres::{Client, NoTls};
+use uuid::Uuid;
+
+fn temp_db() -> String {
+    format!("/tmp/pgsqlite_metadata_ddl_{}.db", Uuid::new_v4().simple())
+}
+
+async fn start_server(db_path: String) -> (u16, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = tokio::spawn(async move {
+        let db_handler = Arc::new(pgsqlite::session::DbHandler::new(&db_path).unwrap());
+        let (stream, addr) = listener.accept().await.unwrap();
+        let _ = pgsqlite::handle_test_connection_with_pool(stream, addr, db_handler).await;
+    });
+    (port, handle)
+}
+
+async fn connect(port: u16) -> Client {
+    let (client, connection) = tokio_postgres::connect(
+        &format!("host=127.0.0.1 port={port} dbname=test user=test"),
+        NoTls,
+    )
+    .await
+    .unwrap();
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    client
+}
+
+fn metadata_columns(db_path: &str, table: &str) -> Vec<(String, String)> {
+    let conn = rusqlite::Connection::open(db_path).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT column_name, pg_type FROM __pgsqlite_schema WHERE table_name = ?1 ORDER BY column_name")
+        .unwrap();
+    stmt.query_map([table], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .map(|row| row.unwrap())
+        .collect()
+}
+
+fn cleanup(db_path: &str) {
+    for suffix in ["", "-journal", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{db_path}{suffix}"));
+    }
+}
+
+#[tokio::test]
+async fn create_table_if_not_exists_is_a_metadata_noop_simple_protocol() {
+    let db_path = temp_db();
+    let (port, server) = start_server(db_path.clone()).await;
+    let client = connect(port).await;
+
+    client
+        .simple_query("CREATE TABLE t (id INT)")
+        .await
+        .unwrap();
+    client
+        .simple_query("CREATE TABLE IF NOT EXISTS t (id TEXT, extra TEXT)")
+        .await
+        .unwrap();
+
+    drop(client);
+    server.abort();
+    let _ = server.await;
+
+    assert_eq!(
+        metadata_columns(&db_path, "t"),
+        vec![("id".to_string(), "INT".to_string())]
+    );
+    assert!(
+        pgsqlite::session::DbHandler::new(&db_path).is_ok(),
+        "metadata must match SQLite after restart"
+    );
+    cleanup(&db_path);
+}
+
+#[tokio::test]
+async fn create_table_if_not_exists_is_a_metadata_noop_extended_protocol() {
+    let db_path = temp_db();
+    let (port, server) = start_server(db_path.clone()).await;
+    let client = connect(port).await;
+
+    client
+        .execute("CREATE TABLE t (id INT)", &[])
+        .await
+        .unwrap();
+    client
+        .execute("CREATE TABLE IF NOT EXISTS t (id TEXT, extra TEXT)", &[])
+        .await
+        .unwrap();
+
+    drop(client);
+    server.abort();
+    let _ = server.await;
+
+    assert_eq!(
+        metadata_columns(&db_path, "t"),
+        vec![("id".to_string(), "INT".to_string())]
+    );
+    assert!(
+        pgsqlite::session::DbHandler::new(&db_path).is_ok(),
+        "metadata must match SQLite after restart"
+    );
+    cleanup(&db_path);
+}
+
+#[tokio::test]
+async fn alter_column_add_and_rename_keep_numeric_constraints() {
+    let db_path = temp_db();
+    let (port, server) = start_server(db_path.clone()).await;
+    let client = connect(port).await;
+
+    client
+        .simple_query("CREATE TABLE t (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    client
+        .simple_query("ALTER TABLE t ADD COLUMN amount NUMERIC(5,2)")
+        .await
+        .unwrap();
+    assert!(
+        client
+            .simple_query("INSERT INTO t (id, amount) VALUES (1, 1234.56)")
+            .await
+            .is_err(),
+        "ADD COLUMN must record numeric precision"
+    );
+
+    client
+        .simple_query("ALTER TABLE t RENAME COLUMN amount TO total")
+        .await
+        .unwrap();
+    assert!(
+        client
+            .simple_query("INSERT INTO t (id, total) VALUES (2, 1234.56)")
+            .await
+            .is_err(),
+        "RENAME COLUMN must move numeric precision to the new name"
+    );
+
+    drop(client);
+    server.abort();
+    let _ = server.await;
+    cleanup(&db_path);
+}
+
+#[tokio::test]
+async fn alter_column_updates_string_and_array_metadata() {
+    let db_path = temp_db();
+    let (port, server) = start_server(db_path.clone()).await;
+    let client = connect(port).await;
+
+    client
+        .simple_query("CREATE TABLE t (id INT PRIMARY KEY, name VARCHAR(3), tags TEXT[])")
+        .await
+        .unwrap();
+    client
+        .simple_query("ALTER TABLE t RENAME COLUMN name TO title")
+        .await
+        .unwrap();
+    client
+        .simple_query("ALTER TABLE t RENAME COLUMN tags TO labels")
+        .await
+        .unwrap();
+    client
+        .simple_query("ALTER TABLE t ADD COLUMN code VARCHAR(4)")
+        .await
+        .unwrap();
+    client
+        .simple_query("ALTER TABLE t ADD COLUMN nums INTEGER[]")
+        .await
+        .unwrap();
+
+    drop(client);
+    server.abort();
+    let _ = server.await;
+
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let string_columns: Vec<String> = conn
+        .prepare("SELECT column_name FROM __pgsqlite_string_constraints WHERE table_name = 't' ORDER BY column_name")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .map(|row| row.unwrap())
+        .collect();
+    assert_eq!(
+        string_columns,
+        vec!["code".to_string(), "title".to_string()]
+    );
+
+    let array_columns: Vec<String> = conn
+        .prepare("SELECT column_name FROM __pgsqlite_array_types WHERE table_name = 't' ORDER BY column_name")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .map(|row| row.unwrap())
+        .collect();
+    assert_eq!(
+        array_columns,
+        vec!["labels".to_string(), "nums".to_string()]
+    );
+
+    drop(conn);
+    cleanup(&db_path);
+}
+
+#[tokio::test]
+async fn alter_column_add_rename_drop_enum_keeps_triggers_in_sync() {
+    let db_path = temp_db();
+    let (port, server) = start_server(db_path.clone()).await;
+    let client = connect(port).await;
+
+    client
+        .simple_query("CREATE TYPE mood AS ENUM ('happy', 'sad')")
+        .await
+        .unwrap();
+    client
+        .simple_query("CREATE TABLE t (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    client
+        .simple_query("ALTER TABLE t ADD COLUMN m mood")
+        .await
+        .unwrap();
+    assert!(
+        client
+            .simple_query("INSERT INTO t (id, m) VALUES (1, 'angry')")
+            .await
+            .is_err()
+    );
+
+    client
+        .simple_query("ALTER TABLE t RENAME COLUMN m TO feeling")
+        .await
+        .unwrap();
+    assert!(
+        client
+            .simple_query("INSERT INTO t (id, feeling) VALUES (2, 'angry')")
+            .await
+            .is_err()
+    );
+
+    client
+        .simple_query("ALTER TABLE t DROP COLUMN feeling")
+        .await
+        .unwrap();
+
+    drop(client);
+    server.abort();
+    let _ = server.await;
+
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let trigger_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 't'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(trigger_count, 0);
+    let usage_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM __pgsqlite_enum_usage WHERE table_name = 't'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(usage_count, 0);
+
+    drop(conn);
+    cleanup(&db_path);
+}
+
+#[tokio::test]
+async fn alter_column_drop_removes_numeric_constraints() {
+    let db_path = temp_db();
+    let (port, server) = start_server(db_path.clone()).await;
+    let client = connect(port).await;
+
+    client
+        .simple_query("CREATE TABLE t (id INT PRIMARY KEY, amount NUMERIC(5,2))")
+        .await
+        .unwrap();
+    client
+        .simple_query("ALTER TABLE t DROP COLUMN amount")
+        .await
+        .unwrap();
+
+    drop(client);
+    server.abort();
+    let _ = server.await;
+
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM __pgsqlite_numeric_constraints WHERE table_name = 't' AND column_name = 'amount'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 0);
+    drop(conn);
+    cleanup(&db_path);
+}

@@ -6,7 +6,10 @@ use once_cell::sync::Lazy;
 use crate::cache::SchemaCache;
 use crate::optimization::{OptimizationManager, statement_cache_optimizer::StatementCacheOptimizer};
 use crate::error_message;
-use crate::query::{QueryTypeDetector, QueryType, process_query, executor::extract_table_name_from_create};
+use crate::query::{
+    QueryTypeDetector, QueryType, process_query,
+    executor::{extract_table_name_from_create, should_store_create_table_metadata},
+};
 use crate::config::Config;
 use crate::migration::MigrationRunner;
 use crate::validator::StringConstraintValidator;
@@ -1805,11 +1808,16 @@ impl DbHandler {
                     (processed, std::collections::HashMap::new())
                 };
 
+            let store_metadata = should_store_create_table_metadata(&conn, query);
+            if let Some(rows_affected) =
+                crate::ddl::alter_column::execute_if_supported(&conn, &processed_query)?
+            {
+                return Ok(DbResponse { columns: vec![], rows: vec![], rows_affected });
+            }
             let rows_affected = conn.execute(&processed_query, [])?;
 
             // Handle CREATE TABLE metadata storage and constraints
-            if query.trim_start().to_uppercase().starts_with("CREATE TABLE")
-                && let Some(table_name) = extract_table_name_from_create(query) {
+            if store_metadata && let Some(table_name) = extract_table_name_from_create(query) {
 
                 // Store type mappings in schema metadata table
                 debug!("CREATE TABLE metadata storage: {} type mappings found", type_mappings.len());
@@ -1927,11 +1935,16 @@ impl DbHandler {
                     // Process query with fast path optimization
                     let processed_query = process_query(query, conn, &self.schema_cache)?;
 
+                    let store_metadata = should_store_create_table_metadata(conn, query);
+                    if let Some(rows_affected) =
+                        crate::ddl::alter_column::execute_if_supported(conn, &processed_query)?
+                    {
+                        return Ok(DbResponse { columns: vec![], rows: vec![], rows_affected });
+                    }
                     let rows_affected = conn.execute(&processed_query, [])?;
 
                     // Handle CREATE TABLE metadata storage
-                    if query.trim_start().to_uppercase().starts_with("CREATE TABLE")
-                        && let Some(table_name) = extract_table_name_from_create(query) {
+                    if store_metadata && let Some(table_name) = extract_table_name_from_create(query) {
                             // Get type mappings from CREATE TABLE translator
                             use crate::translator::CreateTableTranslator;
                             if let Ok(result) = CreateTableTranslator::translate_with_connection_full(query, Some(conn)) {
@@ -2018,11 +2031,16 @@ impl DbHandler {
                     (processed, std::collections::HashMap::new(), Vec::new(), Vec::new())
                 };
 
+            let store_metadata = should_store_create_table_metadata(conn, query);
+            if let Some(rows_affected) =
+                crate::ddl::alter_column::execute_if_supported(conn, &processed_query)?
+            {
+                return Ok(DbResponse { columns: vec![], rows: vec![], rows_affected });
+            }
             let rows_affected = conn.execute(&processed_query, [])?;
 
             // Handle CREATE TABLE metadata storage and constraints
-            if query.trim_start().to_uppercase().starts_with("CREATE TABLE")
-                && let Some(table_name) = extract_table_name_from_create(query) {
+            if store_metadata && let Some(table_name) = extract_table_name_from_create(query) {
 
                 // Store type mappings in schema metadata table
                 debug!("CREATE TABLE metadata storage: {} type mappings found", type_mappings.len());

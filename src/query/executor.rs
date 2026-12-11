@@ -1953,16 +1953,17 @@ impl QueryExecutor {
             return Ok(());
         }
         
-        let (translated_query, type_mappings, enum_columns, array_columns) = if matches!(QueryTypeDetector::detect_query_type(query), QueryType::Create) && query.trim_start()[6..].trim_start().to_uppercase().starts_with("TABLE") {
+        let (translated_query, type_mappings, enum_columns, array_columns, store_metadata) = if matches!(QueryTypeDetector::detect_query_type(query), QueryType::Create) && query.trim_start()[6..].trim_start().to_uppercase().starts_with("TABLE") {
             // Use CREATE TABLE translator with connection for ENUM support
             db.with_session_connection(&session.id, |conn| {
+                let store_metadata = should_store_create_table_metadata(conn, query);
                 let result = CreateTableTranslator::translate_with_connection_full(query, Some(conn))
                     .map_err(|e| rusqlite::Error::SqliteFailure(
                         rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
                         Some(format!("CREATE TABLE translation failed: {e}"))
                     ))?;
                 
-                Ok((result.sql, result.type_mappings, result.enum_columns, result.array_columns))
+                Ok((result.sql, result.type_mappings, result.enum_columns, result.array_columns, store_metadata))
             }).await?
         } else {
             // For other DDL, check for JSON/JSONB types
@@ -1971,7 +1972,7 @@ impl QueryExecutor {
             } else {
                 query.to_string()
             };
-            (translated, std::collections::HashMap::new(), Vec::new(), Vec::new())
+            (translated, std::collections::HashMap::new(), Vec::new(), Vec::new(), false)
         };
         
         // Check if this is a DROP TABLE command and extract table name
@@ -2011,7 +2012,7 @@ impl QueryExecutor {
         
         // If we have type mappings, store them in the metadata table
         debug!("Type mappings count: {}", type_mappings.len());
-        if !type_mappings.is_empty() {
+        if store_metadata && !type_mappings.is_empty() {
             // Extract table name from the original query
             if let Some(table_name) = extract_table_name_from_create(query) {
                 // Initialize the metadata table if it doesn't exist
@@ -2179,7 +2180,7 @@ impl QueryExecutor {
         }
 
         // Populate PostgreSQL catalog tables with constraint information for ALL CREATE TABLE statements
-        if let Some(table_name) = extract_table_name_from_create(query) {
+        if store_metadata && let Some(table_name) = extract_table_name_from_create(query) {
             db.with_session_connection(&session.id, |conn| {
                 // Populate pg_constraint, pg_attrdef, and pg_index tables
                 if let Err(e) = crate::catalog::constraint_populator::populate_constraints_for_table(conn, &table_name) {
@@ -2725,11 +2726,28 @@ pub fn extract_table_name_from_create(query: &str) -> Option<String> {
     // Remove quotes if present
     let table_name = table_name.trim_matches('"').trim_matches('\'');
     
-    if !table_name.is_empty() {
+    if !table_name.is_empty() && !table_name.to_ascii_lowercase().starts_with("__pgsqlite_") {
         Some(table_name.to_string())
     } else {
         None
     }
+}
+
+/// Whether a CREATE TABLE statement will create a new user table and should
+/// therefore write type metadata. For `IF NOT EXISTS` on an existing table,
+/// SQLite does nothing, so the metadata must stay untouched.
+pub fn should_store_create_table_metadata(conn: &rusqlite::Connection, query: &str) -> bool {
+    if !query
+        .trim_start()
+        .get(..12)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("CREATE TABLE"))
+    {
+        return false;
+    }
+    let Some(table_name) = extract_table_name_from_create(query) else {
+        return false;
+    };
+    !matches!(crate::ddl::relation_exists(conn, &table_name), Ok(true))
 }
 
 /// Extract table name from INSERT statement
