@@ -1,6 +1,7 @@
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
@@ -468,4 +469,96 @@ fn simple_numeric_validation_failure_aborts_transaction() {
 
     conn.query("ROLLBACK");
     assert_eq!(ready_status(&conn.query("SELECT 1")), Some(b'I'));
+}
+
+#[test]
+fn extended_comment_prefixed_rollback_recovers() {
+    let server = TestServer::start();
+    let mut conn = server.connect();
+
+    conn.query("CREATE TABLE t(id INTEGER PRIMARY KEY)");
+    conn.query("BEGIN");
+    conn.query("INSERT INTO t VALUES (1)");
+
+    conn.send_extended("INSERT INTO t VALUES (1)");
+    conn.send(b'S', &[]);
+    let failed = conn.read_until_ready().unwrap();
+    assert_eq!(ready_status(&failed), Some(b'E'));
+
+    conn.send_extended("/* recovery */ ROLLBACK");
+    conn.send(b'S', &[]);
+    let recovered = conn.read_until_ready().unwrap();
+    assert_eq!(command_tags(&recovered), vec!["ROLLBACK"]);
+    assert_eq!(ready_status(&recovered), Some(b'I'));
+    assert_eq!(
+        scalar_text(&conn.query("SELECT count(*) FROM t")).as_deref(),
+        Some("0")
+    );
+}
+
+#[test]
+fn extended_transaction_commands_use_token_boundaries() {
+    let server = TestServer::start();
+    let mut conn = server.connect();
+
+    conn.query("CREATE TABLE t(id INTEGER PRIMARY KEY)");
+    conn.query("BEGIN");
+    conn.query("INSERT INTO t VALUES (1)");
+
+    conn.send_extended("INSERT INTO t VALUES (1)");
+    conn.send(b'S', &[]);
+    let failed = conn.read_until_ready().unwrap();
+    assert_eq!(ready_status(&failed), Some(b'E'));
+
+    conn.send_extended("COMMITMENT");
+    conn.send(b'S', &[]);
+    let rejected = conn.read_until_ready().unwrap();
+    assert!(has_error(&rejected));
+    assert!(command_tags(&rejected).is_empty());
+    assert_eq!(ready_status(&rejected), Some(b'E'));
+
+    conn.query("ROLLBACK");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_handler_matches_production_error_recovery() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("test-handler.db");
+    let db_handler =
+        Arc::new(pgsqlite::session::DbHandler::new(db_path.to_str().unwrap()).unwrap());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let (stream, addr) = listener.accept().await.unwrap();
+        pgsqlite::handle_test_connection_with_pool(stream, addr, db_handler)
+            .await
+            .unwrap();
+    });
+
+    let mut conn = PgConn::connect(port).unwrap();
+    conn.query("CREATE TABLE nums(id INTEGER PRIMARY KEY, v NUMERIC(5,2))");
+    conn.query("INSERT INTO nums(id, v) VALUES (1, 1.00)");
+    conn.query("BEGIN");
+    conn.query("INSERT INTO nums(id, v) VALUES (2, 2.00)");
+
+    conn.send_extended_params(
+        "INSERT INTO nums(id, v) VALUES ($1, $2)",
+        &[b"1", b"1234.56"],
+    );
+    conn.send(b'S', &[]);
+    let failed = conn.read_until_ready().unwrap();
+    assert!(has_error(&failed));
+    assert_eq!(ready_status(&failed), Some(b'E'));
+
+    conn.send_extended("COMMIT");
+    conn.send(b'S', &[]);
+    let recovered = conn.read_until_ready().unwrap();
+    assert_eq!(command_tags(&recovered), vec!["ROLLBACK"]);
+    assert_eq!(ready_status(&recovered), Some(b'I'));
+
+    assert_eq!(
+        scalar_text(&conn.query("SELECT group_concat(id) FROM nums")).as_deref(),
+        Some("1")
+    );
+    server.abort();
 }

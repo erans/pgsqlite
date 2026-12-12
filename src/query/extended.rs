@@ -15,6 +15,32 @@ use std::sync::Arc;
 use byteorder::{BigEndian, ByteOrder};
 use chrono::{NaiveDate, NaiveTime, NaiveDateTime, Timelike};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TransactionCommand {
+    Begin,
+    Commit,
+    Rollback,
+}
+
+fn transaction_command(query: &str) -> Option<TransactionCommand> {
+    let stripped = crate::query::strip_sql_comments(query);
+    let trimmed = stripped.trim_start();
+    let end = trimmed
+        .find(|c: char| !c.is_ascii_alphabetic())
+        .unwrap_or(trimmed.len());
+    let word = &trimmed[..end];
+
+    if word.eq_ignore_ascii_case("BEGIN") || word.eq_ignore_ascii_case("START") {
+        Some(TransactionCommand::Begin)
+    } else if word.eq_ignore_ascii_case("COMMIT") || word.eq_ignore_ascii_case("END") {
+        Some(TransactionCommand::Commit)
+    } else if word.eq_ignore_ascii_case("ROLLBACK") {
+        Some(TransactionCommand::Rollback)
+    } else {
+        None
+    }
+}
+
 /// Efficient case-insensitive query type detection
 #[inline]
 fn query_starts_with_ignore_case(query: &str, prefix: &str) -> bool {
@@ -1326,9 +1352,10 @@ impl ExtendedQueryHandler {
         
         if session.get_transaction_status().await
             == crate::protocol::TransactionStatus::InFailedTransaction
-            && !(query_starts_with_ignore_case(&query, "COMMIT")
-                || query_starts_with_ignore_case(&query, "END")
-                || query_starts_with_ignore_case(&query, "ROLLBACK"))
+            && !matches!(
+                transaction_command(&query),
+                Some(TransactionCommand::Commit | TransactionCommand::Rollback)
+            )
         {
             return Err(PgSqliteError::Protocol(
                 "current transaction is aborted, commands ignored until end of transaction block"
@@ -1924,11 +1951,7 @@ impl ExtendedQueryHandler {
             || query_starts_with_ignore_case(&final_query, "DROP") 
             || query_starts_with_ignore_case(&final_query, "ALTER") {
             Self::execute_ddl(framed, db, session, &final_query).await?;
-        } else if query_starts_with_ignore_case(&final_query, "BEGIN")
-            || query_starts_with_ignore_case(&final_query, "START")
-            || query_starts_with_ignore_case(&final_query, "COMMIT")
-            || query_starts_with_ignore_case(&final_query, "END")
-            || query_starts_with_ignore_case(&final_query, "ROLLBACK") {
+        } else if transaction_command(&final_query).is_some() {
             Self::execute_transaction(framed, db, session, &final_query).await?;
         } else if crate::query::SetHandler::is_set_command(&final_query) {
             // Check if we should skip row description
@@ -5988,39 +6011,42 @@ impl ExtendedQueryHandler {
     {
         use crate::protocol::TransactionStatus;
 
-        if query_starts_with_ignore_case(query, "BEGIN")
-            || query_starts_with_ignore_case(query, "START") {
-            db.begin_with_session(&session.id).await?;
-            session
-                .set_transaction_status(TransactionStatus::InTransaction)
-                .await;
-            framed.send(BackendMessage::CommandComplete { tag: "BEGIN".to_string() }).await
-                .map_err(PgSqliteError::Io)?;
-        } else if query_starts_with_ignore_case(query, "COMMIT")
-            || query_starts_with_ignore_case(query, "END") {
-            let tag = if session.get_transaction_status().await
-                == TransactionStatus::InFailedTransaction
-            {
-                db.rollback_with_session(&session.id)
-                    .await
-                    .map_err(|e| PgSqliteError::Protocol(e.to_string()))?;
-                "ROLLBACK"
-            } else {
-                db.commit_with_session(&session.id).await?;
-                "COMMIT"
-            };
-            session
-                .set_transaction_status(TransactionStatus::Idle)
-                .await;
-            framed.send(BackendMessage::CommandComplete { tag: tag.to_string() }).await
-                .map_err(PgSqliteError::Io)?;
-        } else if query_starts_with_ignore_case(query, "ROLLBACK") {
-            db.rollback_with_session(&session.id).await?;
-            session
-                .set_transaction_status(TransactionStatus::Idle)
-                .await;
-            framed.send(BackendMessage::CommandComplete { tag: "ROLLBACK".to_string() }).await
-                .map_err(PgSqliteError::Io)?;
+        match transaction_command(query) {
+            Some(TransactionCommand::Begin) => {
+                db.begin_with_session(&session.id).await?;
+                session
+                    .set_transaction_status(TransactionStatus::InTransaction)
+                    .await;
+                framed.send(BackendMessage::CommandComplete { tag: "BEGIN".to_string() }).await
+                    .map_err(PgSqliteError::Io)?;
+            }
+            Some(TransactionCommand::Commit) => {
+                let tag = if session.get_transaction_status().await
+                    == TransactionStatus::InFailedTransaction
+                {
+                    db.rollback_with_session(&session.id)
+                        .await
+                        .map_err(|e| PgSqliteError::Protocol(e.to_string()))?;
+                    "ROLLBACK"
+                } else {
+                    db.commit_with_session(&session.id).await?;
+                    "COMMIT"
+                };
+                session
+                    .set_transaction_status(TransactionStatus::Idle)
+                    .await;
+                framed.send(BackendMessage::CommandComplete { tag: tag.to_string() }).await
+                    .map_err(PgSqliteError::Io)?;
+            }
+            Some(TransactionCommand::Rollback) => {
+                db.rollback_with_session(&session.id).await?;
+                session
+                    .set_transaction_status(TransactionStatus::Idle)
+                    .await;
+                framed.send(BackendMessage::CommandComplete { tag: "ROLLBACK".to_string() }).await
+                    .map_err(PgSqliteError::Io)?;
+            }
+            None => {}
         }
         
         Ok(())
