@@ -21,6 +21,7 @@ use pgsqlite::protocol::{
 };
 use pgsqlite::security::events;
 use pgsqlite::query::{ExtendedQueryHandler, QueryExecutor};
+use pgsqlite::PgSqliteError;
 use pgsqlite::session::{DbHandler, SessionState};
 use pgsqlite::ssl::CertificateManager;
 use pgsqlite::migration::MigrationRunner;
@@ -580,11 +581,14 @@ where
                             session.set_transaction_status(TransactionStatus::InFailedTransaction).await;
                         }
                         
-                        let err = ErrorResponse::new(
-                            "ERROR".to_string(),
-                            "42000".to_string(),
-                            format!("Query execution failed: {e}"),
-                        );
+                        let err = match &e {
+                            PgSqliteError::Validation(pg_err) => pg_err.to_error_response(),
+                            _ => ErrorResponse::new(
+                                "ERROR".to_string(),
+                                "42000".to_string(),
+                                format!("Query execution failed: {e}"),
+                            ),
+                        };
                         framed.send(BackendMessage::ErrorResponse(Box::new(err))).await?;
                     }
                 }
@@ -709,11 +713,14 @@ where
                     Ok(()) => {}
                     Err(e) => {
                         error!("[QFAIL execute] {} || portal: {}", e, __qfail_portal);
-                        let err = ErrorResponse::new(
-                            "ERROR".to_string(),
-                            "42000".to_string(),
-                            format!("Execute failed: {e}"),
-                        );
+                        let err = match &e {
+                            PgSqliteError::Validation(pg_err) => pg_err.to_error_response(),
+                            _ => ErrorResponse::new(
+                                "ERROR".to_string(),
+                                "42000".to_string(),
+                                format!("Execute failed: {e}"),
+                            ),
+                        };
                         framed.send(BackendMessage::ErrorResponse(Box::new(err))).await?;
                         // === PATCH v29e: enter extended-protocol error state ===
                         // Deliberately NO ReadyForQuery here: it is Sync's job.

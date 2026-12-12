@@ -1717,39 +1717,17 @@ impl QueryExecutor {
             _ => None, // No validation needed for DELETE or other DML
         };
         
-        // If there was a validation error, send it and return
+        // Propagate validation failures so the caller marks the transaction
+        // failed and emits the error response.
         if let Some(e) = validation_error {
-            let error_response = match &e {
-                PgSqliteError::Validation(pg_err) => {
-                    // Convert PgError to ErrorResponse directly
-                    pg_err.to_error_response()
-                }
-                _ => {
-                    // Default error response for other errors
-                    crate::protocol::ErrorResponse {
-                        severity: "ERROR".to_string(),
-                        code: "23514".to_string(), // check_violation
-                        message: e.to_string(),
-                        detail: None,
-                        hint: None,
-                        position: None,
-                        internal_position: None,
-                        internal_query: None,
-                        where_: None,
-                        schema: None,
-                        table: None,
-                        column: None,
-                        datatype: None,
-                        constraint: None,
-                        file: None,
-                        line: None,
-                        routine: None,
-                    }
-                }
+            let pg_err = match e {
+                PgSqliteError::Validation(pg_err) => pg_err,
+                other => crate::error::PgError::Generic {
+                    code: "23514".to_string(), // check_violation
+                    message: other.to_string(),
+                },
             };
-            framed.send(BackendMessage::ErrorResponse(Box::new(error_response))).await
-                .map_err(PgSqliteError::Io)?;
-            return Ok(());
+            return Err(PgSqliteError::Validation(pg_err));
         }
         
         // Route query through query router if available

@@ -203,11 +203,14 @@ pub async fn handle_test_connection_with_pool(
                                 session.set_transaction_status(TransactionStatus::InFailedTransaction).await;
                             }
                             
-                            let err = ErrorResponse::new(
-                                "ERROR".to_string(),
-                                "42000".to_string(),
-                                format!("Query execution failed: {e}"),
-                            );
+                            let err = match &e {
+                                PgSqliteError::Validation(pg_err) => pg_err.to_error_response(),
+                                _ => ErrorResponse::new(
+                                    "ERROR".to_string(),
+                                    "42000".to_string(),
+                                    format!("Query execution failed: {e}"),
+                                ),
+                            };
                             framed.send(BackendMessage::ErrorResponse(Box::new(err))).await?;
                         }
                     }
@@ -251,11 +254,14 @@ pub async fn handle_test_connection_with_pool(
                     match ExtendedQueryHandler::handle_execute(&mut framed, &db_handler, &session, portal, max_rows).await {
                         Ok(()) => {},
                         Err(e) => {
-                            let err = ErrorResponse::new(
-                                "ERROR".to_string(),
-                                "42000".to_string(),
-                                format!("Execute failed: {e}"),
-                            );
+                            let err = match &e {
+                                PgSqliteError::Validation(pg_err) => pg_err.to_error_response(),
+                                _ => ErrorResponse::new(
+                                    "ERROR".to_string(),
+                                    "42000".to_string(),
+                                    format!("Execute failed: {e}"),
+                                ),
+                            };
                             framed.send(BackendMessage::ErrorResponse(Box::new(err))).await?;
                         }
                     }

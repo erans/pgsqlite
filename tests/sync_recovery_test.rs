@@ -122,6 +122,10 @@ impl PgConn {
     }
 
     fn send_extended(&mut self, sql: &str) {
+        self.send_extended_params(sql, &[]);
+    }
+
+    fn send_extended_params(&mut self, sql: &str, params: &[&[u8]]) {
         let mut parse = cstr("");
         parse.extend_from_slice(&cstr(sql));
         parse.extend_from_slice(&0u16.to_be_bytes());
@@ -130,7 +134,11 @@ impl PgConn {
         let mut bind = cstr("");
         bind.extend_from_slice(&cstr(""));
         bind.extend_from_slice(&0u16.to_be_bytes());
-        bind.extend_from_slice(&0u16.to_be_bytes());
+        bind.extend_from_slice(&(params.len() as u16).to_be_bytes());
+        for param in params {
+            bind.extend_from_slice(&(param.len() as u32).to_be_bytes());
+            bind.extend_from_slice(param);
+        }
         bind.extend_from_slice(&0u16.to_be_bytes());
         self.send(b'B', &bind);
 
@@ -194,6 +202,10 @@ fn ready_status(messages: &[Msg]) -> Option<u8> {
 
 fn has_error(messages: &[Msg]) -> bool {
     messages.iter().any(|msg| msg.kind == b'E')
+}
+
+fn error_count(messages: &[Msg]) -> usize {
+    messages.iter().filter(|msg| msg.kind == b'E').count()
 }
 
 fn command_tags(messages: &[Msg]) -> Vec<String> {
@@ -386,4 +398,74 @@ fn extended_commit_in_failed_transaction_rolls_back() {
         scalar_text(&conn.query("SELECT count(*) FROM t")).as_deref(),
         Some("0")
     );
+}
+
+#[test]
+fn extended_commands_in_failed_transaction_are_rejected() {
+    let server = TestServer::start();
+    let mut conn = server.connect();
+
+    conn.query("CREATE TABLE t(id INTEGER PRIMARY KEY)");
+    conn.query("BEGIN");
+    conn.query("INSERT INTO t VALUES (1)");
+
+    conn.send_extended("INSERT INTO t VALUES (1)");
+    conn.send(b'S', &[]);
+    let failed = conn.read_until_ready().unwrap();
+    assert!(has_error(&failed));
+    assert_eq!(ready_status(&failed), Some(b'E'));
+
+    conn.send_extended("INSERT INTO t VALUES (2)");
+    conn.send(b'S', &[]);
+    let rejected = conn.read_until_ready().unwrap();
+    assert!(has_error(&rejected));
+    assert_eq!(error_count(&rejected), 1);
+    assert!(command_tags(&rejected).is_empty());
+    assert_eq!(ready_status(&rejected), Some(b'E'));
+
+    conn.query("ROLLBACK");
+    assert_eq!(
+        scalar_text(&conn.query("SELECT count(*) FROM t")).as_deref(),
+        Some("0")
+    );
+}
+
+#[test]
+fn extended_numeric_validation_failure_aborts_transaction() {
+    let server = TestServer::start();
+    let mut conn = server.connect();
+
+    conn.query("CREATE TABLE nums(id INTEGER PRIMARY KEY, v NUMERIC(5,2))");
+    conn.query("INSERT INTO nums(id, v) VALUES (1, 1.00)");
+    conn.query("BEGIN");
+
+    conn.send_extended_params(
+        "INSERT INTO nums(id, v) VALUES ($1, $2)",
+        &[b"1", b"1234.56"],
+    );
+    conn.send(b'S', &[]);
+    let failed = conn.read_until_ready().unwrap();
+    assert!(has_error(&failed));
+    assert_eq!(error_count(&failed), 1);
+    assert_eq!(ready_status(&failed), Some(b'E'));
+
+    conn.query("ROLLBACK");
+    assert_eq!(ready_status(&conn.query("SELECT 1")), Some(b'I'));
+}
+
+#[test]
+fn simple_numeric_validation_failure_aborts_transaction() {
+    let server = TestServer::start();
+    let mut conn = server.connect();
+
+    conn.query("CREATE TABLE nums(v NUMERIC(5,2))");
+    conn.query("BEGIN");
+
+    let failed = conn.query("INSERT INTO nums(v) VALUES (1234.56)");
+    assert!(has_error(&failed));
+    assert_eq!(error_count(&failed), 1);
+    assert_eq!(ready_status(&failed), Some(b'E'));
+
+    conn.query("ROLLBACK");
+    assert_eq!(ready_status(&conn.query("SELECT 1")), Some(b'I'));
 }
