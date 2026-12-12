@@ -202,7 +202,7 @@ pub fn detect_transaction_command(query: &str) -> Option<TransactionCommand> {
     let stripped = crate::query::strip_sql_comments(query);
     let trimmed = stripped.trim_start();
     let end = trimmed
-        .find(|c: char| !c.is_ascii_alphabetic())
+        .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
         .unwrap_or(trimmed.len());
     let word = &trimmed[..end];
 

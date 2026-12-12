@@ -948,6 +948,20 @@ impl QueryExecutor {
         
         let query_type = QueryTypeDetector::detect_query_type(query_to_execute);
         debug!("Query type detected: {:?} for query: {}", query_type, query_to_execute);
+
+        // Use the same token-boundary-aware transaction classifier as the
+        // failed-state guard so END;/comments reach transaction handling.
+        if crate::query::detect_transaction_command(query_to_execute).is_some() {
+            return Self::execute_transaction(
+                framed,
+                db,
+                session,
+                query_to_execute,
+                query_router,
+            )
+            .await;
+        }
+
         match query_type {
             QueryType::Select => {
                 // debug!("Detected SELECT, calling execute_select for query: {}", query_to_execute);

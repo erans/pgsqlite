@@ -510,12 +510,14 @@ fn extended_transaction_commands_use_token_boundaries() {
     let failed = conn.read_until_ready().unwrap();
     assert_eq!(ready_status(&failed), Some(b'E'));
 
-    conn.send_extended("COMMITMENT");
-    conn.send(b'S', &[]);
-    let rejected = conn.read_until_ready().unwrap();
-    assert!(has_error(&rejected));
-    assert!(command_tags(&rejected).is_empty());
-    assert_eq!(ready_status(&rejected), Some(b'E'));
+    for sql in ["COMMITMENT", "COMMIT_foo", "COMMIT1", "COMMIT$foo"] {
+        conn.send_extended(sql);
+        conn.send(b'S', &[]);
+        let rejected = conn.read_until_ready().unwrap();
+        assert!(has_error(&rejected), "{sql} should be rejected");
+        assert!(command_tags(&rejected).is_empty(), "{sql}");
+        assert_eq!(ready_status(&rejected), Some(b'E'), "{sql}");
+    }
 
     conn.query("ROLLBACK");
 }
@@ -538,7 +540,9 @@ fn simple_transaction_commands_use_token_boundaries() {
     assert!(command_tags(&rejected).is_empty());
     assert_eq!(ready_status(&rejected), Some(b'E'));
 
-    conn.query("ROLLBACK");
+    let ended = conn.query("END;");
+    assert_eq!(command_tags(&ended), vec!["ROLLBACK"]);
+    assert_eq!(ready_status(&ended), Some(b'I'));
     assert_eq!(
         scalar_text(&conn.query("SELECT count(*) FROM t")).as_deref(),
         Some("0")
