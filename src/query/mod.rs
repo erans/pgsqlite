@@ -26,7 +26,9 @@ pub use fast_path::{
     execute_fast_path_enhanced_with_params, query_fast_path_enhanced_with_params,
     clear_decimal_cache, FastPathQuery, FastPathOperation, WhereClause
 };
-pub use query_type_detection::{QueryTypeDetector, QueryType};
+pub use query_type_detection::{
+    QueryTypeDetector, QueryType, TransactionCommand, detect_transaction_command,
+};
 pub use comment_stripper::strip_sql_comments;
 pub use lazy_processor::LazyQueryProcessor;
 pub use set_handler::SetHandler;

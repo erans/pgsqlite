@@ -6,7 +6,7 @@ use crate::types::{DecimalHandler, PgType};
 use std::str::FromStr;
 use crate::cache::{RowDescriptionKey, GLOBAL_ROW_DESCRIPTION_CACHE, GLOBAL_PARAMETER_CACHE, CachedParameterInfo};
 use crate::validator::NumericValidator;
-use crate::query::ParameterParser;
+use crate::query::{ParameterParser, TransactionCommand, detect_transaction_command};
 use crate::PgSqliteError;
 use tokio_util::codec::Framed;
 use futures::SinkExt;
@@ -14,32 +14,6 @@ use tracing::{info, warn, debug};
 use std::sync::Arc;
 use byteorder::{BigEndian, ByteOrder};
 use chrono::{NaiveDate, NaiveTime, NaiveDateTime, Timelike};
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum TransactionCommand {
-    Begin,
-    Commit,
-    Rollback,
-}
-
-fn transaction_command(query: &str) -> Option<TransactionCommand> {
-    let stripped = crate::query::strip_sql_comments(query);
-    let trimmed = stripped.trim_start();
-    let end = trimmed
-        .find(|c: char| !c.is_ascii_alphabetic())
-        .unwrap_or(trimmed.len());
-    let word = &trimmed[..end];
-
-    if word.eq_ignore_ascii_case("BEGIN") || word.eq_ignore_ascii_case("START") {
-        Some(TransactionCommand::Begin)
-    } else if word.eq_ignore_ascii_case("COMMIT") || word.eq_ignore_ascii_case("END") {
-        Some(TransactionCommand::Commit)
-    } else if word.eq_ignore_ascii_case("ROLLBACK") {
-        Some(TransactionCommand::Rollback)
-    } else {
-        None
-    }
-}
 
 /// Efficient case-insensitive query type detection
 #[inline]
@@ -1353,7 +1327,7 @@ impl ExtendedQueryHandler {
         if session.get_transaction_status().await
             == crate::protocol::TransactionStatus::InFailedTransaction
             && !matches!(
-                transaction_command(&query),
+                detect_transaction_command(&query),
                 Some(TransactionCommand::Commit | TransactionCommand::Rollback)
             )
         {
@@ -1951,7 +1925,7 @@ impl ExtendedQueryHandler {
             || query_starts_with_ignore_case(&final_query, "DROP") 
             || query_starts_with_ignore_case(&final_query, "ALTER") {
             Self::execute_ddl(framed, db, session, &final_query).await?;
-        } else if transaction_command(&final_query).is_some() {
+        } else if detect_transaction_command(&final_query).is_some() {
             Self::execute_transaction(framed, db, session, &final_query).await?;
         } else if crate::query::SetHandler::is_set_command(&final_query) {
             // Check if we should skip row description
@@ -6011,7 +5985,7 @@ impl ExtendedQueryHandler {
     {
         use crate::protocol::TransactionStatus;
 
-        match transaction_command(query) {
+        match detect_transaction_command(query) {
             Some(TransactionCommand::Begin) => {
                 db.begin_with_session(&session.id).await?;
                 session

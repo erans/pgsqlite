@@ -520,6 +520,31 @@ fn extended_transaction_commands_use_token_boundaries() {
     conn.query("ROLLBACK");
 }
 
+#[test]
+fn simple_transaction_commands_use_token_boundaries() {
+    let server = TestServer::start();
+    let mut conn = server.connect();
+
+    conn.query("CREATE TABLE t(id INTEGER PRIMARY KEY)");
+    conn.query("BEGIN");
+    conn.query("INSERT INTO t VALUES (1)");
+    assert_eq!(
+        ready_status(&conn.query("INSERT INTO t VALUES (1)")),
+        Some(b'E')
+    );
+
+    let rejected = conn.query("COMMITMENT");
+    assert!(has_error(&rejected));
+    assert!(command_tags(&rejected).is_empty());
+    assert_eq!(ready_status(&rejected), Some(b'E'));
+
+    conn.query("ROLLBACK");
+    assert_eq!(
+        scalar_text(&conn.query("SELECT count(*) FROM t")).as_deref(),
+        Some("0")
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_handler_matches_production_error_recovery() {
     let tmp = tempfile::tempdir().unwrap();
