@@ -324,3 +324,66 @@ fn extended_error_discards_query_until_sync() {
         Some("1")
     );
 }
+
+#[test]
+fn extended_begin_sets_in_transaction_status() {
+    let server = TestServer::start();
+    let mut conn = server.connect();
+
+    conn.send_extended("BEGIN");
+    conn.send(b'S', &[]);
+    let messages = conn.read_until_ready().unwrap();
+    assert_eq!(ready_status(&messages), Some(b'T'));
+}
+
+#[test]
+fn extended_rollback_recovers_failed_transaction() {
+    let server = TestServer::start();
+    let mut conn = server.connect();
+
+    conn.query("CREATE TABLE t(id INTEGER PRIMARY KEY)");
+    conn.query("BEGIN");
+    conn.query("INSERT INTO t VALUES (1)");
+
+    conn.send_extended("INSERT INTO t VALUES (1)");
+    conn.send(b'S', &[]);
+    let failed = conn.read_until_ready().unwrap();
+    assert!(has_error(&failed));
+    assert_eq!(ready_status(&failed), Some(b'E'));
+
+    conn.send_extended("ROLLBACK");
+    conn.send(b'S', &[]);
+    let recovered = conn.read_until_ready().unwrap();
+    assert_eq!(command_tags(&recovered), vec!["ROLLBACK"]);
+    assert_eq!(ready_status(&recovered), Some(b'I'));
+    assert_eq!(
+        scalar_text(&conn.query("SELECT count(*) FROM t")).as_deref(),
+        Some("0")
+    );
+}
+
+#[test]
+fn extended_commit_in_failed_transaction_rolls_back() {
+    let server = TestServer::start();
+    let mut conn = server.connect();
+
+    conn.query("CREATE TABLE t(id INTEGER PRIMARY KEY)");
+    conn.query("BEGIN");
+    conn.query("INSERT INTO t VALUES (1)");
+
+    conn.send_extended("INSERT INTO t VALUES (1)");
+    conn.send(b'S', &[]);
+    let failed = conn.read_until_ready().unwrap();
+    assert!(has_error(&failed));
+    assert_eq!(ready_status(&failed), Some(b'E'));
+
+    conn.send_extended("COMMIT");
+    conn.send(b'S', &[]);
+    let recovered = conn.read_until_ready().unwrap();
+    assert_eq!(command_tags(&recovered), vec!["ROLLBACK"]);
+    assert_eq!(ready_status(&recovered), Some(b'I'));
+    assert_eq!(
+        scalar_text(&conn.query("SELECT count(*) FROM t")).as_deref(),
+        Some("0")
+    );
+}

@@ -5996,18 +5996,39 @@ impl ExtendedQueryHandler {
     where
         T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     {
+        use crate::protocol::TransactionStatus;
+
         if query_starts_with_ignore_case(query, "BEGIN")
             || query_starts_with_ignore_case(query, "START") {
             db.begin_with_session(&session.id).await?;
+            session
+                .set_transaction_status(TransactionStatus::InTransaction)
+                .await;
             framed.send(BackendMessage::CommandComplete { tag: "BEGIN".to_string() }).await
                 .map_err(PgSqliteError::Io)?;
         } else if query_starts_with_ignore_case(query, "COMMIT")
             || query_starts_with_ignore_case(query, "END") {
-            db.commit_with_session(&session.id).await?;
-            framed.send(BackendMessage::CommandComplete { tag: "COMMIT".to_string() }).await
+            let tag = if session.get_transaction_status().await
+                == TransactionStatus::InFailedTransaction
+            {
+                db.rollback_with_session(&session.id)
+                    .await
+                    .map_err(|e| PgSqliteError::Protocol(e.to_string()))?;
+                "ROLLBACK"
+            } else {
+                db.commit_with_session(&session.id).await?;
+                "COMMIT"
+            };
+            session
+                .set_transaction_status(TransactionStatus::Idle)
+                .await;
+            framed.send(BackendMessage::CommandComplete { tag: tag.to_string() }).await
                 .map_err(PgSqliteError::Io)?;
         } else if query_starts_with_ignore_case(query, "ROLLBACK") {
             db.rollback_with_session(&session.id).await?;
+            session
+                .set_transaction_status(TransactionStatus::Idle)
+                .await;
             framed.send(BackendMessage::CommandComplete { tag: "ROLLBACK".to_string() }).await
                 .map_err(PgSqliteError::Io)?;
         }
