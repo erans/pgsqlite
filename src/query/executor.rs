@@ -275,9 +275,12 @@ impl QueryExecutor {
         
         // Check if we're in a failed transaction
         if session.get_transaction_status().await == TransactionStatus::InFailedTransaction {
-            // Only ROLLBACK is allowed in a failed transaction
-            use crate::query::{QueryTypeDetector, QueryType};
-            if !matches!(QueryTypeDetector::detect_query_type(query), QueryType::Rollback) {
+            // Only transaction-ending statements are allowed in a failed transaction
+            use crate::query::{TransactionCommand, detect_transaction_command};
+            if !matches!(
+                detect_transaction_command(query),
+                Some(TransactionCommand::Commit | TransactionCommand::Rollback)
+            ) {
                 return Err(PgSqliteError::Protocol(
                     "current transaction is aborted, commands ignored until end of transaction block".to_string()
                 ));
@@ -945,6 +948,20 @@ impl QueryExecutor {
         
         let query_type = QueryTypeDetector::detect_query_type(query_to_execute);
         debug!("Query type detected: {:?} for query: {}", query_type, query_to_execute);
+
+        // Use the same token-boundary-aware transaction classifier as the
+        // failed-state guard so END;/comments reach transaction handling.
+        if crate::query::detect_transaction_command(query_to_execute).is_some() {
+            return Self::execute_transaction(
+                framed,
+                db,
+                session,
+                query_to_execute,
+                query_router,
+            )
+            .await;
+        }
+
         match query_type {
             QueryType::Select => {
                 // debug!("Detected SELECT, calling execute_select for query: {}", query_to_execute);
@@ -1714,39 +1731,17 @@ impl QueryExecutor {
             _ => None, // No validation needed for DELETE or other DML
         };
         
-        // If there was a validation error, send it and return
+        // Propagate validation failures so the caller marks the transaction
+        // failed and emits the error response.
         if let Some(e) = validation_error {
-            let error_response = match &e {
-                PgSqliteError::Validation(pg_err) => {
-                    // Convert PgError to ErrorResponse directly
-                    pg_err.to_error_response()
-                }
-                _ => {
-                    // Default error response for other errors
-                    crate::protocol::ErrorResponse {
-                        severity: "ERROR".to_string(),
-                        code: "23514".to_string(), // check_violation
-                        message: e.to_string(),
-                        detail: None,
-                        hint: None,
-                        position: None,
-                        internal_position: None,
-                        internal_query: None,
-                        where_: None,
-                        schema: None,
-                        table: None,
-                        column: None,
-                        datatype: None,
-                        constraint: None,
-                        file: None,
-                        line: None,
-                        routine: None,
-                    }
-                }
+            let pg_err = match e {
+                PgSqliteError::Validation(pg_err) => pg_err,
+                other => crate::error::PgError::Generic {
+                    code: "23514".to_string(), // check_violation
+                    message: other.to_string(),
+                },
             };
-            framed.send(BackendMessage::ErrorResponse(Box::new(error_response))).await
-                .map_err(PgSqliteError::Io)?;
-            return Ok(());
+            return Err(PgSqliteError::Validation(pg_err));
         }
         
         // Route query through query router if available
@@ -2323,22 +2318,25 @@ impl QueryExecutor {
     where
         T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
     {
-        use crate::query::{QueryTypeDetector, QueryType};
+        use crate::query::{TransactionCommand, detect_transaction_command};
         use crate::protocol::TransactionStatus;
         
         // Check if we're in a failed transaction
         let current_status = session.get_transaction_status().await;
         if current_status == TransactionStatus::InFailedTransaction {
-            // Only ROLLBACK is allowed in a failed transaction
-            if !matches!(QueryTypeDetector::detect_query_type(query), QueryType::Rollback) {
+            // COMMIT of an aborted transaction rolls it back, like ROLLBACK.
+            if !matches!(
+                detect_transaction_command(query),
+                Some(TransactionCommand::Commit | TransactionCommand::Rollback)
+            ) {
                 return Err(PgSqliteError::Protocol(
                     "current transaction is aborted, commands ignored until end of transaction block".to_string()
                 ));
             }
         }
         
-        match QueryTypeDetector::detect_query_type(query) {
-            QueryType::Begin => {
+        match detect_transaction_command(query) {
+            Some(TransactionCommand::Begin) => {
                 // Check if we're already in a transaction
                 if current_status == TransactionStatus::InTransaction {
                     // PostgreSQL behavior: warn but don't fail
@@ -2368,24 +2366,24 @@ impl QueryExecutor {
                         .map_err(PgSqliteError::Io)?;
                 }
             }
-            QueryType::Commit => {
-                // Can't commit a failed transaction
-                if current_status == TransactionStatus::InFailedTransaction {
-                    return Err(PgSqliteError::Protocol(
-                        "current transaction is aborted, commands ignored until end of transaction block".to_string()
-                    ));
-                }
-                tracing::debug!("Executing COMMIT command");
-                db.commit_with_session(&session.id).await?;
-                tracing::debug!("COMMIT executed successfully");
-                
-                // Update transaction status to Idle
+            Some(TransactionCommand::Commit) => {
+                let tag = if current_status == TransactionStatus::InFailedTransaction {
+                    tracing::debug!("Rolling back failed transaction on COMMIT");
+                    db.rollback_with_session(&session.id)
+                        .await
+                        .map_err(|e| PgSqliteError::Protocol(e.to_string()))?;
+                    "ROLLBACK"
+                } else {
+                    tracing::debug!("Executing COMMIT command");
+                    db.commit_with_session(&session.id).await?;
+                    "COMMIT"
+                };
+
                 *session.transaction_status.write().await = TransactionStatus::Idle;
-                tracing::debug!("Transaction status updated to Idle");
-                framed.send(BackendMessage::CommandComplete { tag: "COMMIT".to_string() }).await
+                framed.send(BackendMessage::CommandComplete { tag: tag.to_string() }).await
                     .map_err(PgSqliteError::Io)?;
             }
-            QueryType::Rollback => {
+            Some(TransactionCommand::Rollback) => {
                 // Use the rollback method which handles the "no transaction active" case gracefully
                 db.rollback_with_session(&session.id).await.map_err(|e| PgSqliteError::Protocol(e.to_string()))?;
                 
@@ -2394,7 +2392,11 @@ impl QueryExecutor {
                 framed.send(BackendMessage::CommandComplete { tag: "ROLLBACK".to_string() }).await
                     .map_err(PgSqliteError::Io)?;
             }
-            _ => {}
+            None => {
+                return Err(PgSqliteError::Protocol(format!(
+                    "Invalid transaction command: {query}"
+                )));
+            }
         }
         
         Ok(())

@@ -183,11 +183,30 @@ pub async fn handle_test_connection_with_pool(
     }).await?;
     
     // Main message loop
+    let mut __v29e_error_state = false;
     let result = async {
         while let Some(msg) = framed.next().await {
             let message = msg?;
             debug!("Received message: {:?}", message);
             println!("HANDLE_CONNECTION: Received message: {:?}", message);
+
+            if __v29e_error_state {
+                match &message {
+                    FrontendMessage::Sync => {
+                        __v29e_error_state = false;
+                        framed.send(BackendMessage::ReadyForQuery {
+                            status: *session.transaction_status.read().await,
+                        }).await?;
+                        framed.flush().await?;
+                        continue;
+                    }
+                    FrontendMessage::Terminate => {
+                        __v29e_error_state = false;
+                    }
+                    _ => continue,
+                }
+            }
+
             match message {
                 FrontendMessage::Query(sql) => {
                     info!("Received Query (simple protocol): {}", sql);
@@ -203,11 +222,14 @@ pub async fn handle_test_connection_with_pool(
                                 session.set_transaction_status(TransactionStatus::InFailedTransaction).await;
                             }
                             
-                            let err = ErrorResponse::new(
-                                "ERROR".to_string(),
-                                "42000".to_string(),
-                                format!("Query execution failed: {e}"),
-                            );
+                            let err = match &e {
+                                PgSqliteError::Validation(pg_err) => pg_err.to_error_response(),
+                                _ => ErrorResponse::new(
+                                    "ERROR".to_string(),
+                                    "42000".to_string(),
+                                    format!("Query execution failed: {e}"),
+                                ),
+                            };
                             framed.send(BackendMessage::ErrorResponse(Box::new(err))).await?;
                         }
                     }
@@ -224,12 +246,17 @@ pub async fn handle_test_connection_with_pool(
                     match ExtendedQueryHandler::handle_parse(&mut framed, &db_handler, &session, name, query, param_types).await {
                         Ok(()) => {},
                         Err(e) => {
+                            if session.in_transaction().await {
+                                session.set_transaction_status(TransactionStatus::InFailedTransaction).await;
+                            }
                             let err = ErrorResponse::new(
                                 "ERROR".to_string(),
                                 "42000".to_string(),
                                 format!("Parse failed: {e}"),
                             );
                             framed.send(BackendMessage::ErrorResponse(Box::new(err))).await?;
+                            __v29e_error_state = true;
+                            framed.flush().await?;
                         }
                     }
                 }
@@ -237,12 +264,17 @@ pub async fn handle_test_connection_with_pool(
                     match ExtendedQueryHandler::handle_bind(&mut framed, &session, portal, statement, formats, values, result_formats).await {
                         Ok(()) => {},
                         Err(e) => {
+                            if session.in_transaction().await {
+                                session.set_transaction_status(TransactionStatus::InFailedTransaction).await;
+                            }
                             let err = ErrorResponse::new(
                                 "ERROR".to_string(),
                                 "42000".to_string(),
                                 format!("Bind failed: {e}"),
                             );
                             framed.send(BackendMessage::ErrorResponse(Box::new(err))).await?;
+                            __v29e_error_state = true;
+                            framed.flush().await?;
                         }
                     }
                 }
@@ -251,12 +283,20 @@ pub async fn handle_test_connection_with_pool(
                     match ExtendedQueryHandler::handle_execute(&mut framed, &db_handler, &session, portal, max_rows).await {
                         Ok(()) => {},
                         Err(e) => {
-                            let err = ErrorResponse::new(
-                                "ERROR".to_string(),
-                                "42000".to_string(),
-                                format!("Execute failed: {e}"),
-                            );
+                            if session.in_transaction().await {
+                                session.set_transaction_status(TransactionStatus::InFailedTransaction).await;
+                            }
+                            let err = match &e {
+                                PgSqliteError::Validation(pg_err) => pg_err.to_error_response(),
+                                _ => ErrorResponse::new(
+                                    "ERROR".to_string(),
+                                    "42000".to_string(),
+                                    format!("Execute failed: {e}"),
+                                ),
+                            };
                             framed.send(BackendMessage::ErrorResponse(Box::new(err))).await?;
+                            __v29e_error_state = true;
+                            framed.flush().await?;
                         }
                     }
                 }
@@ -264,12 +304,17 @@ pub async fn handle_test_connection_with_pool(
                     match ExtendedQueryHandler::handle_describe(&mut framed, &session, typ, name).await {
                         Ok(()) => {},
                         Err(e) => {
+                            if session.in_transaction().await {
+                                session.set_transaction_status(TransactionStatus::InFailedTransaction).await;
+                            }
                             let err = ErrorResponse::new(
                                 "ERROR".to_string(),
                                 "42000".to_string(),
                                 format!("Describe failed: {e}"),
                             );
                             framed.send(BackendMessage::ErrorResponse(Box::new(err))).await?;
+                            __v29e_error_state = true;
+                            framed.flush().await?;
                         }
                     }
                 }
@@ -277,12 +322,17 @@ pub async fn handle_test_connection_with_pool(
                     match ExtendedQueryHandler::handle_close(&mut framed, &session, typ, name).await {
                         Ok(()) => {},
                         Err(e) => {
+                            if session.in_transaction().await {
+                                session.set_transaction_status(TransactionStatus::InFailedTransaction).await;
+                            }
                             let err = ErrorResponse::new(
                                 "ERROR".to_string(),
                                 "42000".to_string(),
                                 format!("Close failed: {e}"),
                             );
                             framed.send(BackendMessage::ErrorResponse(Box::new(err))).await?;
+                            __v29e_error_state = true;
+                            framed.flush().await?;
                         }
                     }
                 }

@@ -189,6 +189,34 @@ pub enum QueryType {
     Other,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransactionCommand {
+    Begin,
+    Commit,
+    Rollback,
+}
+
+/// Classify transaction control with token boundaries and comments removed.
+/// Prefix-only checks misclassify identifiers such as `COMMITMENT` as COMMIT.
+pub fn detect_transaction_command(query: &str) -> Option<TransactionCommand> {
+    let stripped = crate::query::strip_sql_comments(query);
+    let trimmed = stripped.trim_start();
+    let end = trimmed
+        .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+        .unwrap_or(trimmed.len());
+    let word = &trimmed[..end];
+
+    if word.eq_ignore_ascii_case("BEGIN") || word.eq_ignore_ascii_case("START") {
+        Some(TransactionCommand::Begin)
+    } else if word.eq_ignore_ascii_case("COMMIT") || word.eq_ignore_ascii_case("END") {
+        Some(TransactionCommand::Commit)
+    } else if word.eq_ignore_ascii_case("ROLLBACK") {
+        Some(TransactionCommand::Rollback)
+    } else {
+        None
+    }
+}
+
 impl QueryType {
     pub fn starts_with_keyword(&self) -> &'static str {
         match self {

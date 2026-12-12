@@ -6,7 +6,7 @@ use crate::types::{DecimalHandler, PgType};
 use std::str::FromStr;
 use crate::cache::{RowDescriptionKey, GLOBAL_ROW_DESCRIPTION_CACHE, GLOBAL_PARAMETER_CACHE, CachedParameterInfo};
 use crate::validator::NumericValidator;
-use crate::query::ParameterParser;
+use crate::query::{ParameterParser, TransactionCommand, detect_transaction_command};
 use crate::PgSqliteError;
 use tokio_util::codec::Framed;
 use futures::SinkExt;
@@ -1324,6 +1324,19 @@ impl ExtendedQueryHandler {
              portal_obj.inferred_param_types.clone())
         };
         
+        if session.get_transaction_status().await
+            == crate::protocol::TransactionStatus::InFailedTransaction
+            && !matches!(
+                detect_transaction_command(&query),
+                Some(TransactionCommand::Commit | TransactionCommand::Rollback)
+            )
+        {
+            return Err(PgSqliteError::Protocol(
+                "current transaction is aborted, commands ignored until end of transaction block"
+                    .to_string(),
+            ));
+        }
+
         // Special logging for orders queries
         if query.contains("orders") && query.contains("customer_id") {
             info!("EXECUTE: Orders query detected!");
@@ -1857,39 +1870,17 @@ impl ExtendedQueryHandler {
             None
         };
         
-        // If there was a validation error, send it and return
+        // Propagate validation failures so the caller enters extended-error
+        // recovery and marks the transaction failed.
         if let Some(e) = validation_error {
-            let error_response = match &e {
-                PgSqliteError::Validation(pg_err) => {
-                    // Convert PgError to ErrorResponse directly
-                    pg_err.to_error_response()
-                }
-                _ => {
-                    // Default error response for other errors
-                    crate::protocol::ErrorResponse {
-                        severity: "ERROR".to_string(),
-                        code: "23514".to_string(), // check_violation
-                        message: e.to_string(),
-                        detail: None,
-                        hint: None,
-                        position: None,
-                        internal_position: None,
-                        internal_query: None,
-                        where_: None,
-                        schema: None,
-                        table: None,
-                        column: None,
-                        datatype: None,
-                        constraint: None,
-                        file: None,
-                        line: None,
-                        routine: None,
-                    }
-                }
+            let pg_err = match e {
+                PgSqliteError::Validation(pg_err) => pg_err,
+                other => crate::error::PgError::Generic {
+                    code: "23514".to_string(), // check_violation
+                    message: other.to_string(),
+                },
             };
-            framed.send(BackendMessage::ErrorResponse(Box::new(error_response))).await
-                .map_err(PgSqliteError::Io)?;
-            return Ok(());
+            return Err(PgSqliteError::Validation(pg_err));
         }
         
         // Convert bound values and substitute parameters
@@ -1934,11 +1925,7 @@ impl ExtendedQueryHandler {
             || query_starts_with_ignore_case(&final_query, "DROP") 
             || query_starts_with_ignore_case(&final_query, "ALTER") {
             Self::execute_ddl(framed, db, session, &final_query).await?;
-        } else if query_starts_with_ignore_case(&final_query, "BEGIN")
-            || query_starts_with_ignore_case(&final_query, "START")
-            || query_starts_with_ignore_case(&final_query, "COMMIT")
-            || query_starts_with_ignore_case(&final_query, "END")
-            || query_starts_with_ignore_case(&final_query, "ROLLBACK") {
+        } else if detect_transaction_command(&final_query).is_some() {
             Self::execute_transaction(framed, db, session, &final_query).await?;
         } else if crate::query::SetHandler::is_set_command(&final_query) {
             // Check if we should skip row description
@@ -5996,20 +5983,44 @@ impl ExtendedQueryHandler {
     where
         T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     {
-        if query_starts_with_ignore_case(query, "BEGIN")
-            || query_starts_with_ignore_case(query, "START") {
-            db.begin_with_session(&session.id).await?;
-            framed.send(BackendMessage::CommandComplete { tag: "BEGIN".to_string() }).await
-                .map_err(PgSqliteError::Io)?;
-        } else if query_starts_with_ignore_case(query, "COMMIT")
-            || query_starts_with_ignore_case(query, "END") {
-            db.commit_with_session(&session.id).await?;
-            framed.send(BackendMessage::CommandComplete { tag: "COMMIT".to_string() }).await
-                .map_err(PgSqliteError::Io)?;
-        } else if query_starts_with_ignore_case(query, "ROLLBACK") {
-            db.rollback_with_session(&session.id).await?;
-            framed.send(BackendMessage::CommandComplete { tag: "ROLLBACK".to_string() }).await
-                .map_err(PgSqliteError::Io)?;
+        use crate::protocol::TransactionStatus;
+
+        match detect_transaction_command(query) {
+            Some(TransactionCommand::Begin) => {
+                db.begin_with_session(&session.id).await?;
+                session
+                    .set_transaction_status(TransactionStatus::InTransaction)
+                    .await;
+                framed.send(BackendMessage::CommandComplete { tag: "BEGIN".to_string() }).await
+                    .map_err(PgSqliteError::Io)?;
+            }
+            Some(TransactionCommand::Commit) => {
+                let tag = if session.get_transaction_status().await
+                    == TransactionStatus::InFailedTransaction
+                {
+                    db.rollback_with_session(&session.id)
+                        .await
+                        .map_err(|e| PgSqliteError::Protocol(e.to_string()))?;
+                    "ROLLBACK"
+                } else {
+                    db.commit_with_session(&session.id).await?;
+                    "COMMIT"
+                };
+                session
+                    .set_transaction_status(TransactionStatus::Idle)
+                    .await;
+                framed.send(BackendMessage::CommandComplete { tag: tag.to_string() }).await
+                    .map_err(PgSqliteError::Io)?;
+            }
+            Some(TransactionCommand::Rollback) => {
+                db.rollback_with_session(&session.id).await?;
+                session
+                    .set_transaction_status(TransactionStatus::Idle)
+                    .await;
+                framed.send(BackendMessage::CommandComplete { tag: "ROLLBACK".to_string() }).await
+                    .map_err(PgSqliteError::Io)?;
+            }
+            None => {}
         }
         
         Ok(())
