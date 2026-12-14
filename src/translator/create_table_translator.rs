@@ -12,6 +12,10 @@ static CREATE_TABLE_REGEX: Lazy<Result<Regex, regex::Error>> = Lazy::new(|| {
     Regex::new(r#"(?is)CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:"([^"]+)"|(\w+))\s*\("#)
 });
 
+static CREATE_TABLE_AS_REGEX: Lazy<Result<Regex, regex::Error>> = Lazy::new(|| {
+    Regex::new(r#"(?is)^\s*CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:"([^"]+)"|(\w+))\s+(.*)$"#)
+});
+
 /// Find the closing parenthesis matching the `(` at `open_index`.
 fn find_matching_paren(sql: &str, open_index: usize) -> Option<usize> {
     let mut depth = 0usize;
@@ -128,6 +132,53 @@ fn extract_column_name(column_def: &str) -> Option<String> {
 /// rejects a column list combined with `AS SELECT`. Wrap the query in a CTE
 /// carrying the explicit column names, then create the table from that CTE;
 /// SQLite preserves the SELECT's inferred column types through the CTE.
+/// Find the top-level `AS` clause that starts a CTAS query, skipping quoted
+/// strings and parenthesized storage options.
+fn find_ctas_query(tail: &str) -> Option<&str> {
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    let mut previous: Option<char> = None;
+    let mut chars = tail.char_indices().peekable();
+
+    while let Some((offset, ch)) = chars.next() {
+        if let Some(q) = quote {
+            if ch == q {
+                if chars.peek().is_some_and(|(_, next)| *next == q) {
+                    chars.next();
+                } else {
+                    quote = None;
+                }
+            }
+            previous = Some(ch);
+            continue;
+        }
+
+        match ch {
+            '\'' | '"' => quote = Some(ch),
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            'A' | 'a' if depth == 0
+                && previous.is_none_or(|p| !(p.is_alphanumeric() || p == '_' || p == '$')) =>
+            {
+                let rest = &tail[offset..];
+                if rest.len() >= 2
+                    && rest.as_bytes()[..2].eq_ignore_ascii_case(b"AS")
+                    && rest[2..]
+                        .chars()
+                        .next()
+                        .is_some_and(|next| next.is_whitespace() || next == '(')
+                {
+                    return Some(rest[2..].trim());
+                }
+            }
+            _ => {}
+        }
+        previous = Some(ch);
+    }
+
+    None
+}
+
 fn ends_with_ascii_case_insensitive(value: &str, suffix: &str) -> bool {
     value.len() >= suffix.len()
         && value.as_bytes()[value.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
@@ -233,13 +284,7 @@ impl CreateTableTranslator {
             let columns_str = &pg_sql[open_paren + 1..close_paren];
             let tail = pg_sql[close_paren + 1..].trim();
             let tail_trimmed = tail.trim_end_matches(';').trim_end();
-            let ctas_query = tail_trimmed
-                .get(..2)
-                .filter(|prefix| prefix.eq_ignore_ascii_case("AS"))
-                .and_then(|_| tail_trimmed.get(2..))
-                .filter(|rest| rest.starts_with(char::is_whitespace) || rest.starts_with('('))
-                .map(str::trim)
-                .filter(|query| !query.is_empty());
+            let ctas_query = find_ctas_query(tail_trimmed).filter(|query| !query.is_empty());
             let (ctas_query, with_no_data) = match ctas_query {
                 Some(query) => {
                     let (query, no_data) = strip_ctas_data_modifier(query);
@@ -301,6 +346,13 @@ impl CreateTableTranslator {
                 enum_columns: context.enum_columns,
                 array_columns: context.array_columns,
             })
+        } else if let Some(sql) = Self::translate_plain_ctas(pg_sql) {
+            Ok(CreateTableResult {
+                sql,
+                type_mappings: type_mapping,
+                enum_columns: Vec::new(),
+                array_columns: Vec::new(),
+            })
         } else {
             // Not a CREATE TABLE statement, return as-is
             Ok(CreateTableResult {
@@ -309,6 +361,53 @@ impl CreateTableTranslator {
                 enum_columns: Vec::new(),
                 array_columns: Vec::new(),
             })
+        }
+    }
+
+    fn translate_plain_ctas(pg_sql: &str) -> Option<String> {
+        let regex = CREATE_TABLE_AS_REGEX.as_ref().ok()?;
+        let captures = regex.captures(pg_sql)?;
+        let (_, table_name_for_output) = if let Some(quoted) = captures.get(1) {
+            (
+                quoted.as_str(),
+                format!("\"{}\"", quoted.as_str()),
+            )
+        } else {
+            let unquoted = captures.get(2)?;
+            (unquoted.as_str(), unquoted.as_str().to_string())
+        };
+        let tail = captures
+            .get(3)?
+            .as_str()
+            .trim()
+            .trim_end_matches(';')
+            .trim_end();
+        let query = find_ctas_query(tail)?;
+        if query.is_empty() {
+            return None;
+        }
+        let (query, with_no_data) = strip_ctas_data_modifier(query);
+        let table_name_start = captures.get(1).or_else(|| captures.get(2)).map_or(0, |m| m.start());
+        let header = pg_sql[..table_name_start]
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_uppercase();
+        let if_not_exists = if header.ends_with("IF NOT EXISTS") {
+            "IF NOT EXISTS "
+        } else {
+            ""
+        };
+        if with_no_data {
+            Some(format!(
+                "CREATE TABLE {}{} AS SELECT * FROM ({}) WHERE 0",
+                if_not_exists, table_name_for_output, query
+            ))
+        } else {
+            Some(format!(
+                "CREATE TABLE {}{} AS {}",
+                if_not_exists, table_name_for_output, query
+            ))
         }
     }
     

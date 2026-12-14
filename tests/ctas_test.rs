@@ -80,6 +80,44 @@ async fn ctas_with_data_modifiers_are_honored() {
 }
 
 #[tokio::test]
+async fn plain_ctas_data_modifiers_are_honored() {
+    let server = setup().await;
+
+    server
+        .client
+        .simple_query("CREATE TABLE plain_empty AS SELECT name FROM src WITH NO DATA")
+        .await
+        .expect("plain CTAS WITH NO DATA should succeed");
+    assert_eq!(first_column(&server.client, "SELECT count(*) FROM plain_empty").await, vec!["0"]);
+
+    server
+        .client
+        .simple_query("CREATE TABLE plain_data AS SELECT name FROM src WITH DATA")
+        .await
+        .expect("plain CTAS WITH DATA should succeed");
+    assert_eq!(first_column(&server.client, "SELECT count(*) FROM plain_data").await, vec!["1"]);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn ctas_with_storage_options_before_as_copies_rows() {
+    let server = setup().await;
+
+    server
+        .client
+        .simple_query(
+            "CREATE TABLE opts_snap (name) WITH (fillfactor = 70) AS SELECT name FROM src",
+        )
+        .await
+        .expect("CTAS with storage options should succeed");
+    assert_eq!(first_column(&server.client, "SELECT count(*) FROM opts_snap").await, vec!["1"]);
+    assert_eq!(first_column(&server.client, "SELECT name FROM opts_snap").await, vec!["alice"]);
+
+    server.abort();
+}
+
+#[tokio::test]
 async fn ctas_column_mismatch_error_does_not_expose_internal_prefix() {
     let server = setup().await;
 
