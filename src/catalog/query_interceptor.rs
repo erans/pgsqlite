@@ -1981,7 +1981,7 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
         
         // Check for cache status query
         if lower_query.contains("select * from pgsqlite_cache_status") {
-            let (columns, rows) = crate::cache::format_cache_status_as_table();
+            let (columns, rows) = crate::cache::format_cache_status_as_table(db.get_query_cache());
             let rows_affected = rows.len();
             let response = DbResponse {
                 columns,

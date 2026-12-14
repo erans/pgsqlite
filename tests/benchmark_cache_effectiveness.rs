@@ -1,6 +1,5 @@
 use std::time::{Duration, Instant};
 use pgsqlite::session::DbHandler;
-use pgsqlite::session::GLOBAL_QUERY_CACHE;
 
 /// Benchmark to measure the effectiveness of the query cache
 /// Run with: cargo test benchmark_cache_effectiveness -- --ignored --nocapture
@@ -41,7 +40,7 @@ fn benchmark_cache_effectiveness() {
     }
     
     // Clear cache to start fresh
-    GLOBAL_QUERY_CACHE.clear();
+    db.get_query_cache().clear();
     
     // Test queries - mix of simple and complex, decimal and non-decimal
     let test_queries = vec![
@@ -68,7 +67,7 @@ fn benchmark_cache_effectiveness() {
     
     for (query_name, query) in test_queries {
         // Clear metrics for this query
-        let initial_metrics = GLOBAL_QUERY_CACHE.get_metrics();
+        let initial_metrics = db.get_query_cache().get_metrics();
         
         // First run (cache miss)
         let start = Instant::now();
@@ -94,7 +93,7 @@ fn benchmark_cache_effectiveness() {
         let speedup = first_run_time.as_secs_f64() / avg_cached_time.as_secs_f64();
         
         // Get cache metrics
-        let final_metrics = GLOBAL_QUERY_CACHE.get_metrics();
+        let final_metrics = db.get_query_cache().get_metrics();
         let queries_for_this_test = final_metrics.total_queries - initial_metrics.total_queries;
         let hits_for_this_test = final_metrics.cache_hits - initial_metrics.cache_hits;
         let hit_rate = if queries_for_this_test > 0 {
@@ -114,7 +113,7 @@ fn benchmark_cache_effectiveness() {
     
     // Overall cache statistics
     println!("\n=== Overall Cache Statistics ===");
-    let final_metrics = GLOBAL_QUERY_CACHE.get_metrics();
+    let final_metrics = db.get_query_cache().get_metrics();
     let overall_hit_rate = if final_metrics.total_queries > 0 {
         (final_metrics.cache_hits as f64 / final_metrics.total_queries as f64) * 100.0
     } else {
@@ -131,7 +130,7 @@ fn benchmark_cache_effectiveness() {
     println!("\n=== Query Normalization Test ===");
     
     // Clear cache for normalization test
-    GLOBAL_QUERY_CACHE.clear();
+    db.get_query_cache().clear();
     
     let normalized_queries = ["SELECT * FROM users WHERE id = 1",
         "select * from users where id = 1",
@@ -147,7 +146,7 @@ fn benchmark_cache_effectiveness() {
         let elapsed = start.elapsed();
         normalization_times.push(elapsed);
         
-        let metrics = GLOBAL_QUERY_CACHE.get_metrics();
+        let metrics = db.get_query_cache().get_metrics();
         println!("Query {}: {:>7.3}ms (Total hits: {})", 
             i + 1, 
             elapsed.as_secs_f64() * 1000.0,
@@ -197,7 +196,7 @@ fn benchmark_cache_disabled_comparison() {
             db.execute("INSERT INTO test_table2 VALUES (1, 10.50), (2, 20.75)").await.unwrap();
         });
         
-        GLOBAL_QUERY_CACHE.clear();
+        db.get_query_cache().clear();
         
         let iterations = 100;
         let start = Instant::now();
@@ -217,12 +216,9 @@ fn benchmark_cache_disabled_comparison() {
             total_time.as_secs_f64() * 1000.0,
             avg_time.as_secs_f64() * 1000.0
         );
+        let metrics = db.get_query_cache().get_metrics();
+        println!("  Hit rate: {:.1}%", (metrics.cache_hits as f64 / metrics.total_queries.max(1) as f64) * 100.0);
     }
-    
-    // Get cache stats
-    let metrics = GLOBAL_QUERY_CACHE.get_metrics();
-    println!("\nCache statistics:");
-    println!("Hit rate: {:.1}%", (metrics.cache_hits as f64 / metrics.total_queries as f64) * 100.0);
     
     // Note: To truly test with cache disabled, you would need to modify the code
     // to bypass the cache. This comparison shows the benefit of having the cache.

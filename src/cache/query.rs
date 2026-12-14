@@ -139,6 +139,11 @@ impl QueryCache {
         self.metrics.read().unwrap().clone()
     }
 
+    /// Get cache capacity
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
     /// Normalize query for cache key
     /// Removes extra whitespace, lowercases keywords, but preserves string literals
     pub fn normalize_query(query: &str) -> String {

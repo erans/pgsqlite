@@ -184,11 +184,14 @@ async fn main() -> Result<()> {
     
     // Start periodic cache metrics logging
     let cache_metrics_interval = config.cache_metrics_interval_duration();
+    let db_registry_metrics = db_registry.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(cache_metrics_interval);
         loop {
             interval.tick().await;
-            pgsqlite::cache::log_cache_status();
+            for handler in db_registry_metrics.values() {
+                pgsqlite::cache::log_cache_status(handler.get_query_cache());
+            }
         }
     });
 

@@ -1,4 +1,4 @@
-use crate::session::GLOBAL_QUERY_CACHE;
+use crate::cache::QueryCache;
 use crate::session::db_handler::DbRows;
 
 /// Cache status information
@@ -14,9 +14,9 @@ pub struct CacheStatus {
 }
 
 /// Get current cache status
-pub fn get_cache_status() -> CacheStatus {
-    let metrics = GLOBAL_QUERY_CACHE.get_metrics();
-    let (cache_size, _) = GLOBAL_QUERY_CACHE.stats();
+pub fn get_cache_status(query_cache: &QueryCache) -> CacheStatus {
+    let metrics = query_cache.get_metrics();
+    let (cache_size, _) = query_cache.stats();
     
     let hit_rate = if metrics.total_queries > 0 {
         (metrics.cache_hits as f64 / metrics.total_queries as f64) * 100.0
@@ -31,13 +31,13 @@ pub fn get_cache_status() -> CacheStatus {
         hit_rate,
         evictions: metrics.evictions,
         cache_size,
-        cache_capacity: 1000, // From GLOBAL_QUERY_CACHE initialization
+        cache_capacity: query_cache.capacity(),
     }
 }
 
 /// Format cache status as a PostgreSQL result set
-pub fn format_cache_status_as_table() -> (Vec<String>, DbRows) {
-    let status = get_cache_status();
+pub fn format_cache_status_as_table(query_cache: &QueryCache) -> (Vec<String>, DbRows) {
+    let status = get_cache_status(query_cache);
     
     let columns = vec![
         "metric".to_string(),
@@ -79,8 +79,8 @@ pub fn format_cache_status_as_table() -> (Vec<String>, DbRows) {
 }
 
 /// Log cache status to tracing
-pub fn log_cache_status() {
-    let status = get_cache_status();
+pub fn log_cache_status(query_cache: &QueryCache) {
+    let status = get_cache_status(query_cache);
     
     tracing::info!(
         "Query Cache Status - Total: {}, Hits: {} ({:.1}%), Misses: {}, Evictions: {}, Size: {}/{}",

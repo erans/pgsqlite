@@ -3,16 +3,16 @@ use uuid::Uuid;
 use rusqlite::OptionalExtension;
 use regex::Regex;
 use once_cell::sync::Lazy;
-use crate::cache::SchemaCache;
+use crate::cache::{ParameterTypeCache, QueryCache, SchemaCache};
 use crate::optimization::{OptimizationManager, statement_cache_optimizer::StatementCacheOptimizer};
 use crate::error_message;
 use crate::query::{
     QueryTypeDetector, QueryType, process_query,
-    executor::{extract_table_name_from_create, should_store_create_table_metadata},
+    executor::{TableSchemaInfo, extract_table_name_from_create, should_store_create_table_metadata},
 };
 use crate::config::Config;
 use crate::migration::MigrationRunner;
-use crate::validator::StringConstraintValidator;
+use crate::validator::{NumericValidator, StringConstraintValidator};
 use crate::session::ConnectionManager;
 use crate::ddl::CommentDdlHandler;
 use crate::PgSqliteError;
@@ -56,7 +56,12 @@ pub type DbRows = Vec<Vec<Option<Vec<u8>>>>;
 pub struct DbHandler {
     connection_manager: Arc<ConnectionManager>,
     schema_cache: Arc<SchemaCache>,
+    table_schema_cache: Arc<parking_lot::RwLock<std::collections::HashMap<String, TableSchemaInfo>>>,
+    parameter_cache: Arc<ParameterTypeCache>,
+    query_cache: Arc<QueryCache>,
+    catalog_cols_cache: Arc<parking_lot::Mutex<std::collections::HashMap<String, Vec<String>>>>,
     string_validator: Arc<StringConstraintValidator>,
+    numeric_validator: Arc<NumericValidator>,
     statement_cache_optimizer: Arc<StatementCacheOptimizer>,
     sql_injection_detector: Arc<SqlInjectionDetector>,
     pub(crate) db_path: String,
@@ -324,7 +329,18 @@ impl DbHandler {
         Ok(Self {
             connection_manager,
             schema_cache: Arc::new(SchemaCache::new(config.schema_cache_ttl)),
+            table_schema_cache: Arc::new(parking_lot::RwLock::new(std::collections::HashMap::new())),
+            parameter_cache: Arc::new(ParameterTypeCache::new(
+                config.param_cache_size,
+                config.param_cache_ttl_duration(),
+            )),
+            query_cache: Arc::new(QueryCache::new(
+                config.query_cache_size,
+                config.query_cache_ttl,
+            )),
+            catalog_cols_cache: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
             string_validator: Arc::new(StringConstraintValidator::new()),
+            numeric_validator: Arc::new(NumericValidator::new()),
             statement_cache_optimizer,
             sql_injection_detector: Arc::new(SqlInjectionDetector::new()),
             db_path: db_path.to_string(),
@@ -2639,11 +2655,53 @@ impl DbHandler {
     pub fn get_schema_cache(&self) -> &Arc<SchemaCache> {
         &self.schema_cache
     }
-    
+
+    pub fn get_table_schema_cache(
+        &self,
+    ) -> &Arc<parking_lot::RwLock<std::collections::HashMap<String, TableSchemaInfo>>> {
+        &self.table_schema_cache
+    }
+
+    pub fn invalidate_table_schema_cache(&self, table_name: &str) {
+        self.table_schema_cache.write().remove(table_name);
+        self.query_cache.invalidate_table(table_name);
+        self.parameter_cache.clear();
+        self.catalog_cols_cache.lock().clear();
+        self.numeric_validator.invalidate_cache(table_name);
+        debug!("Invalidated schema cache for table: {}", table_name);
+    }
+
+    pub fn invalidate_all_table_schema_cache(&self) {
+        self.table_schema_cache.write().clear();
+        self.query_cache.clear();
+        self.parameter_cache.clear();
+        self.catalog_cols_cache.lock().clear();
+        self.numeric_validator.clear_cache();
+        debug!("Invalidated all schema cache");
+    }
+
+    pub fn get_parameter_cache(&self) -> &Arc<ParameterTypeCache> {
+        &self.parameter_cache
+    }
+
+    pub fn get_query_cache(&self) -> &Arc<QueryCache> {
+        &self.query_cache
+    }
+
+    pub fn get_catalog_cols_cache(
+        &self,
+    ) -> &Arc<parking_lot::Mutex<std::collections::HashMap<String, Vec<String>>>> {
+        &self.catalog_cols_cache
+    }
+
     pub fn get_string_validator(&self) -> &Arc<StringConstraintValidator> {
         &self.string_validator
     }
-    
+
+    pub fn get_numeric_validator(&self) -> &Arc<NumericValidator> {
+        &self.numeric_validator
+    }
+
     pub fn get_statement_cache_optimizer(&self) -> &Arc<StatementCacheOptimizer> {
         &self.statement_cache_optimizer
     }
