@@ -114,32 +114,35 @@ impl ExtendedQueryHandler {
             // For unnamed statements, check if we have cached info about this query
             // This is important for benchmarks that use parameterized queries
             if let Some(cached_info) = db.get_parameter_cache().get(&query) {
-                // Translate the query for cached statements too
-                // In per-session mode, we can't get a connection during parse,
-                // so we'll translate without connection (which handles most cases)
-                let translated_query = if CastTranslator::needs_translation(&query) {
-                    Some(CastTranslator::translate_query(&query, None))
-                } else {
-                    None
-                };
-                
-                // We already know about this query, create a fast prepared statement
-                let stmt = PreparedStatement {
-                    query: query.clone(),
-                    translated_query,
-                    param_types: cached_info.param_types.clone(),
-                    param_formats: vec![0; cached_info.param_types.len()],
-                    field_descriptions: Vec::new(), // Will be populated during bind/execute
-                    translation_metadata: None,
-                    projection_metadata: None,
-                };
-                
-                // Store as unnamed statement
-                session.prepared_statements.write().await.insert(String::new(), stmt);
-                
-                framed.send(BackendMessage::ParseComplete).await
-                    .map_err(PgSqliteError::Io)?;
-                return Ok(());
+                // Skip this fast path when normalization would change the query;
+                // otherwise field descriptions are computed from the raw SQL while
+                // execution uses the normalized SQL.
+                let cleaned = crate::query::strip_sql_comments(&query);
+                if crate::translator::normalize_query(&cleaned).as_ref() == query {
+                    let translated_query = if CastTranslator::needs_translation(&query) {
+                        Some(CastTranslator::translate_query(&query, None))
+                    } else {
+                        None
+                    };
+
+                    // We already know about this query, create a fast prepared statement
+                    let stmt = PreparedStatement {
+                        query: query.clone(),
+                        translated_query,
+                        param_types: cached_info.param_types.clone(),
+                        param_formats: vec![0; cached_info.param_types.len()],
+                        field_descriptions: Vec::new(), // Will be populated during bind/execute
+                        translation_metadata: None,
+                        projection_metadata: None,
+                    };
+
+                    // Store as unnamed statement
+                    session.prepared_statements.write().await.insert(String::new(), stmt);
+
+                    framed.send(BackendMessage::ParseComplete).await
+                        .map_err(PgSqliteError::Io)?;
+                    return Ok(());
+                }
             }
         }
         

@@ -75,6 +75,23 @@ async fn protocol_parity_for_simple_path_normalizers() {
 }
 
 #[tokio::test]
+async fn repeated_parse_with_parameter_cache_still_describes_columns() {
+    let server = setup_test_server_with_init(|_| Box::pin(async { Ok(()) })).await;
+
+    let sql = "SELECT E'foo' AS v WHERE $1::int = 1";
+    for attempt in 0..2 {
+        let rows = server
+            .client
+            .query(sql, &[&1i32])
+            .await
+            .unwrap_or_else(|e| panic!("attempt {attempt} failed: {e}"));
+        assert_eq!(rows.len(), 1);
+    }
+
+    server.abort();
+}
+
+#[tokio::test]
 async fn unsupported_array_and_lateral_rewrites_do_not_return_fabricated_data() {
     let server = setup_test_server_with_init(|_| Box::pin(async { Ok(()) })).await;
 
