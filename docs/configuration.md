@@ -22,13 +22,15 @@ pgsqlite can be configured through:
 | In-Memory | `--in-memory` | `PGSQLITE_IN_MEMORY` | `false` | Use in-memory SQLite database |
 | Socket Directory | `--socket-dir` | `PGSQLITE_SOCKET_DIR` | `/tmp` | Directory for Unix domain socket |
 | No TCP | `--no-tcp` | `PGSQLITE_NO_TCP` | `false` | Disable TCP listener, use only Unix socket |
-| Hide Internal Tables | `--hide-internal-tables` | `PGSQLITE_HIDE_INTERNAL_TABLES` | `false` | Hide pgsqlite's internal `__pgsqlite_*` tables and their indexes from client `sqlite_master` / `sqlite_schema` reads. See [notes below](#hide-internal-tables). |
+| Hide Internal Tables | `--hide-internal-tables` | `PGSQLITE_HIDE_INTERNAL_TABLES` | `false` | Hide pgsqlite's internal objects (bookkeeping tables and materialized catalog relations) from client `sqlite_master` / `sqlite_schema` reads. See [notes below](#hide-internal-tables). |
 
 #### Hide Internal Tables
 
 `--hide-internal-tables` rewrites client references to `sqlite_master` /
-`sqlite_schema` into a filtered relation, so pgsqlite's own `__pgsqlite_*`
-bookkeeping objects and the indexes they own are not listed.
+`sqlite_schema` into a filtered relation, so pgsqlite's own bookkeeping objects
+and materialized catalog relations are not listed. The exact names come from
+the same internal-relation registry that drives namespace assignment, so user
+objects named `pg_*` or `information_schema_*` stay visible.
 
 **Where the rewrite applies.** Read contexts only:
 
@@ -58,6 +60,11 @@ CREATE VIEW v AS SELECT name FROM (SELECT * FROM sqlite_master
     AND (tbl_name IS NULL OR SUBSTR(tbl_name, 1, 11) <> '__pgsqlite_')) AS sqlite_master
 ```
 
+The full generated predicate also excludes each materialized catalog relation by
+exact name, encoded as hexadecimal text values so the generated SQL does not
+look like a direct catalog reference; the example above is abbreviated for
+readability.
+
 That text is what you get back from `sqlite_master.sql` and from
 `information_schema.views.view_definition` — so a definition intended to hide the
 internal prefix ends up displaying it. Two further consequences follow from the
@@ -68,9 +75,11 @@ SELECT` is unaffected — SQLite stores the expanded column list, not the select
 so it is a clean one-shot filtered copy.
 
 **Scope.** Hiding is listing-only, not access control. The internal tables remain
-queryable when named explicitly (`SELECT * FROM __pgsqlite_schema`), and the flag
-does not affect the materialized `pg_*` / `information_schema_*` relations or
-`PRAGMA table_list`.
+queryable when named explicitly (`SELECT * FROM __pgsqlite_schema` or
+`SELECT * FROM pg_constraint`), and the flag does not affect `PRAGMA table_list`.
+The filter covers pgsqlite's `__pgsqlite_*` bookkeeping objects, its materialized
+`pg_*` / `information_schema_*` relations, and indexes or triggers owned by any
+of them.
 
 ### SSL/TLS Configuration
 
