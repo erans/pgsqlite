@@ -9,8 +9,426 @@ use once_cell::sync::Lazy;
 // Pre-compiled regex patterns
 static CREATE_TABLE_REGEX: Lazy<Result<Regex, regex::Error>> = Lazy::new(|| {
     // Updated regex to handle quoted table names like "django_migrations"
-    Regex::new(r#"(?is)CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:"([^"]+)"|(\w+))\s*\((.*)\)"#)
+    Regex::new(r#"(?is)CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:"((?:""|[^"])+)"|(\w+))\s*\("#)
 });
+
+static CREATE_TABLE_AS_REGEX: Lazy<Result<Regex, regex::Error>> = Lazy::new(|| {
+    Regex::new(r#"(?is)^\s*CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:"((?:""|[^"])+)"|(\w+))\s+(.*)$"#)
+});
+
+/// Find the closing parenthesis matching the `(` at `open_index`.
+fn find_matching_paren(sql: &str, open_index: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    let mut chars = sql[open_index..].char_indices().peekable();
+
+    while let Some((offset, ch)) = chars.next() {
+        if let Some(q) = quote {
+            if ch == q {
+                if chars.peek().is_some_and(|(_, next)| *next == q) {
+                    chars.next();
+                } else {
+                    quote = None;
+                }
+            }
+            continue;
+        }
+
+        if ch == '-' && chars.peek().is_some_and(|(_, next)| *next == '-') {
+            chars.next();
+            for (_, comment_ch) in chars.by_ref() {
+                if comment_ch == '\n' {
+                    break;
+                }
+            }
+            continue;
+        }
+        if ch == '/' && chars.peek().is_some_and(|(_, next)| *next == '*') {
+            chars.next();
+            let mut previous = '\0';
+            for (_, comment_ch) in chars.by_ref() {
+                if previous == '*' && comment_ch == '/' {
+                    break;
+                }
+                previous = comment_ch;
+            }
+            continue;
+        }
+
+        match ch {
+            '\'' | '"' => quote = Some(ch),
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(open_index + offset);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    None
+}
+
+/// Split a comma-separated column list at top level, respecting parentheses
+/// and quoted identifiers/strings.
+fn split_top_level_commas(value: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    let mut chars = value.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if let Some(q) = quote {
+            current.push(ch);
+            if ch == q {
+                if chars.peek() == Some(&q) {
+                    current.push(chars.next().unwrap());
+                } else {
+                    quote = None;
+                }
+            }
+            continue;
+        }
+
+        if ch == '-' && chars.peek() == Some(&'-') {
+            chars.next();
+            for c in chars.by_ref() {
+                if c == '\n' {
+                    break;
+                }
+            }
+            if current.chars().last().is_some_and(|c| !c.is_whitespace()) {
+                current.push(' ');
+            }
+            continue;
+        }
+        if ch == '/' && chars.peek() == Some(&'*') {
+            chars.next();
+            let mut previous = '\0';
+            for c in chars.by_ref() {
+                if previous == '*' && c == '/' {
+                    break;
+                }
+                previous = c;
+            }
+            if current.chars().last().is_some_and(|c| !c.is_whitespace()) {
+                current.push(' ');
+            }
+            continue;
+        }
+
+        match ch {
+            '\'' | '"' => {
+                quote = Some(ch);
+                current.push(ch);
+            }
+            '(' => {
+                depth += 1;
+                current.push(ch);
+            }
+            ')' => {
+                depth = depth.saturating_sub(1);
+                current.push(ch);
+            }
+            ',' if depth == 0 => {
+                parts.push(current.trim().to_string());
+                current.clear();
+            }
+            _ => current.push(ch),
+        }
+    }
+
+    if !current.trim().is_empty() {
+        parts.push(current.trim().to_string());
+    }
+    parts
+}
+
+fn extract_column_name(column_def: &str) -> Option<String> {
+    let trimmed = column_def.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('\'') {
+        return None;
+    }
+    if trimmed.starts_with('"') {
+        let mut chars = trimmed.char_indices().peekable();
+        chars.next();
+        while let Some((offset, ch)) = chars.next() {
+            if ch == '"' {
+                if chars.peek().is_some_and(|(_, next)| *next == '"') {
+                    chars.next();
+                } else {
+                    return Some(trimmed[..=offset].to_string());
+                }
+            }
+        }
+        return None;
+    }
+    let end = trimmed
+        .find(|c: char| c.is_whitespace() || c == '(')
+        .unwrap_or(trimmed.len());
+    let name = trimmed[..end].trim();
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+/// `CREATE TABLE t (a, b) AS SELECT ...` is valid PostgreSQL but SQLite
+/// rejects a column list combined with `AS SELECT`. Wrap the query in a CTE
+/// carrying the explicit column names, then create the table from that CTE;
+/// SQLite preserves the SELECT's inferred column types through the CTE.
+/// Find the top-level `AS` clause that starts a CTAS query, skipping quoted
+/// strings and parenthesized storage options.
+fn find_ctas_query(tail: &str) -> Option<&str> {
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    let mut previous: Option<char> = None;
+    let mut chars = tail.char_indices().peekable();
+
+    while let Some((offset, ch)) = chars.next() {
+        if let Some(q) = quote {
+            if ch == q {
+                if chars.peek().is_some_and(|(_, next)| *next == q) {
+                    chars.next();
+                } else {
+                    quote = None;
+                }
+            }
+            previous = Some(ch);
+            continue;
+        }
+
+        if ch == '-' && chars.peek().is_some_and(|(_, next)| *next == '-') {
+            chars.next();
+            for (_, comment_ch) in chars.by_ref() {
+                if comment_ch == '\n' {
+                    break;
+                }
+            }
+            previous = Some(' ');
+            continue;
+        }
+        if ch == '/' && chars.peek().is_some_and(|(_, next)| *next == '*') {
+            chars.next();
+            let mut comment_previous = '\0';
+            for (_, comment_ch) in chars.by_ref() {
+                if comment_previous == '*' && comment_ch == '/' {
+                    break;
+                }
+                comment_previous = comment_ch;
+            }
+            previous = Some(' ');
+            continue;
+        }
+
+        match ch {
+            '\'' | '"' => quote = Some(ch),
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            'A' | 'a' if depth == 0
+                && previous.is_none_or(|p| !(p.is_alphanumeric() || p == '_' || p == '$')) =>
+            {
+                let rest = &tail[offset..];
+                if rest.len() >= 2
+                    && rest.as_bytes()[..2].eq_ignore_ascii_case(b"AS")
+                    && (rest[2..]
+                        .chars()
+                        .next()
+                        .is_some_and(|next| next.is_whitespace() || next == '(')
+                        || rest[2..].starts_with("--")
+                        || rest[2..].starts_with("/*"))
+                {
+                    return Some(rest[2..].trim());
+                }
+            }
+            _ => {}
+        }
+        previous = Some(ch);
+    }
+
+    None
+}
+
+fn split_trailing_comments(query: &str) -> (&str, &str) {
+    let mut quote: Option<char> = None;
+    let mut last_code_end = 0usize;
+    let mut chars = query.char_indices().peekable();
+
+    while let Some((offset, ch)) = chars.next() {
+        if let Some(q) = quote {
+            last_code_end = offset + ch.len_utf8();
+            if ch == q {
+                if chars.peek().is_some_and(|(_, next)| *next == q) {
+                    let (next_offset, next_char) = chars.next().unwrap();
+                    last_code_end = next_offset + next_char.len_utf8();
+                } else {
+                    quote = None;
+                }
+            }
+            continue;
+        }
+
+        if ch == '-' && chars.peek().is_some_and(|(_, next)| *next == '-') {
+            chars.next();
+            for (_, comment_ch) in chars.by_ref() {
+                if comment_ch == '\n' {
+                    break;
+                }
+            }
+            continue;
+        }
+        if ch == '/' && chars.peek().is_some_and(|(_, next)| *next == '*') {
+            chars.next();
+            let mut previous = '\0';
+            for (_, comment_ch) in chars.by_ref() {
+                if previous == '*' && comment_ch == '/' {
+                    break;
+                }
+                previous = comment_ch;
+            }
+            continue;
+        }
+
+        if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+            last_code_end = offset + ch.len_utf8();
+        } else if !ch.is_whitespace() {
+            last_code_end = offset + ch.len_utf8();
+        }
+    }
+
+    (&query[..last_code_end], &query[last_code_end..])
+}
+
+fn top_level_words(query: &str) -> Vec<(String, usize)> {
+    let mut tokens = Vec::new();
+    let mut quote: Option<char> = None;
+    let mut depth = 0usize;
+    let mut chars = query.char_indices().peekable();
+
+    while let Some((offset, ch)) = chars.next() {
+        if let Some(q) = quote {
+            if ch == q {
+                if chars.peek().is_some_and(|(_, next)| *next == q) {
+                    chars.next();
+                } else {
+                    quote = None;
+                }
+            }
+            continue;
+        }
+
+        if ch == '-' && chars.peek().is_some_and(|(_, next)| *next == '-') {
+            chars.next();
+            for (_, comment_ch) in chars.by_ref() {
+                if comment_ch == '\n' {
+                    break;
+                }
+            }
+            continue;
+        }
+        if ch == '/' && chars.peek().is_some_and(|(_, next)| *next == '*') {
+            chars.next();
+            let mut previous = '\0';
+            for (_, comment_ch) in chars.by_ref() {
+                if previous == '*' && comment_ch == '/' {
+                    break;
+                }
+                previous = comment_ch;
+            }
+            continue;
+        }
+
+        match ch {
+            '\'' | '"' => quote = Some(ch),
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            c if depth == 0 && (c.is_alphanumeric() || c == '_' || c == '$') => {
+                let start = offset;
+                let mut end = offset + c.len_utf8();
+                while let Some((next_offset, next_ch)) = chars.peek().copied() {
+                    if next_ch.is_alphanumeric() || next_ch == '_' || next_ch == '$' {
+                        end = next_offset + next_ch.len_utf8();
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                tokens.push((query[start..end].to_string(), start));
+            }
+            _ => {}
+        }
+    }
+
+    tokens
+}
+
+/// Strip a trailing PostgreSQL CTAS `WITH [NO] DATA` modifier. Returns the
+/// query without the modifier, whether `NO DATA` was requested, and any
+/// trailing comments that should be re-appended after the generated SQL.
+fn strip_ctas_data_modifier(query: &str) -> (&str, bool, &str) {
+    let (code, trailing) = split_trailing_comments(query);
+    let trimmed = code.trim_end();
+    let words = top_level_words(trimmed);
+    let modifier_start = if words.len() >= 3
+        && words[words.len() - 1].0.eq_ignore_ascii_case("DATA")
+        && words[words.len() - 2].0.eq_ignore_ascii_case("NO")
+        && words[words.len() - 3].0.eq_ignore_ascii_case("WITH")
+    {
+        Some((words[words.len() - 3].1, true))
+    } else if words.len() >= 2
+        && words[words.len() - 1].0.eq_ignore_ascii_case("DATA")
+        && words[words.len() - 2].0.eq_ignore_ascii_case("WITH")
+    {
+        Some((words[words.len() - 2].1, false))
+    } else {
+        None
+    };
+
+    if let Some((start, no_data)) = modifier_start {
+        return (trimmed[..start].trim_end(), no_data, trailing);
+    }
+    (query, false, "")
+}
+
+fn strip_outer_parentheses(mut query: &str) -> &str {
+    loop {
+        let trimmed = query.trim();
+        if !trimmed.starts_with('(') {
+            return trimmed;
+        }
+        let Some(close) = find_matching_paren(trimmed, 0) else {
+            return trimmed;
+        };
+        if close + 1 != trimmed.len() {
+            return trimmed;
+        }
+        query = trimmed[1..close].trim();
+    }
+}
+
+fn translate_ctas_with_columns(
+    if_not_exists: &str,
+    table_name_for_output: &str,
+    column_names: &[String],
+    query: &str,
+    with_no_data: bool,
+) -> String {
+    let cte_name = format!("ctas_source_{}", uuid::Uuid::new_v4().simple());
+    format!(
+        "CREATE TABLE {}{} AS WITH {}({}) AS ({}\n) SELECT * FROM {}{}",
+        if_not_exists,
+        table_name_for_output,
+        cte_name,
+        column_names.join(", "),
+        query,
+        cte_name,
+        if with_no_data { " WHERE 0" } else { "" }
+    )
+}
 
 #[derive(Debug)]
 pub struct CreateTableResult {
@@ -59,25 +477,39 @@ impl CreateTableTranslator {
         let regex = CREATE_TABLE_REGEX.as_ref()
             .map_err(|e| PgSqliteError::Protocol(format!("Regex compilation error: {}", e)))?;
         if let Some(captures) = regex.captures(pg_sql) {
+            let open_paren = captures.get(0).map_or(0, |m| m.end() - 1);
+            let close_paren = find_matching_paren(pg_sql, open_paren)
+                .ok_or_else(|| PgSqliteError::Protocol("Unclosed CREATE TABLE column list".to_string()))?;
             // Handle both quoted and unquoted table names
             let (table_name, table_name_for_output) = if let Some(quoted) = captures.get(1) {
                 // quoted name - preserve quotes in output
-                (quoted.as_str(), format!("\"{}\"", quoted.as_str()))
+                (
+                    quoted.as_str().replace("\"\"", "\""),
+                    format!("\"{}\"", quoted.as_str()),
+                )
             } else if let Some(unquoted) = captures.get(2) {
                 // unquoted name - use as-is
                 let name = unquoted.as_str();
-                (name, name.to_string())
+                (name.to_string(), name.to_string())
             } else {
                 return Err(PgSqliteError::Protocol("Could not extract table name".to_string()));
             };
-            let columns_str = captures.get(3)
-                .ok_or_else(|| PgSqliteError::Protocol("Could not extract column definitions".to_string()))?
-                .as_str();
+            let columns_str = &pg_sql[open_paren + 1..close_paren];
+            let tail = pg_sql[close_paren + 1..].trim();
+            let tail_trimmed = tail.trim_end_matches(';').trim_end();
+            let ctas_query = find_ctas_query(tail_trimmed).filter(|query| !query.is_empty());
+            let (ctas_query, with_no_data, ctas_trailing) = match ctas_query {
+                Some(query) => {
+                    let (query, no_data, trailing) = strip_ctas_data_modifier(query);
+                    (Some(strip_outer_parentheses(query)), no_data, trailing)
+                }
+                None => (None, false, ""),
+            };
 
             // Parse columns
             let sqlite_columns = Self::parse_and_translate_columns(
                 columns_str,
-                table_name,
+                &table_name,
                 &mut type_mapping,
                 &mut context,
                 conn
@@ -94,13 +526,46 @@ impl CreateTableTranslator {
                 .join(" ")
                 .to_uppercase();
             let if_not_exists = if header.ends_with("IF NOT EXISTS") { "IF NOT EXISTS " } else { "" };
-            let sqlite_sql = format!("CREATE TABLE {}{} ({})", if_not_exists, table_name_for_output, final_columns);
+            let sqlite_sql = if let Some(query) = ctas_query {
+                let column_names: Vec<String> = split_top_level_commas(&final_columns)
+                    .iter()
+                    .filter_map(|column| extract_column_name(column))
+                    .collect();
+                let sql = if column_names.is_empty() {
+                    if with_no_data {
+                        format!(
+                            "CREATE TABLE {}{} AS SELECT * FROM ({}\n) WHERE 0",
+                            if_not_exists, table_name_for_output, query
+                        )
+                    } else {
+                        format!("CREATE TABLE {}{} AS {}", if_not_exists, table_name_for_output, query)
+                    }
+                } else {
+                    translate_ctas_with_columns(
+                        if_not_exists,
+                        &table_name_for_output,
+                        &column_names,
+                        query,
+                        with_no_data,
+                    )
+                };
+                format!("{sql}{ctas_trailing}")
+            } else {
+                format!("CREATE TABLE {}{} ({})", if_not_exists, table_name_for_output, final_columns)
+            };
             
             Ok(CreateTableResult {
                 sql: sqlite_sql,
                 type_mappings: type_mapping,
                 enum_columns: context.enum_columns,
                 array_columns: context.array_columns,
+            })
+        } else if let Some(sql) = Self::translate_plain_ctas(pg_sql) {
+            Ok(CreateTableResult {
+                sql,
+                type_mappings: type_mapping,
+                enum_columns: Vec::new(),
+                array_columns: Vec::new(),
             })
         } else {
             // Not a CREATE TABLE statement, return as-is
@@ -112,6 +577,55 @@ impl CreateTableTranslator {
             })
         }
     }
+
+    fn translate_plain_ctas(pg_sql: &str) -> Option<String> {
+        let regex = CREATE_TABLE_AS_REGEX.as_ref().ok()?;
+        let captures = regex.captures(pg_sql)?;
+        let (_, table_name_for_output) = if let Some(quoted) = captures.get(1) {
+            (
+                quoted.as_str(),
+                format!("\"{}\"", quoted.as_str()),
+            )
+        } else {
+            let unquoted = captures.get(2)?;
+            (unquoted.as_str(), unquoted.as_str().to_string())
+        };
+        let tail = captures
+            .get(3)?
+            .as_str()
+            .trim()
+            .trim_end_matches(';')
+            .trim_end();
+        let query = find_ctas_query(tail)?;
+        if query.is_empty() {
+            return None;
+        }
+        let (query, with_no_data, trailing) = strip_ctas_data_modifier(query);
+        let query = strip_outer_parentheses(query);
+        let table_name_start = captures.get(1).or_else(|| captures.get(2)).map_or(0, |m| m.start());
+        let header = pg_sql[..table_name_start]
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_uppercase();
+        let if_not_exists = if header.ends_with("IF NOT EXISTS") {
+            "IF NOT EXISTS "
+        } else {
+            ""
+        };
+        let sql = if with_no_data {
+            format!(
+                "CREATE TABLE {}{} AS SELECT * FROM ({}\n) WHERE 0",
+                if_not_exists, table_name_for_output, query
+            )
+        } else {
+            format!(
+                "CREATE TABLE {}{} AS {}",
+                if_not_exists, table_name_for_output, query
+            )
+        };
+        Some(format!("{sql}{trailing}"))
+    }
     
     fn parse_and_translate_columns(
         columns_str: &str,
@@ -122,13 +636,30 @@ impl CreateTableTranslator {
     ) -> Result<String, PgSqliteError> {
         let mut sqlite_columns = Vec::new();
         let mut paren_depth = 0;
+        let mut quote: Option<char> = None;
         let mut current_column = String::new();
         let mut column_definitions = Vec::new();
         let mut serial_columns = std::collections::HashSet::new();
         
         // First pass: collect all column definitions
-        for ch in columns_str.chars() {
+        let mut chars = columns_str.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if let Some(q) = quote {
+                current_column.push(ch);
+                if ch == q {
+                    if chars.peek() == Some(&q) {
+                        current_column.push(chars.next().unwrap());
+                    } else {
+                        quote = None;
+                    }
+                }
+                continue;
+            }
             match ch {
+                '\'' | '"' => {
+                    quote = Some(ch);
+                    current_column.push(ch);
+                }
                 '(' => {
                     paren_depth += 1;
                     current_column.push(ch);
@@ -765,5 +1296,115 @@ mod tests {
                 "Expected 'PRIMARY KEY AUTOINCREMENT' but got: {}", result.sql);
         assert!(!result.sql.contains("GENERATED BY DEFAULT AS IDENTITY"),
                "Translation should not contain original IDENTITY syntax: {}", result.sql);
+    }
+
+    #[test]
+    fn test_ctas_comments_do_not_fake_as_clause() {
+        let result = CreateTableTranslator::translate_with_connection_full(
+            "CREATE TABLE t (x INTEGER) -- AS SELECT 1",
+            None,
+        )
+        .unwrap();
+        assert!(!result.sql.contains("WITH ctas_source_"),
+            "comment was mistaken for a CTAS clause: {}", result.sql);
+        assert_eq!(result.sql, "CREATE TABLE t (x INTEGER)");
+    }
+
+    #[test]
+    fn test_ctas_trailing_line_comment_terminates_before_suffix() {
+        let result = CreateTableTranslator::translate_with_connection_full(
+            "CREATE TABLE t (x) AS SELECT 1 -- trailing comment",
+            None,
+        )
+        .unwrap();
+        let cte_close = result.sql.find(") SELECT * FROM").expect("CTE suffix missing");
+        assert!(
+            result.sql[..cte_close].contains("\n"),
+            "line comment must be terminated before generated CTE suffix: {}",
+            result.sql
+        );
+    }
+
+    #[test]
+    fn test_ctas_with_no_data_trailing_comment() {
+        let result = CreateTableTranslator::translate_with_connection_full(
+            "CREATE TABLE t (x) AS SELECT 1 WITH NO DATA -- explanation",
+            None,
+        )
+        .unwrap();
+        assert!(result.sql.contains("WHERE 0"), "NO DATA not honored: {}", result.sql);
+        assert!(result.sql.contains("-- explanation"), "comment lost: {}", result.sql);
+    }
+
+    #[test]
+    fn test_plain_ctas_comment_before_modifier_keeps_newline_boundary() {
+        let result = CreateTableTranslator::translate_with_connection_full(
+            "CREATE TABLE t AS SELECT 1 -- why\nWITH NO DATA",
+            None,
+        )
+        .unwrap();
+        assert!(result.sql.contains("WHERE 0"), "NO DATA not honored: {}", result.sql);
+        assert!(
+            result.sql.contains("-- why\n) WHERE 0"),
+            "line comment must not comment out generated suffix: {}",
+            result.sql
+        );
+    }
+
+    #[test]
+    fn test_ctas_block_comment_keeps_column_token_boundary() {
+        let result = CreateTableTranslator::translate_with_connection_full(
+            "CREATE TABLE snap (foo/*comment*/TEXT) AS SELECT 1",
+            None,
+        )
+        .unwrap();
+        assert!(
+            result.sql.contains("(foo) AS ("),
+            "comment merged column tokens: {}",
+            result.sql
+        );
+        assert!(!result.sql.contains("fooTEXT"), "comment merged column tokens: {}", result.sql);
+    }
+
+    #[test]
+    fn test_ctas_comment_after_as_is_recognized() {
+        let result = CreateTableTranslator::translate_with_connection_full(
+            "CREATE TABLE snap (x) AS/* note */ SELECT 1",
+            None,
+        )
+        .unwrap();
+        assert!(
+            result.sql.contains("(x) AS ("),
+            "comment after AS prevented CTAS recognition: {}",
+            result.sql
+        );
+    }
+
+    #[test]
+    fn test_ctas_modifier_allows_inline_comments_between_tokens() {
+        let result = CreateTableTranslator::translate_with_connection_full(
+            "CREATE TABLE t (x) AS SELECT 1 WITH /* note */ NO DATA",
+            None,
+        )
+        .unwrap();
+        assert!(
+            result.sql.contains("WHERE 0"),
+            "inline-comment modifier not honored: {}",
+            result.sql
+        );
+    }
+
+    #[test]
+    fn test_ctas_modifier_after_block_comment_separator() {
+        let result = CreateTableTranslator::translate_with_connection_full(
+            "CREATE TABLE t (x) AS SELECT 1/* separator */WITH NO DATA",
+            None,
+        )
+        .unwrap();
+        assert!(
+            result.sql.contains("WHERE 0"),
+            "comment-separated modifier not honored: {}",
+            result.sql
+        );
     }
 }

@@ -38,16 +38,16 @@ objects named `pg_*` or `information_schema_*` stay visible.
 - the `SELECT` source of an `INSERT ... SELECT`
 - the body of `CREATE VIEW` (including `CREATE MATERIALIZED VIEW`, `CREATE TEMP
   VIEW`, and `CREATE VIEW IF NOT EXISTS`)
-- the `AS SELECT` source of `CREATE TABLE ... AS SELECT`
+- the `AS SELECT` source of `CREATE TABLE ... AS SELECT`, including CTAS
+  statements with an explicit column list
 
 **Where it does not apply.** `UPDATE` and `DELETE` are never rewritten, including
 their subqueries — filtering there would silently change which rows a write
 touches, and SQLite rejects writes to `sqlite_master` on its own anyway.
 References qualified with another database (`otherdb.sqlite_master`) or with
 `temp.` are left alone, because those name a different relation than the one the
-filter substitutes for. `CREATE TABLE t (col ...) AS SELECT ...` — a CTAS with an
-explicit column list — is also skipped. In all of these cases the client simply
-sees the unfiltered catalog; the flag never rejects a query it cannot handle.
+filter substitutes for. In these cases the client simply sees the unfiltered
+catalog; the flag never rejects a query it cannot handle.
 
 **The filter predicate is persisted into your view definitions.** This is a
 knowingly accepted trade-off, and it is the one surprising consequence. SQLite

@@ -155,18 +155,10 @@ impl SqliteMasterFilter {
                     let _ = query.visit(&mut visitor);
                 }
                 // `CREATE TABLE ... AS SELECT`. `query` is `None` for ordinary
-                // CREATE TABLE, which is then left untouched.
-                //
-                // A CTAS carrying an explicit column list
-                // (`CREATE TABLE t (name TEXT) AS SELECT ...`) is skipped: the
-                // rewritten DDL is valid SQL, but downstream
-                // `CreateTableTranslator`'s greedy CREATE_TABLE_REGEX swallows
-                // the `AS SELECT` clause once a parenthesized subquery follows
-                // the column list, and the resulting SQLite error embeds the
-                // whole statement text — pasting `__pgsqlite_` back to the very
-                // client the flag exists to shield. Leaving it borrowed means
-                // the statement behaves exactly as it does with the flag off.
-                Statement::CreateTable(create_table) if create_table.columns.is_empty() => {
+                // CREATE TABLE, which is then left untouched. This includes
+                // CTAS with an explicit column list; CreateTableTranslator
+                // translates that shape into a CTE-based SQLite statement.
+                Statement::CreateTable(create_table) => {
                     if let Some(query) = create_table.query.as_mut() {
                         let _ = query.visit(&mut visitor);
                     }
@@ -577,21 +569,15 @@ mod tests {
     }
 
     #[test]
-    fn leaves_create_table_as_select_with_column_list_borrowed() {
-        // `CREATE TABLE t (name TEXT) AS SELECT ...` is valid PostgreSQL, and
-        // the rewrite of its body is valid SQL — but the rewritten DDL then
-        // meets CreateTableTranslator's greedy CREATE_TABLE_REGEX, which
-        // swallows the `AS SELECT` once a parenthesized subquery follows the
-        // column list. The broken statement's text is echoed back in SQLite's
-        // error, leaking `__pgsqlite_` to the client. Skipping the rewrite
-        // makes the statement behave exactly as with the flag off.
+    fn rewrites_create_table_as_select_with_column_list() {
         for sql in [
             "CREATE TABLE t (name TEXT) AS SELECT name FROM sqlite_master",
             "CREATE TABLE IF NOT EXISTS t (name TEXT) AS SELECT name FROM sqlite_master",
         ] {
+            let out = rewritten(sql);
             assert!(
-                matches!(SqliteMasterFilter::translate(sql), Cow::Borrowed(_)),
-                "CTAS with an explicit column list was rewritten: {sql}"
+                out.contains("FROM (SELECT * FROM sqlite_master") && out.contains("AS sqlite_master"),
+                "CTAS with an explicit column list was not filtered: {sql} -> {out}"
             );
         }
     }
