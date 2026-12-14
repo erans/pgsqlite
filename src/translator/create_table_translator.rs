@@ -234,10 +234,12 @@ fn find_ctas_query(tail: &str) -> Option<&str> {
                 let rest = &tail[offset..];
                 if rest.len() >= 2
                     && rest.as_bytes()[..2].eq_ignore_ascii_case(b"AS")
-                    && rest[2..]
+                    && (rest[2..]
                         .chars()
                         .next()
                         .is_some_and(|next| next.is_whitespace() || next == '(')
+                        || rest[2..].starts_with("--")
+                        || rest[2..].starts_with("/*"))
                 {
                     return Some(rest[2..].trim());
                 }
@@ -248,11 +250,6 @@ fn find_ctas_query(tail: &str) -> Option<&str> {
     }
 
     None
-}
-
-fn ends_with_ascii_case_insensitive(value: &str, suffix: &str) -> bool {
-    value.len() >= suffix.len()
-        && value.as_bytes()[value.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
 }
 
 fn split_trailing_comments(query: &str) -> (&str, &str) {
@@ -306,19 +303,96 @@ fn split_trailing_comments(query: &str) -> (&str, &str) {
     (&query[..last_code_end], &query[last_code_end..])
 }
 
+fn top_level_words(query: &str) -> Vec<(String, usize)> {
+    let mut tokens = Vec::new();
+    let mut quote: Option<char> = None;
+    let mut depth = 0usize;
+    let mut chars = query.char_indices().peekable();
+
+    while let Some((offset, ch)) = chars.next() {
+        if let Some(q) = quote {
+            if ch == q {
+                if chars.peek().is_some_and(|(_, next)| *next == q) {
+                    chars.next();
+                } else {
+                    quote = None;
+                }
+            }
+            continue;
+        }
+
+        if ch == '-' && chars.peek().is_some_and(|(_, next)| *next == '-') {
+            chars.next();
+            for (_, comment_ch) in chars.by_ref() {
+                if comment_ch == '\n' {
+                    break;
+                }
+            }
+            continue;
+        }
+        if ch == '/' && chars.peek().is_some_and(|(_, next)| *next == '*') {
+            chars.next();
+            let mut previous = '\0';
+            for (_, comment_ch) in chars.by_ref() {
+                if previous == '*' && comment_ch == '/' {
+                    break;
+                }
+                previous = comment_ch;
+            }
+            continue;
+        }
+
+        match ch {
+            '\'' | '"' => quote = Some(ch),
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            c if depth == 0 && (c.is_alphanumeric() || c == '_' || c == '$') => {
+                let start = offset;
+                let mut end = offset + c.len_utf8();
+                while let Some((next_offset, next_ch)) = chars.peek().copied() {
+                    if next_ch.is_alphanumeric() || next_ch == '_' || next_ch == '$' {
+                        end = next_offset + next_ch.len_utf8();
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                tokens.push((query[start..end].to_string(), start));
+            }
+            _ => {}
+        }
+    }
+
+    tokens
+}
+
 /// Strip a trailing PostgreSQL CTAS `WITH [NO] DATA` modifier. Returns the
 /// query without the modifier, whether `NO DATA` was requested, and any
 /// trailing comments that should be re-appended after the generated SQL.
 fn strip_ctas_data_modifier(query: &str) -> (&str, bool, &str) {
     let (code, trailing) = split_trailing_comments(query);
     let trimmed = code.trim_end();
-    for (suffix, no_data) in [("WITH NO DATA", true), ("WITH DATA", false)] {
-        if ends_with_ascii_case_insensitive(trimmed, suffix) {
-            let prefix = &trimmed[..trimmed.len() - suffix.len()];
-            let prefix_trimmed = prefix.trim_end();
-            if prefix_trimmed.len() < prefix.len() {
-                return (prefix_trimmed, no_data, trailing);
-            }
+    let words = top_level_words(trimmed);
+    let modifier_start = if words.len() >= 3
+        && words[words.len() - 1].0.eq_ignore_ascii_case("DATA")
+        && words[words.len() - 2].0.eq_ignore_ascii_case("NO")
+        && words[words.len() - 3].0.eq_ignore_ascii_case("WITH")
+    {
+        Some((words[words.len() - 3].1, true))
+    } else if words.len() >= 2
+        && words[words.len() - 1].0.eq_ignore_ascii_case("DATA")
+        && words[words.len() - 2].0.eq_ignore_ascii_case("WITH")
+    {
+        Some((words[words.len() - 2].1, false))
+    } else {
+        None
+    };
+
+    if let Some((start, no_data)) = modifier_start {
+        let prefix = &trimmed[..start];
+        let prefix_trimmed = prefix.trim_end();
+        if prefix_trimmed.len() < prefix.len() {
+            return (prefix_trimmed, no_data, trailing);
         }
     }
     (query, false, "")
@@ -1274,5 +1348,33 @@ mod tests {
             result.sql
         );
         assert!(!result.sql.contains("fooTEXT"), "comment merged column tokens: {}", result.sql);
+    }
+
+    #[test]
+    fn test_ctas_comment_after_as_is_recognized() {
+        let result = CreateTableTranslator::translate_with_connection_full(
+            "CREATE TABLE snap (x) AS/* note */ SELECT 1",
+            None,
+        )
+        .unwrap();
+        assert!(
+            result.sql.contains("(x) AS ("),
+            "comment after AS prevented CTAS recognition: {}",
+            result.sql
+        );
+    }
+
+    #[test]
+    fn test_ctas_modifier_allows_inline_comments_between_tokens() {
+        let result = CreateTableTranslator::translate_with_connection_full(
+            "CREATE TABLE t (x) AS SELECT 1 WITH /* note */ NO DATA",
+            None,
+        )
+        .unwrap();
+        assert!(
+            result.sql.contains("WHERE 0"),
+            "inline-comment modifier not honored: {}",
+            result.sql
+        );
     }
 }
