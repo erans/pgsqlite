@@ -257,6 +257,10 @@ impl ExtendedQueryHandler {
             }
         }
         
+        if let std::borrow::Cow::Owned(normalized) = crate::translator::normalize_query(&cleaned_query) {
+            cleaned_query = normalized;
+        }
+
         // Check if this is a SET command - handle it specially
         if crate::query::SetHandler::is_set_command(&cleaned_query) {
             // For SET commands, we need to create a special prepared statement
@@ -1884,6 +1888,12 @@ impl ExtendedQueryHandler {
         
         // Convert bound values and substitute parameters
         let mut final_query = Self::substitute_parameters(query_to_use, &bound_values, &param_formats, &param_types)?;
+
+        // Re-run normalization after binding so parameter-dependent forms such
+        // as `LIMIT $1` with a NULL value are handled like the simple protocol.
+        if let std::borrow::Cow::Owned(normalized) = crate::translator::normalize_query(&final_query) {
+            final_query = normalized;
+        }
         
         // Apply JSON operator translation if needed
         if JsonTranslator::contains_json_operations(&final_query) {

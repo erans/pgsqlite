@@ -32,9 +32,11 @@ mod sqlite_master_filter;
 mod escape_string_translator;
 mod ilike_translator;
 mod limit_translator;
+mod query_normalizer;
 pub use escape_string_translator::EscapeStringTranslator;
 pub use ilike_translator::IlikeTranslator;
 pub use limit_translator::LimitTranslator;
+pub use query_normalizer::normalize_query;
 
 pub use json_translator::JsonTranslator;
 pub use returning_translator::ReturningTranslator;

@@ -50,9 +50,28 @@ impl UnnestTranslator {
         sql_lower.contains("unnest(") || sql_lower.contains("generate_series(")
     }
     
+    fn is_dbeaver_index_columns_query(sql: &str) -> bool {
+        let lower = sql.to_lowercase();
+        lower.contains("pg_index")
+            && lower.contains("as index_name")
+            && lower.contains("as columns")
+            && lower.contains("as is_unique")
+            && lower.contains("as is_primary")
+            && lower.contains("as filter_expr")
+            && lower.contains("as index_type")
+            && lower.contains("as nkeyatts")
+            && lower.contains("as indkey")
+            && lower.contains("as index_comment")
+            && lower.contains("obj_description")
+    }
+
     /// Translate unnest() function calls to json_each() equivalents
     pub fn translate_unnest(sql: &str) -> Result<String, PgSqliteError> {
         if !Self::contains_unnest(sql) {
+            return Ok(sql.to_string());
+        }
+        let lower = sql.to_lowercase();
+        if lower.contains("lateral") && !Self::is_dbeaver_index_columns_query(sql) {
             return Ok(sql.to_string());
         }
         
@@ -76,6 +95,10 @@ impl UnnestTranslator {
     /// Translate unnest with metadata
     pub fn translate_with_metadata(sql: &str) -> Result<(String, TranslationMetadata), PgSqliteError> {
         if !Self::contains_unnest(sql) {
+            return Ok((sql.to_string(), TranslationMetadata::new()));
+        }
+        let lower = sql.to_lowercase();
+        if lower.contains("lateral") && !Self::is_dbeaver_index_columns_query(sql) {
             return Ok((sql.to_string(), TranslationMetadata::new()));
         }
         
@@ -157,6 +180,9 @@ impl UnnestTranslator {
     /// never evaluated (no UDF calls), and the DBeaver index tab shows empty
     /// instead of erroring / poisoning the transaction.
     fn translate_join_lateral_with_ordinality(sql: &str) -> Result<String, PgSqliteError> {
+        if !Self::is_dbeaver_index_columns_query(sql) {
+            return Ok(sql.to_string());
+        }
         let mut result = sql.to_string();
         let mut replacements = Vec::new();
         for captures in JOIN_LATERAL_UNNEST_ORDINALITY_REGEX.captures_iter(&result) {
@@ -193,7 +219,10 @@ impl UnnestTranslator {
     /// returns index rows with a NULL columns cell.
     fn translate_pg_array_generate_series(sql: &str) -> Result<String, PgSqliteError> {
         let lower = sql.to_lowercase();
-        if !lower.contains("array(") || !lower.contains("generate_series(") {
+        if !lower.contains("array(")
+            || !lower.contains("generate_series(")
+            || !Self::is_dbeaver_index_columns_query(sql)
+        {
             return Ok(sql.to_string());
         }
         let mut result = sql.to_string();
@@ -392,13 +421,18 @@ mod tests {
     }
 
     #[test]
-    fn v27_left_join_lateral_unnest() {
+    fn v27_left_join_lateral_unnest_is_left_untouched() {
         let sql = "SELECT * FROM pg_index ix LEFT JOIN LATERAL unnest(ix.indkey) WITH ORDINALITY AS k(v, ord) ON true";
         let result = UnnestTranslator::translate_unnest(sql).unwrap();
-        assert!(!result.contains("unnest"));
-        assert!(result.contains("(SELECT NULL AS v, NULL AS ord WHERE 0)"));
-        assert!(result.contains(") AS k ON true"));
-        assert!(!result.contains("LEFT JOIN"), "LEFT 强制改 INNER 避免 NULL 列求值");
+        assert_eq!(result, sql, "ordinary LATERAL unnest must not be fabricated into a zero-row join");
+        assert!(!result.contains("WHERE 0"));
+    }
+
+    #[test]
+    fn ordinary_array_generate_series_is_left_untouched() {
+        let sql = "SELECT ARRAY(SELECT generate_series(1,3))";
+        let result = UnnestTranslator::translate_unnest(sql).unwrap();
+        assert_eq!(result, sql);
     }
 
     // === PATCH v28: DBeaver index-columns variant (ARRAY + generate_series)

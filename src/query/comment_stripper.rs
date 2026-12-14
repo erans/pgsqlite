@@ -6,62 +6,74 @@
 /// 
 /// Removes both single-line (--) and multi-line (/* */) comments
 /// while preserving string literals and their contents.
+fn ends_with_escape_string_prefix(result: &str) -> bool {
+    let mut chars = result.chars().rev();
+    matches!(chars.next(), Some('E' | 'e'))
+        && chars.next().is_none_or(|prev| {
+            !(prev.is_alphanumeric() || prev == '_' || prev == '$')
+        })
+}
+
 pub fn strip_sql_comments(query: &str) -> String {
     let mut result = String::with_capacity(query.len());
     let mut chars = query.chars().peekable();
     let mut in_string = false;
     let mut string_delimiter = '\0';
+    let mut escape_string = false;
     
     while let Some(ch) = chars.next() {
-        match ch {
-            // Handle string literals
-            '\'' | '"' if !in_string => {
-                in_string = true;
-                string_delimiter = ch;
-                result.push(ch);
+        if in_string {
+            result.push(ch);
+            if escape_string && ch == '\\' {
+                if let Some(next) = chars.next() {
+                    result.push(next);
+                }
+                continue;
             }
-            ch if ch == string_delimiter && in_string => {
-                // Check for escaped quotes
+            if ch == string_delimiter {
                 if chars.peek() == Some(&ch) {
-                    // Escaped quote, consume both
-                    result.push(ch);
                     result.push(chars.next().unwrap());
                 } else {
-                    // End of string
                     in_string = false;
                     string_delimiter = '\0';
-                    result.push(ch);
+                    escape_string = false;
                 }
             }
-            
-            // Handle comments only outside of strings
-            '-' if !in_string && chars.peek() == Some(&'-') => {
-                // Single-line comment, skip to end of line
-                chars.next(); // consume second '-'
-                for c in chars.by_ref() {
-                    if c == '\n' {
-                        result.push('\n'); // preserve line break
-                        break;
-                    }
-                }
-            }
-            '/' if !in_string && chars.peek() == Some(&'*') => {
-                // Multi-line comment, skip until */
-                chars.next(); // consume '*'
-                let mut prev_char = '\0';
-                for c in chars.by_ref() {
-                    if prev_char == '*' && c == '/' {
-                        break;
-                    }
-                    prev_char = c;
-                }
-                // Add a space to prevent token concatenation
-                result.push(' ');
-            }
-            
-            // Pass through everything else
-            _ => result.push(ch),
+            continue;
         }
+
+        if ch == '\'' || ch == '"' {
+            escape_string = ch == '\'' && ends_with_escape_string_prefix(&result);
+            in_string = true;
+            string_delimiter = ch;
+            result.push(ch);
+            continue;
+        }
+
+        if ch == '-' && chars.peek() == Some(&'-') {
+            chars.next();
+            for c in chars.by_ref() {
+                if c == '\n' {
+                    result.push('\n');
+                    break;
+                }
+            }
+            continue;
+        }
+        if ch == '/' && chars.peek() == Some(&'*') {
+            chars.next();
+            let mut prev_char = '\0';
+            for c in chars.by_ref() {
+                if prev_char == '*' && c == '/' {
+                    break;
+                }
+                prev_char = c;
+            }
+            result.push(' ');
+            continue;
+        }
+
+        result.push(ch);
     }
     
     result
@@ -112,6 +124,22 @@ mod tests {
         assert_eq!(
             strip_sql_comments("SELECT \"--double quoted\" FROM users"),
             "SELECT \"--double quoted\" FROM users"
+        );
+    }
+
+    #[test]
+    fn test_preserves_e_string_comment_markers() {
+        assert_eq!(
+            strip_sql_comments(r"SELECT E'a\'b -- c' AS x"),
+            r"SELECT E'a\'b -- c' AS x"
+        );
+        assert_eq!(
+            strip_sql_comments(r"SELECT E'a\'b -- c' AS x -- real comment"),
+            r"SELECT E'a\'b -- c' AS x "
+        );
+        assert_eq!(
+            strip_sql_comments(r"SELECT E'a\\' AS x -- comment"),
+            r"SELECT E'a\\' AS x "
         );
     }
 

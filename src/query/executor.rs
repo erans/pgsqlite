@@ -1008,63 +1008,10 @@ impl QueryExecutor {
         // SQLAlchemy manages transactions explicitly - don't start implicit transactions
         // debug!("=== EXECUTE_SELECT CALLED with query: {}", query);
 
-        // === PATCH v29d: PostgreSQL escape-string constants E'...' ===
-        // DBeaver reads catalog metadata with e.g.
-        //     WHERE relname LIKE E'pg\_class'
-        // SQLite has no E'' syntax and died with
-        //     near "'pg\_class'": syntax error
-        // which aborted navigator expand / column / index / DDL reads.
-        // Decode into a plain SQLite literal using PostgreSQL's escape rules.
-        // Must run BEFORE every other translator: an escaped quote (\') would
-        // otherwise desynchronise their literal scanners.
-        let __v29d_estr_owned = crate::translator::EscapeStringTranslator::contains_escape_string(query)
-            .then(|| crate::translator::EscapeStringTranslator::translate(query));
-        let query: &str = __v29d_estr_owned.as_deref().unwrap_or(query);
-
-        // === PATCH v11: ILIKE -> LIKE before anything else looks at the query ===
-        // SQLite has no ILIKE operator. Catalog JOIN queries from dbx/DBeaver now
-        // reach SQLite verbatim (see PATCH v11 in catalog/query_interceptor.rs) and
-        // those queries filter relation names with ILIKE. Translating at the entry
-        // point covers the catalog interceptor and the plain SQLite path in one hop.
-        // No-op (and no allocation) for queries that do not contain ILIKE.
-        // === PATCH v20: also give bare LIKE PostgreSQL's default \ escape ===
-        let __v11_ilike_owned = if crate::translator::IlikeTranslator::contains_like(query) {
-            Some(crate::translator::IlikeTranslator::normalize_like(query))
-        } else {
-            None
-        };
-        let query: &str = __v11_ilike_owned.as_deref().unwrap_or(query);
-
-        // === PATCH v22: PostgreSQL LIMIT/OFFSET semantics ===
-        // PG treats `LIMIT NULL` / `LIMIT ALL` as "no upper bound" and allows a
-        // bare OFFSET; SQLite errors out on both. dbx sends `LIMIT CAST($4 AS
-        // BIGINT)` with $4 = NULL when loading a schema's table list, which used
-        // to fail the whole statement with "datatype mismatch" and left the table
-        // tree empty. Parameters are already inlined at this point, so the real
-        // value is visible here. Returns None (no allocation) for normal LIMITs.
-        let __v22_limit_owned = crate::translator::LimitTranslator::needs_translation(query)
-            .then(|| crate::translator::LimitTranslator::translate(query))
-            .flatten();
-        let query: &str = __v22_limit_owned.as_deref().unwrap_or(query);
-
-        // === PATCH v27: DBeaver JOIN LATERAL unnest + public. prefix ===
-        // 1) unnest: DBeaver's table-index query uses
-        //    JOIN LATERAL unnest(ix.indkey) WITH ORDINALITY AS k(attnum, n) ON true
-        //    which SQLite cannot parse (existing UnnestTranslator only matched
-        //    `FROM unnest(...)`). Translate to a json_each() subquery.
-        // 2) public.: DBeaver qualifies tables with the schema prefix
-        //    (`SELECT * FROM public.bath_records`); SQLite has no schema
-        //    namespace, so drop the qualifier (literals are left alone).
-        let __v27_unnest_owned = crate::translator::UnnestTranslator::contains_unnest(query)
-            .then(|| crate::translator::UnnestTranslator::translate_unnest(query).ok())
-            .flatten();
-        let query: &str = __v27_unnest_owned.as_deref().unwrap_or(query);
-        let __v27_public_owned = if query.contains("public.") || query.contains("\"public\"") {
-            Some(crate::translator::SchemaPrefixTranslator::strip_public_prefix(query))
-        } else {
-            None
-        };
-        let query: &str = __v27_public_owned.as_deref().unwrap_or(query);
+        // Shared PostgreSQL compatibility normalization: E'' literals, ILIKE/LIKE
+        // escaping, LIMIT/OFFSET forms, DBeaver unnest and public. prefixes.
+        let normalized_query = crate::translator::normalize_query(query);
+        let query: &str = normalized_query.as_ref();
 
         
         // Check wire protocol cache first for cacheable queries
