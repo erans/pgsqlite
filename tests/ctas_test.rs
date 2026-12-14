@@ -58,6 +58,46 @@ async fn ctas_with_column_name_list_preserves_names_and_rows() {
 }
 
 #[tokio::test]
+async fn ctas_with_data_modifiers_are_honored() {
+    let server = setup().await;
+
+    server
+        .client
+        .simple_query("CREATE TABLE empty_snap (name TEXT) AS SELECT name FROM src WITH NO DATA")
+        .await
+        .expect("CTAS WITH NO DATA should succeed");
+    assert_eq!(first_column(&server.client, "SELECT count(*) FROM empty_snap").await, vec!["0"]);
+    assert_eq!(first_column(&server.client, "SELECT name FROM empty_snap").await, Vec::<String>::new());
+
+    server
+        .client
+        .simple_query("CREATE TABLE data_snap (name TEXT) AS SELECT name FROM src WITH DATA")
+        .await
+        .expect("CTAS WITH DATA should succeed");
+    assert_eq!(first_column(&server.client, "SELECT count(*) FROM data_snap").await, vec!["1"]);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn ctas_column_mismatch_error_does_not_expose_internal_prefix() {
+    let server = setup().await;
+
+    let err = server
+        .client
+        .simple_query("CREATE TABLE bad_snap (a, b) AS SELECT name FROM src")
+        .await
+        .expect_err("column-count mismatch should fail")
+        .to_string();
+    assert!(
+        !err.contains("__pgsqlite_"),
+        "internal-looking CTE name leaked into error: {err}"
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
 async fn ctas_if_not_exists_with_column_list_copies_rows() {
     let server = setup().await;
 

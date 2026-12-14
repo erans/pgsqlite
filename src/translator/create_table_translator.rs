@@ -128,21 +128,44 @@ fn extract_column_name(column_def: &str) -> Option<String> {
 /// rejects a column list combined with `AS SELECT`. Wrap the query in a CTE
 /// carrying the explicit column names, then create the table from that CTE;
 /// SQLite preserves the SELECT's inferred column types through the CTE.
+fn ends_with_ascii_case_insensitive(value: &str, suffix: &str) -> bool {
+    value.len() >= suffix.len()
+        && value.as_bytes()[value.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+}
+
+/// Strip a trailing PostgreSQL CTAS `WITH [NO] DATA` modifier. Returns the
+/// query without the modifier and whether `NO DATA` was requested.
+fn strip_ctas_data_modifier(query: &str) -> (&str, bool) {
+    let trimmed = query.trim_end();
+    for (suffix, no_data) in [("WITH NO DATA", true), ("WITH DATA", false)] {
+        if ends_with_ascii_case_insensitive(trimmed, suffix) {
+            let prefix = &trimmed[..trimmed.len() - suffix.len()];
+            let prefix_trimmed = prefix.trim_end();
+            if prefix_trimmed.len() < prefix.len() {
+                return (prefix_trimmed, no_data);
+            }
+        }
+    }
+    (trimmed, false)
+}
+
 fn translate_ctas_with_columns(
     if_not_exists: &str,
     table_name_for_output: &str,
     column_names: &[String],
     query: &str,
+    with_no_data: bool,
 ) -> String {
-    const CTE_NAME: &str = "__pgsqlite_ctas_source";
+    let cte_name = format!("ctas_source_{}", uuid::Uuid::new_v4().simple());
     format!(
-        "CREATE TABLE {}{} AS WITH {}({}) AS ({}) SELECT * FROM {}",
+        "CREATE TABLE {}{} AS WITH {}({}) AS ({}) SELECT * FROM {}{}",
         if_not_exists,
         table_name_for_output,
-        CTE_NAME,
+        cte_name,
         column_names.join(", "),
         query,
-        CTE_NAME
+        cte_name,
+        if with_no_data { " WHERE 0" } else { "" }
     )
 }
 
@@ -217,6 +240,13 @@ impl CreateTableTranslator {
                 .filter(|rest| rest.starts_with(char::is_whitespace) || rest.starts_with('('))
                 .map(str::trim)
                 .filter(|query| !query.is_empty());
+            let (ctas_query, with_no_data) = match ctas_query {
+                Some(query) => {
+                    let (query, no_data) = strip_ctas_data_modifier(query);
+                    (Some(query), no_data)
+                }
+                None => (None, false),
+            };
 
             // Parse columns
             let sqlite_columns = Self::parse_and_translate_columns(
@@ -244,13 +274,21 @@ impl CreateTableTranslator {
                     .filter_map(|column| extract_column_name(column))
                     .collect();
                 if column_names.is_empty() {
-                    format!("CREATE TABLE {}{} AS {}", if_not_exists, table_name_for_output, query)
+                    if with_no_data {
+                        format!(
+                            "CREATE TABLE {}{} AS SELECT * FROM ({}) WHERE 0",
+                            if_not_exists, table_name_for_output, query
+                        )
+                    } else {
+                        format!("CREATE TABLE {}{} AS {}", if_not_exists, table_name_for_output, query)
+                    }
                 } else {
                     translate_ctas_with_columns(
                         if_not_exists,
                         &table_name_for_output,
                         &column_names,
                         query,
+                        with_no_data,
                     )
                 }
             } else {
