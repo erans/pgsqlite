@@ -100,6 +100,9 @@ fn split_top_level_commas(value: &str) -> Vec<String> {
                     break;
                 }
             }
+            if current.chars().last().is_some_and(|c| !c.is_whitespace()) {
+                current.push(' ');
+            }
             continue;
         }
         if ch == '/' && chars.peek() == Some(&'*') {
@@ -110,6 +113,9 @@ fn split_top_level_commas(value: &str) -> Vec<String> {
                     break;
                 }
                 previous = c;
+            }
+            if current.chars().last().is_some_and(|c| !c.is_whitespace()) {
+                current.push(' ');
             }
             continue;
         }
@@ -249,20 +255,73 @@ fn ends_with_ascii_case_insensitive(value: &str, suffix: &str) -> bool {
         && value.as_bytes()[value.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
 }
 
+fn split_trailing_comments(query: &str) -> (&str, &str) {
+    let mut quote: Option<char> = None;
+    let mut last_code_end = 0usize;
+    let mut chars = query.char_indices().peekable();
+
+    while let Some((offset, ch)) = chars.next() {
+        if let Some(q) = quote {
+            last_code_end = offset + ch.len_utf8();
+            if ch == q {
+                if chars.peek().is_some_and(|(_, next)| *next == q) {
+                    let (next_offset, next_char) = chars.next().unwrap();
+                    last_code_end = next_offset + next_char.len_utf8();
+                } else {
+                    quote = None;
+                }
+            }
+            continue;
+        }
+
+        if ch == '-' && chars.peek().is_some_and(|(_, next)| *next == '-') {
+            chars.next();
+            for (_, comment_ch) in chars.by_ref() {
+                if comment_ch == '\n' {
+                    break;
+                }
+            }
+            continue;
+        }
+        if ch == '/' && chars.peek().is_some_and(|(_, next)| *next == '*') {
+            chars.next();
+            let mut previous = '\0';
+            for (_, comment_ch) in chars.by_ref() {
+                if previous == '*' && comment_ch == '/' {
+                    break;
+                }
+                previous = comment_ch;
+            }
+            continue;
+        }
+
+        if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+            last_code_end = offset + ch.len_utf8();
+        } else if !ch.is_whitespace() {
+            last_code_end = offset + ch.len_utf8();
+        }
+    }
+
+    (&query[..last_code_end], &query[last_code_end..])
+}
+
 /// Strip a trailing PostgreSQL CTAS `WITH [NO] DATA` modifier. Returns the
-/// query without the modifier and whether `NO DATA` was requested.
-fn strip_ctas_data_modifier(query: &str) -> (&str, bool) {
-    let trimmed = query.trim_end();
+/// query without the modifier, whether `NO DATA` was requested, and any
+/// trailing comments that should be re-appended after the generated SQL.
+fn strip_ctas_data_modifier(query: &str) -> (&str, bool, &str) {
+    let (code, trailing) = split_trailing_comments(query);
+    let trimmed = code.trim_end();
     for (suffix, no_data) in [("WITH NO DATA", true), ("WITH DATA", false)] {
         if ends_with_ascii_case_insensitive(trimmed, suffix) {
             let prefix = &trimmed[..trimmed.len() - suffix.len()];
             let prefix_trimmed = prefix.trim_end();
             if prefix_trimmed.len() < prefix.len() {
-                return (prefix_trimmed, no_data);
+                return (prefix_trimmed, no_data, trailing);
             }
         }
     }
-    (trimmed, false)
+    (query, false, "")
 }
 
 fn translate_ctas_with_columns(
@@ -350,12 +409,12 @@ impl CreateTableTranslator {
             let tail = pg_sql[close_paren + 1..].trim();
             let tail_trimmed = tail.trim_end_matches(';').trim_end();
             let ctas_query = find_ctas_query(tail_trimmed).filter(|query| !query.is_empty());
-            let (ctas_query, with_no_data) = match ctas_query {
+            let (ctas_query, with_no_data, ctas_trailing) = match ctas_query {
                 Some(query) => {
-                    let (query, no_data) = strip_ctas_data_modifier(query);
-                    (Some(query), no_data)
+                    let (query, no_data, trailing) = strip_ctas_data_modifier(query);
+                    (Some(query), no_data, trailing)
                 }
-                None => (None, false),
+                None => (None, false, ""),
             };
 
             // Parse columns
@@ -383,7 +442,7 @@ impl CreateTableTranslator {
                     .iter()
                     .filter_map(|column| extract_column_name(column))
                     .collect();
-                if column_names.is_empty() {
+                let sql = if column_names.is_empty() {
                     if with_no_data {
                         format!(
                             "CREATE TABLE {}{} AS SELECT * FROM ({}\n) WHERE 0",
@@ -400,7 +459,8 @@ impl CreateTableTranslator {
                         query,
                         with_no_data,
                     )
-                }
+                };
+                format!("{sql}{ctas_trailing}")
             } else {
                 format!("CREATE TABLE {}{} ({})", if_not_exists, table_name_for_output, final_columns)
             };
@@ -451,7 +511,7 @@ impl CreateTableTranslator {
         if query.is_empty() {
             return None;
         }
-        let (query, with_no_data) = strip_ctas_data_modifier(query);
+        let (query, with_no_data, trailing) = strip_ctas_data_modifier(query);
         let table_name_start = captures.get(1).or_else(|| captures.get(2)).map_or(0, |m| m.start());
         let header = pg_sql[..table_name_start]
             .split_whitespace()
@@ -463,17 +523,18 @@ impl CreateTableTranslator {
         } else {
             ""
         };
-        if with_no_data {
-            Some(format!(
-                "CREATE TABLE {}{} AS SELECT * FROM ({}) WHERE 0",
+        let sql = if with_no_data {
+            format!(
+                "CREATE TABLE {}{} AS SELECT * FROM ({}\n) WHERE 0",
                 if_not_exists, table_name_for_output, query
-            ))
+            )
         } else {
-            Some(format!(
+            format!(
                 "CREATE TABLE {}{} AS {}",
                 if_not_exists, table_name_for_output, query
-            ))
-        }
+            )
+        };
+        Some(format!("{sql}{trailing}"))
     }
     
     fn parse_and_translate_columns(
@@ -1172,5 +1233,46 @@ mod tests {
             "line comment must be terminated before generated CTE suffix: {}",
             result.sql
         );
+    }
+
+    #[test]
+    fn test_ctas_with_no_data_trailing_comment() {
+        let result = CreateTableTranslator::translate_with_connection_full(
+            "CREATE TABLE t (x) AS SELECT 1 WITH NO DATA -- explanation",
+            None,
+        )
+        .unwrap();
+        assert!(result.sql.contains("WHERE 0"), "NO DATA not honored: {}", result.sql);
+        assert!(result.sql.contains("-- explanation"), "comment lost: {}", result.sql);
+    }
+
+    #[test]
+    fn test_plain_ctas_comment_before_modifier_keeps_newline_boundary() {
+        let result = CreateTableTranslator::translate_with_connection_full(
+            "CREATE TABLE t AS SELECT 1 -- why\nWITH NO DATA",
+            None,
+        )
+        .unwrap();
+        assert!(result.sql.contains("WHERE 0"), "NO DATA not honored: {}", result.sql);
+        assert!(
+            result.sql.contains("-- why\n) WHERE 0"),
+            "line comment must not comment out generated suffix: {}",
+            result.sql
+        );
+    }
+
+    #[test]
+    fn test_ctas_block_comment_keeps_column_token_boundary() {
+        let result = CreateTableTranslator::translate_with_connection_full(
+            "CREATE TABLE snap (foo/*comment*/TEXT) AS SELECT 1",
+            None,
+        )
+        .unwrap();
+        assert!(
+            result.sql.contains("(foo) AS ("),
+            "comment merged column tokens: {}",
+            result.sql
+        );
+        assert!(!result.sql.contains("fooTEXT"), "comment merged column tokens: {}", result.sql);
     }
 }
