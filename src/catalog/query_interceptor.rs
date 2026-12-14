@@ -1118,6 +1118,22 @@ impl CatalogInterceptor {
         }
         None
     }
+    fn is_dbx_index_list_query(lower_query: &str) -> bool {
+        lower_query.contains("pg_index")
+            && lower_query.contains("array_agg")
+            && !lower_query.contains("_pg_expandarray")
+            && lower_query.contains("as index_name")
+            && lower_query.contains("as columns")
+            && lower_query.contains("as is_unique")
+            && lower_query.contains("as is_primary")
+            && lower_query.contains("as filter_expr")
+            && lower_query.contains("as index_type")
+            && lower_query.contains("as nkeyatts")
+            && lower_query.contains("as indkey")
+            && lower_query.contains("as index_comment")
+            && lower_query.contains("obj_description")
+    }
+
     fn v40_extract_index_table(query: &str) -> Option<String> {
         let marker = "relname = '";
         if let Some(pos) = query.to_lowercase().find(marker) {
@@ -2016,7 +2032,7 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
         }
 
         // === PATCH v40: dbx / DBeaver 取索引列表 (02_indexes) 专属短路 ===
-        if lower_query.contains("pg_index") && lower_query.contains("array_agg") && !lower_query.contains("_pg_expandarray") {
+        if Self::is_dbx_index_list_query(&lower_query) {
             let tbl = Self::v40_extract_index_table(query);
             println!("INTERCEPT: dbx index list for table={:?}", tbl);
             return Some(Self::v40_get_index_list(&db, tbl.as_deref()).await);
