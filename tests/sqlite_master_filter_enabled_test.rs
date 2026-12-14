@@ -203,10 +203,14 @@ async fn hides_internal_objects_from_extended_protocol() {
     // client.query() goes through Parse/Bind/Execute, not simple query.
     let rows = server
         .client
-        .query("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name", &[])
+        .query("SELECT * FROM sqlite_master WHERE type = 'table' ORDER BY name", &[])
         .await
         .unwrap();
-    let names: Vec<String> = rows.iter().map(|r| r.get::<_, String>(0)).collect();
+    assert!(
+        rows.iter().all(|row| row.len() == 5),
+        "sqlite_master rows must retain SQLite's five-column shape"
+    );
+    let names: Vec<String> = rows.iter().map(|r| r.get::<_, String>(1)).collect();
 
     assert!(
         !names.iter().any(|n| n.starts_with("__pgsqlite_")),

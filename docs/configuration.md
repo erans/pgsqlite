@@ -60,6 +60,11 @@ CREATE VIEW v AS SELECT name FROM (SELECT * FROM sqlite_master
     AND (tbl_name IS NULL OR SUBSTR(tbl_name, 1, 11) <> '__pgsqlite_')) AS sqlite_master
 ```
 
+The full generated predicate also excludes each materialized catalog relation by
+exact name, encoded as hexadecimal text values so the generated SQL does not
+look like a direct catalog reference; the example above is abbreviated for
+readability.
+
 That text is what you get back from `sqlite_master.sql` and from
 `information_schema.views.view_definition` — so a definition intended to hide the
 internal prefix ends up displaying it. Two further consequences follow from the

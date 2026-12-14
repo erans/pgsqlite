@@ -18,15 +18,27 @@ use crate::catalog::internal_relations::all_internal_relation_names;
 /// triggers owned by them. Matching is by exact relation name (never `pg_%` or
 /// `information_schema_%` wildcards), so user objects such as `pg_myreport`
 /// and `information_schema_export` stay visible.
+fn push_encoded_name(out: &mut String, name: &str) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    out.push_str("CAST(X'");
+    for &byte in name.as_bytes() {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out.push_str("' AS TEXT)");
+}
+
 fn filtered_relation_sql() -> String {
+    // Encode the exact-name predicate instead of embedding catalog identifiers
+    // as string literals. Rewritten SQL is inspected by substring-based catalog
+    // detection; raw names here would make an ordinary sqlite_master query look
+    // like a pg_catalog query to the extended protocol.
     let mut names = String::new();
     for (i, name) in all_internal_relation_names().enumerate() {
         if i > 0 {
             names.push(',');
         }
-        names.push('\'');
-        names.push_str(name);
-        names.push('\'');
+        push_encoded_name(&mut names, name);
     }
 
     format!(
@@ -393,6 +405,17 @@ mod tests {
         // relation rather than on the comment surviving.
         let out = rewritten("SELECT name FROM sqlite_master -- __pgsqlite_");
         assert!(out.contains(&filtered_relation()));
+    }
+
+    #[test]
+    fn generated_filter_does_not_embed_catalog_identifiers() {
+        let sql = FILTERED_RELATION_SQL.as_str();
+        for name in all_internal_relation_names() {
+            assert!(
+                !sql.contains(name),
+                "generated filter must not embed catalog identifier {name} in client SQL"
+            );
+        }
     }
 
     #[test]
