@@ -81,6 +81,114 @@ async fn hides_internal_objects_from_simple_protocol() {
 }
 
 #[tokio::test]
+async fn hides_materialized_catalog_relations_and_preserves_user_objects() {
+    pgsqlite::config::set_hide_internal_tables(true);
+
+    let server = setup_test_server_with_init(|db| {
+        Box::pin(async move {
+            db.execute("CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT)")
+                .await?;
+            db.execute("INSERT INTO customers (id, name) VALUES (1, 'pg_constraint')")
+                .await?;
+            db.execute("CREATE INDEX idx_customers_name ON customers(name)")
+                .await?;
+            db.execute("CREATE TABLE pg_myreport (id INTEGER PRIMARY KEY)")
+                .await?;
+            db.execute("CREATE TABLE information_schema_export (id INTEGER PRIMARY KEY)")
+                .await?;
+            Ok(())
+        })
+    })
+    .await;
+
+    // Aliased projection: the filter must not depend on the output column name.
+    let tables = table_names(
+        &server.client,
+        "SELECT name AS n FROM sqlite_master WHERE type = 'table' ORDER BY name",
+    )
+    .await;
+    for internal in [
+        "pg_attrdef",
+        "pg_constraint",
+        "pg_depend",
+        "pg_index",
+        "pg_class",
+        "information_schema_tables",
+    ] {
+        assert!(
+            !tables.iter().any(|name| name == internal),
+            "materialized catalog relation leaked: {internal} (all: {tables:?})"
+        );
+    }
+    assert!(tables.iter().any(|name| name == "customers"));
+    assert!(
+        tables.iter().any(|name| name == "pg_myreport"),
+        "user pg_* table must stay visible: {tables:?}"
+    );
+    assert!(
+        tables.iter().any(|name| name == "information_schema_export"),
+        "user information_schema_* table must stay visible: {tables:?}"
+    );
+
+    let indexes = table_names(
+        &server.client,
+        "SELECT name AS n FROM sqlite_master WHERE type = 'index' ORDER BY name",
+    )
+    .await;
+    for internal in [
+        "idx_array_types_table",
+        "idx_enum_values_label",
+        "idx_enum_values_type",
+        "idx_string_constraints_table",
+        "sqlite_autoindex_pg_constraint_1",
+    ] {
+        assert!(
+            !indexes.iter().any(|name| name == internal),
+            "internal index leaked: {internal} (all: {indexes:?})"
+        );
+    }
+    assert!(
+        indexes.iter().any(|name| name == "idx_customers_name"),
+        "user index must stay visible: {indexes:?}"
+    );
+
+    // Projections without name/tbl_name still come from the filtered relation.
+    let ddl = table_names(
+        &server.client,
+        "SELECT sql FROM sqlite_master WHERE type IN ('table', 'view')",
+    )
+    .await;
+    assert!(
+        !ddl.iter().any(|sql| sql.contains("CREATE TABLE pg_constraint")
+            || sql.contains("CREATE VIEW pg_class")
+            || sql.contains("__pgsqlite_")),
+        "internal DDL leaked: {ddl:?}"
+    );
+
+    // Aggregates see the same filtered relation as row listings.
+    let all_names = table_names(&server.client, "SELECT name FROM sqlite_master").await;
+    let counts = table_names(&server.client, "SELECT count(*) FROM sqlite_master").await;
+    assert_eq!(counts.len(), 1);
+    assert_eq!(
+        counts[0].parse::<usize>().unwrap(),
+        all_names.len(),
+        "count disagrees with filtered listing"
+    );
+
+    // Filtering is on the sqlite_master relation only: user columns that happen
+    // to contain a catalog-looking value must never cause a joined row to drop.
+    let joined = table_names(
+        &server.client,
+        "SELECT c.name
+         FROM customers c CROSS JOIN sqlite_master sm
+         WHERE sm.type = 'table'",
+    )
+    .await;
+    assert!(!joined.is_empty(), "user rows were dropped by the filter");
+    assert!(joined.iter().all(|name| name == "pg_constraint"));
+}
+
+#[tokio::test]
 async fn hides_internal_objects_from_extended_protocol() {
     pgsqlite::config::set_hide_internal_tables(true);
 

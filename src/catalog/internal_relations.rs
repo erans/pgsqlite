@@ -61,6 +61,15 @@ pub const INTERNAL_INFORMATION_SCHEMA_RELATIONS: &[&str] = &[
     "information_schema_tables",
 ];
 
+/// Every materialized catalog relation whose name must stay hidden from
+/// client `sqlite_master` scans.
+pub fn all_internal_relation_names() -> impl Iterator<Item = &'static str> {
+    INTERNAL_PG_CATALOG_RELATIONS
+        .iter()
+        .copied()
+        .chain(INTERNAL_INFORMATION_SCHEMA_RELATIONS.iter().copied())
+}
+
 /// Namespace OID for a relation name. Anything unlisted is a user relation.
 ///
 /// Unlisted defaults to `public` deliberately: the failure mode is showing an

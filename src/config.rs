@@ -32,7 +32,7 @@ pub struct Config {
     #[arg(long, env = "PGSQLITE_NO_TCP", help = "Disable TCP listener and use only Unix socket")]
     pub no_tcp: bool,
 
-    #[arg(long, env = "PGSQLITE_HIDE_INTERNAL_TABLES", help = "Hide pgsqlite's internal __pgsqlite_* tables from client sqlite_master queries")]
+    #[arg(long, env = "PGSQLITE_HIDE_INTERNAL_TABLES", help = "Hide pgsqlite's internal objects from client sqlite_master queries")]
     pub hide_internal_tables: bool,
 
     // Connection pool configuration
