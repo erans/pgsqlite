@@ -281,6 +281,89 @@ async fn alter_column_add_rename_drop_enum_keeps_triggers_in_sync() {
 }
 
 #[tokio::test]
+async fn alter_column_quoted_mixed_case_add_updates_metadata() {
+    let db_path = temp_db();
+    let (port, server) = start_server(db_path.clone()).await;
+    let client = connect(port).await;
+
+    client
+        .simple_query("CREATE TABLE quoted_meta (id INT)")
+        .await
+        .unwrap();
+    client
+        .simple_query("ALTER TABLE quoted_meta ADD COLUMN \"MixedCase\" INTEGER")
+        .await
+        .unwrap();
+
+    drop(client);
+    server.abort();
+    let _ = server.await;
+
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let sqlite_columns: Vec<(String, String)> = conn
+        .prepare("SELECT name, type FROM pragma_table_info('quoted_meta') ORDER BY cid")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .map(|row| row.unwrap())
+        .collect();
+    assert!(sqlite_columns.contains(&("MixedCase".to_string(), "INTEGER".to_string())));
+    drop(conn);
+
+    let metadata = metadata_columns(&db_path, "quoted_meta");
+    assert!(
+        metadata.iter().any(|(name, _)| name == "MixedCase"),
+        "metadata must contain the quoted column, got {metadata:?}"
+    );
+    assert!(
+        pgsqlite::session::DbHandler::new(&db_path).is_ok(),
+        "metadata must match SQLite after restart"
+    );
+    cleanup(&db_path);
+}
+
+#[tokio::test]
+async fn alter_column_case_insensitive_table_rename_updates_metadata() {
+    let db_path = temp_db();
+    let (port, server) = start_server(db_path.clone()).await;
+    let client = connect(port).await;
+
+    client
+        .simple_query("CREATE TABLE Foo (a INT)")
+        .await
+        .unwrap();
+    client
+        .simple_query("ALTER TABLE foo RENAME COLUMN a TO b")
+        .await
+        .unwrap();
+
+    drop(client);
+    server.abort();
+    let _ = server.await;
+
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let sqlite_columns: Vec<String> = conn
+        .prepare("SELECT name FROM pragma_table_info('Foo') ORDER BY cid")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .map(|row| row.unwrap())
+        .collect();
+    assert_eq!(sqlite_columns, vec!["b".to_string()]);
+    drop(conn);
+
+    assert_eq!(
+        metadata_columns(&db_path, "Foo"),
+        vec![("b".to_string(), "INT".to_string())]
+    );
+    assert!(
+        pgsqlite::session::DbHandler::new(&db_path).is_ok(),
+        "metadata must match SQLite after restart"
+    );
+    cleanup(&db_path);
+}
+
+#[tokio::test]
 async fn alter_column_drop_removes_numeric_constraints() {
     let db_path = temp_db();
     let (port, server) = start_server(db_path.clone()).await;
