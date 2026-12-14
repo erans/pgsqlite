@@ -29,6 +29,10 @@ static JOIN_LATERAL_UNNEST_ORDINALITY_REGEX: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?i)((?:LEFT\s+)?JOIN)\s+LATERAL\s+unnest\s*\(\s*([^)]+?)\s*\)\s+WITH\s+ORDINALITY(?:\s+(?:AS\s+)?(\w+))?\s*\(\s*([^)]*)\s*\)").unwrap()
 });
 
+static JOIN_LATERAL_UNNEST_REGEX: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?i)\bJOIN\s+LATERAL\s+unnest\s*\(").unwrap()
+});
+
 /// Translates PostgreSQL unnest() function calls to SQLite json_each() equivalents
 pub struct UnnestTranslator;
 
@@ -65,13 +69,39 @@ impl UnnestTranslator {
             && lower.contains("obj_description")
     }
 
+    fn contains_join_lateral_unnest(sql: &str) -> bool {
+        let stripped = crate::query::strip_sql_comments(sql);
+        let mut masked = String::with_capacity(stripped.len());
+        let mut quote: Option<char> = None;
+        let mut chars = stripped.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if let Some(q) = quote {
+                if ch == q {
+                    if chars.peek() == Some(&q) {
+                        chars.next();
+                    } else {
+                        quote = None;
+                    }
+                }
+                masked.push(' ');
+                continue;
+            }
+            if ch == '\'' || ch == '"' {
+                quote = Some(ch);
+                masked.push(' ');
+            } else {
+                masked.push(ch);
+            }
+        }
+        JOIN_LATERAL_UNNEST_REGEX.is_match(&masked)
+    }
+
     /// Translate unnest() function calls to json_each() equivalents
     pub fn translate_unnest(sql: &str) -> Result<String, PgSqliteError> {
         if !Self::contains_unnest(sql) {
             return Ok(sql.to_string());
         }
-        let lower = sql.to_lowercase();
-        if lower.contains("lateral") && !Self::is_dbeaver_index_columns_query(sql) {
+        if Self::contains_join_lateral_unnest(sql) && !Self::is_dbeaver_index_columns_query(sql) {
             return Ok(sql.to_string());
         }
         
@@ -97,8 +127,7 @@ impl UnnestTranslator {
         if !Self::contains_unnest(sql) {
             return Ok((sql.to_string(), TranslationMetadata::new()));
         }
-        let lower = sql.to_lowercase();
-        if lower.contains("lateral") && !Self::is_dbeaver_index_columns_query(sql) {
+        if Self::contains_join_lateral_unnest(sql) && !Self::is_dbeaver_index_columns_query(sql) {
             return Ok((sql.to_string(), TranslationMetadata::new()));
         }
         
@@ -338,6 +367,14 @@ mod tests {
         assert!(result.contains("(SELECT value FROM json_each(tags))"));
     }
     
+    #[test]
+    fn test_unnest_with_lateral_literal_is_still_translated() {
+        let sql = r#"SELECT value FROM unnest('["lateral"]') AS t"#;
+        let result = UnnestTranslator::translate_unnest(sql).unwrap();
+        assert!(result.contains("json_each"));
+        assert!(!result.contains("unnest"));
+    }
+
     #[test]
     fn test_no_unnest() {
         let sql = "SELECT name FROM users";

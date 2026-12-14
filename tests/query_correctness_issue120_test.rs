@@ -92,6 +92,20 @@ async fn repeated_parse_with_parameter_cache_still_describes_columns() {
 }
 
 #[tokio::test]
+async fn parse_describe_of_parameterized_limit_null_has_columns() {
+    let server = setup_test_server_with_init(|_| Box::pin(async { Ok(()) })).await;
+
+    let stmt = server
+        .client
+        .prepare("SELECT 1 LIMIT $1")
+        .await
+        .expect("PREPARE with LIMIT $1 should succeed");
+    assert_eq!(stmt.columns().len(), 1, "Describe must report the result column");
+
+    server.abort();
+}
+
+#[tokio::test]
 async fn unsupported_array_and_lateral_rewrites_do_not_return_fabricated_data() {
     let server = setup_test_server_with_init(|_| Box::pin(async { Ok(()) })).await;
 

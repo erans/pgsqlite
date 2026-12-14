@@ -561,6 +561,9 @@ impl ExtendedQueryHandler {
                     test_query = ParameterParser::substitute_parameters(&test_query, &dummy_values)
                         .unwrap_or(test_query); // Fall back to original if substitution fails
                 }
+                if let std::borrow::Cow::Owned(normalized) = crate::translator::normalize_query(&test_query) {
+                    test_query = normalized;
+                }
                 
                 // First, analyze the original query for type casts in the SELECT clause
                 let cast_info = Self::analyze_column_casts(&cleaned_query);
