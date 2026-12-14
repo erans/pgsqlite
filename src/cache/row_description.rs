@@ -164,24 +164,6 @@ impl Clone for RowDescriptionCacheStats {
     }
 }
 
-use once_cell::sync::Lazy;
-
-/// Global RowDescription cache instance
-pub static GLOBAL_ROW_DESCRIPTION_CACHE: Lazy<RowDescriptionCache> = Lazy::new(|| {
-    // Default: 1000 entries, 10 minute TTL
-    let capacity = std::env::var("PGSQLITE_ROW_DESC_CACHE_SIZE")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(1000);
-    
-    let ttl_minutes = std::env::var("PGSQLITE_ROW_DESC_CACHE_TTL_MINUTES")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(10);
-    
-    info!("Initializing RowDescription cache with capacity {} and TTL {} minutes", capacity, ttl_minutes);
-    RowDescriptionCache::new(capacity, Duration::from_secs(ttl_minutes * 60))
-});
 
 #[cfg(test)]
 mod tests {

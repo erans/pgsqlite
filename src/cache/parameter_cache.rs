@@ -23,21 +23,6 @@ impl CachedParameterInfo {
     }
 }
 
-/// Global parameter type cache instance
-pub static GLOBAL_PARAMETER_CACHE: Lazy<ParameterTypeCache> = Lazy::new(|| {
-    let cache_size = std::env::var("PGSQLITE_PARAM_CACHE_SIZE")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(500);
-    
-    let ttl_minutes = std::env::var("PGSQLITE_PARAM_CACHE_TTL_MINUTES")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(30);
-    
-    ParameterTypeCache::new(cache_size, Duration::from_secs(ttl_minutes * 60))
-});
-
 impl ParameterTypeCache {
     pub fn new(capacity: usize, ttl: Duration) -> Self {
         Self {

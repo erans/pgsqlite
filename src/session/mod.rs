@@ -8,7 +8,7 @@ pub mod portal_manager;
 pub mod connection_manager;
 pub mod thread_local_cache;
 
-pub use state::{SessionState, PreparedStatement, Portal, GLOBAL_QUERY_CACHE};
+pub use state::{SessionState, PreparedStatement, Portal};
 pub use pool::{SqlitePool, PooledConnection};
 pub use db_handler::{DbHandler, DbResponse};
 pub use read_only_handler::{ReadOnlyDbHandler, ReadOnlyError};

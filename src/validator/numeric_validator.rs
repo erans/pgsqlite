@@ -8,15 +8,28 @@ use crate::error::PgError;
 /// Type alias for numeric constraint cache
 type NumericConstraintCache = HashMap<String, HashMap<String, (i32, i32)>>;
 
-/// Cache for numeric constraints by table
-static CONSTRAINT_CACHE: Lazy<RwLock<NumericConstraintCache>> =
-    Lazy::new(|| RwLock::new(HashMap::new()));
+pub struct NumericValidator {
+    constraints: RwLock<NumericConstraintCache>,
+}
 
-pub struct NumericValidator;
+impl Default for NumericValidator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl NumericValidator {
-    /// Load numeric constraints for a table into cache
-    pub fn load_table_constraints(conn: &Connection, table_name: &str) -> Result<(), rusqlite::Error> {
+    pub fn new() -> Self {
+        Self {
+            constraints: RwLock::new(HashMap::new()),
+        }
+    }
+
+    fn load_and_cache_table_constraints(
+        &self,
+        conn: &Connection,
+        table_name: &str,
+    ) -> Result<HashMap<String, (i32, i32)>, rusqlite::Error> {
         // Check if constraints table exists
         let exists: bool = conn.query_row(
             "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type='table' AND name='__pgsqlite_numeric_constraints'",
@@ -25,7 +38,9 @@ impl NumericValidator {
         ).unwrap_or(false);
         
         if !exists {
-            return Ok(());
+            let mut cache = self.constraints.write().unwrap();
+            cache.remove(table_name);
+            return Ok(HashMap::new());
         }
         
         // Load constraints
@@ -47,10 +62,15 @@ impl NumericValidator {
         }
         
         // Update cache
-        let mut cache = CONSTRAINT_CACHE.write().unwrap();
-        cache.insert(table_name.to_string(), table_constraints);
+        let mut cache = self.constraints.write().unwrap();
+        cache.insert(table_name.to_string(), table_constraints.clone());
         
-        Ok(())
+        Ok(table_constraints)
+    }
+
+    /// Load numeric constraints for a table into cache
+    pub fn load_table_constraints(&self, conn: &Connection, table_name: &str) -> Result<(), rusqlite::Error> {
+        self.load_and_cache_table_constraints(conn, table_name).map(|_| ())
     }
     
     /// Validate a numeric value against constraints
@@ -231,27 +251,15 @@ impl NumericValidator {
     
     /// Validate INSERT statement values
     pub fn validate_insert(
+        &self,
         conn: &Connection,
         sql: &str,
         table_name: &str
     ) -> Result<(), PgError> {
-        // First ensure constraints are loaded
-        let _ = Self::load_table_constraints(conn, table_name);
-        
-        // Get constraints from cache
-        let cache = CONSTRAINT_CACHE.read().unwrap();
-        let constraints = match cache.get(table_name) {
-            Some(c) => {
-                c
-            },
-            None => {
-                return Ok(()); // No constraints for this table
-            }
+        let constraints = match self.load_and_cache_table_constraints(conn, table_name) {
+            Ok(c) if !c.is_empty() => c,
+            _ => return Ok(()),
         };
-        
-        if constraints.is_empty() {
-            return Ok(()); // No numeric constraints
-        }
         
         // Parse the INSERT statement to extract column names and values
         let insert_data = match parse_insert_statement(sql, conn, table_name) {
@@ -287,25 +295,15 @@ impl NumericValidator {
     
     /// Validate UPDATE statement values
     pub fn validate_update(
+        &self,
         conn: &Connection,
         sql: &str,
         table_name: &str
     ) -> Result<(), PgError> {
-        // First ensure constraints are loaded
-        let _ = Self::load_table_constraints(conn, table_name);
-        
-        // Get constraints from cache
-        let cache = CONSTRAINT_CACHE.read().unwrap();
-        let constraints = match cache.get(table_name) {
-            Some(c) => c,
-            None => {
-                return Ok(()); // No constraints for this table
-            }
+        let constraints = match self.load_and_cache_table_constraints(conn, table_name) {
+            Ok(c) if !c.is_empty() => c,
+            _ => return Ok(()),
         };
-        
-        if constraints.is_empty() {
-            return Ok(()); // No numeric constraints
-        }
         
         // Parse the UPDATE statement to extract column assignments
         let update_data = match parse_update_statement(sql) {
@@ -340,9 +338,15 @@ impl NumericValidator {
     }
     
     /// Clear constraint cache for a table
-    pub fn invalidate_cache(table_name: &str) {
-        let mut cache = CONSTRAINT_CACHE.write().unwrap();
+    pub fn invalidate_cache(&self, table_name: &str) {
+        let mut cache = self.constraints.write().unwrap();
         cache.remove(table_name);
+    }
+
+    /// Clear all cached numeric constraints for this database
+    pub fn clear_cache(&self) {
+        let mut cache = self.constraints.write().unwrap();
+        cache.clear();
     }
 }
 
