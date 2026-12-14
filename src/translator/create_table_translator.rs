@@ -389,11 +389,7 @@ fn strip_ctas_data_modifier(query: &str) -> (&str, bool, &str) {
     };
 
     if let Some((start, no_data)) = modifier_start {
-        let prefix = &trimmed[..start];
-        let prefix_trimmed = prefix.trim_end();
-        if prefix_trimmed.len() < prefix.len() {
-            return (prefix_trimmed, no_data, trailing);
-        }
+        return (trimmed[..start].trim_end(), no_data, trailing);
     }
     (query, false, "")
 }
@@ -1374,6 +1370,20 @@ mod tests {
         assert!(
             result.sql.contains("WHERE 0"),
             "inline-comment modifier not honored: {}",
+            result.sql
+        );
+    }
+
+    #[test]
+    fn test_ctas_modifier_after_block_comment_separator() {
+        let result = CreateTableTranslator::translate_with_connection_full(
+            "CREATE TABLE t (x) AS SELECT 1/* separator */WITH NO DATA",
+            None,
+        )
+        .unwrap();
+        assert!(
+            result.sql.contains("WHERE 0"),
+            "comment-separated modifier not honored: {}",
             result.sql
         );
     }
