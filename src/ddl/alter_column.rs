@@ -4,7 +4,7 @@
 //! types and type-specific constraints in its own tables. Without this module
 //! the next schema-drift check sees columns that no longer match.
 
-use rusqlite::{Connection, Result, params};
+use rusqlite::{Connection, OptionalExtension, Result, params};
 use sqlparser::ast::{AlterTableOperation, ColumnDef, Ident, ObjectName, Statement};
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
@@ -135,6 +135,16 @@ fn ensure_metadata_tables(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn canonical_table_name(conn: &Connection, table: &str) -> Result<Option<String>> {
+    conn.query_row(
+        "SELECT name FROM sqlite_master
+         WHERE type IN ('table', 'view') AND name = ?1 COLLATE NOCASE",
+        [table],
+        |row| row.get(0),
+    )
+    .optional()
+}
+
 fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool> {
     let count: i64 = conn.query_row(
         "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2 COLLATE NOCASE",
@@ -142,6 +152,19 @@ fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool> {
         |row| row.get(0),
     )?;
     Ok(count > 0)
+}
+
+fn normalize_column_identifier(raw: &str) -> String {
+    let raw = raw.trim();
+    if raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"') {
+        raw[1..raw.len() - 1].replace("\"\"", "\"")
+    } else {
+        raw.to_string()
+    }
+}
+
+fn column_matches(raw: &str, semantic_name: &str) -> bool {
+    normalize_column_identifier(raw).eq_ignore_ascii_case(semantic_name)
 }
 
 fn store_type_mapping(
@@ -224,13 +247,17 @@ fn store_add_metadata(
     column: &str,
     result: &crate::translator::CreateTableResult,
 ) -> Result<()> {
+    let mapping_prefix = format!("{TEMP_TABLE}.");
     for (full_column, mapping) in &result.type_mappings {
-        if full_column.split_once('.').map(|(_, name)| name) == Some(column) {
+        let Some(raw_column) = full_column.strip_prefix(&mapping_prefix) else {
+            continue;
+        };
+        if column_matches(raw_column, column) {
             store_type_mapping(conn, table, column, mapping)?;
         }
     }
     for (column_name, element_type, dimensions) in &result.array_columns {
-        if column_name == column {
+        if column_matches(column_name, column) {
             conn.execute(
                 "INSERT OR REPLACE INTO __pgsqlite_array_types
                  (table_name, column_name, element_type, dimensions)
@@ -240,7 +267,7 @@ fn store_add_metadata(
         }
     }
     for (column_name, enum_type) in &result.enum_columns {
-        if column_name == column {
+        if column_matches(column_name, column) {
             EnumTriggers::record_enum_usage(conn, table, column, enum_type).map_err(pg_err)?;
             EnumTriggers::create_enum_validation_triggers(conn, table, column, enum_type)
                 .map_err(pg_err)?;
@@ -399,13 +426,13 @@ pub fn execute_if_supported(conn: &Connection, query: &str) -> Result<Option<usi
     let Some(parsed) = parse(query) else {
         return Ok(None);
     };
-    if parsed.table.to_ascii_lowercase().starts_with("__pgsqlite_") {
-        return Ok(None);
-    }
-    if !super::relation_exists(conn, &parsed.table)? {
+    let Some(table) = canonical_table_name(conn, &parsed.table)? else {
         if parsed.if_exists {
             return Ok(Some(0));
         }
+        return Ok(None);
+    };
+    if table.to_ascii_lowercase().starts_with("__pgsqlite_") {
         return Ok(None);
     }
 
@@ -414,19 +441,12 @@ pub fn execute_if_supported(conn: &Connection, query: &str) -> Result<Option<usi
         AlterColumn::Add {
             column_def,
             if_not_exists,
-        } => add_column(
-            conn,
-            &parsed.name,
-            &parsed.table,
-            column_def,
-            *if_not_exists,
-        )
-        .map(Some),
+        } => add_column(conn, &parsed.name, &table, column_def, *if_not_exists).map(Some),
         AlterColumn::Drop { column, if_exists } => {
-            drop_column(conn, &parsed.name, &parsed.table, column, *if_exists)
+            drop_column(conn, &parsed.name, &table, column, *if_exists)
         }
         AlterColumn::Rename { from, to } => {
-            rename_column(conn, &parsed.name, &parsed.table, from, to).map(Some)
+            rename_column(conn, &parsed.name, &table, from, to).map(Some)
         }
     }
 }
