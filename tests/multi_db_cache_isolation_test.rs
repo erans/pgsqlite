@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use clap::Parser;
-use pgsqlite::cache::{CachedParameterInfo, CachedQuery};
+use pgsqlite::cache::{CachedParameterInfo, CachedQuery, RowDescriptionKey};
 use pgsqlite::config::Config;
 use pgsqlite::query::executor::TableSchemaInfo;
 use pgsqlite::session::DbHandler;
@@ -143,6 +143,31 @@ impl PgConn {
         let mut describe = vec![b'S'];
         describe.extend_from_slice(&cstr(name));
         self.send(b'D', &describe);
+
+        self.send(b'S', &[]);
+        self.read_until_ready().unwrap()
+    }
+
+    fn execute_extended(&mut self, sql: &str) -> Vec<Msg> {
+        let mut parse = cstr("");
+        parse.extend_from_slice(&cstr(sql));
+        parse.extend_from_slice(&0u16.to_be_bytes());
+        self.send(b'P', &parse);
+
+        let mut bind = cstr("");
+        bind.extend_from_slice(&cstr(""));
+        bind.extend_from_slice(&0u16.to_be_bytes());
+        bind.extend_from_slice(&0u16.to_be_bytes());
+        bind.extend_from_slice(&0u16.to_be_bytes());
+        self.send(b'B', &bind);
+
+        let mut describe = vec![b'P'];
+        describe.extend_from_slice(&cstr(""));
+        self.send(b'D', &describe);
+
+        let mut execute = cstr("");
+        execute.extend_from_slice(&0u32.to_be_bytes());
+        self.send(b'E', &execute);
 
         self.send(b'S', &[]);
         self.read_until_ready().unwrap()
@@ -299,6 +324,35 @@ fn simple_query_and_parse_describe_isolate_metadata_across_databases() {
 }
 
 #[test]
+fn complex_query_paths_isolate_row_descriptions_across_databases() {
+    let server = MultiDbServer::start();
+    let mut conn_a = server.connect("a");
+    let mut conn_b = server.connect("b");
+
+    assert!(!has_error(&conn_a.query("CREATE TABLE items(v BOOLEAN)")));
+    assert!(!has_error(&conn_a.query("INSERT INTO items(v) VALUES (true)")));
+    assert!(!has_error(&conn_b.query("CREATE TABLE items(v TEXT)")));
+    assert!(!has_error(&conn_b.query("INSERT INTO items(v) VALUES ('0')")));
+
+    let sql = "SELECT v FROM items WHERE v IS NOT NULL ORDER BY v";
+    let res_a = conn_a.query(sql);
+    assert_eq!(parse_row_description(&res_a), Some(vec![("v".to_string(), BOOL_OID)]));
+    assert_eq!(parse_data_rows(&res_a), vec![vec![Some("t".to_string())]]);
+
+    let res_b = conn_b.query(sql);
+    assert_eq!(parse_row_description(&res_b), Some(vec![("v".to_string(), TEXT_OID)]));
+    assert_eq!(parse_data_rows(&res_b), vec![vec![Some("0".to_string())]]);
+
+    let ext_a = conn_a.execute_extended(sql);
+    assert_eq!(parse_row_description(&ext_a), Some(vec![("v".to_string(), BOOL_OID)]));
+    assert_eq!(parse_data_rows(&ext_a), vec![vec![Some("t".to_string())]]);
+
+    let ext_b = conn_b.execute_extended(sql);
+    assert_eq!(parse_row_description(&ext_b), Some(vec![("v".to_string(), TEXT_OID)]));
+    assert_eq!(parse_data_rows(&ext_b), vec![vec![Some("0".to_string())]]);
+}
+
+#[test]
 fn ddl_invalidation_in_one_database_does_not_affect_other_database() {
     let server = MultiDbServer::start();
 
@@ -417,6 +471,14 @@ fn cache_invalidation_is_strictly_scoped_per_db_handler() {
         .lock()
         .insert(cat_sql.to_string(), vec!["b_col".to_string()]);
 
+    let row_desc_key = RowDescriptionKey {
+        query: "select * from items".to_string(),
+        table_name: Some("items".to_string()),
+        columns: vec!["v".to_string()],
+    };
+    db_a.get_row_description_cache().insert(row_desc_key.clone(), Vec::new());
+    db_b.get_row_description_cache().insert(row_desc_key.clone(), Vec::new());
+
     // Invalidate database a (both per-table and full clear)
     db_a.invalidate_table_schema_cache("items");
     db_a.invalidate_all_table_schema_cache();
@@ -425,6 +487,7 @@ fn cache_invalidation_is_strictly_scoped_per_db_handler() {
     assert!(db_a.get_table_schema_cache().read().get("items").is_none());
     assert!(db_a.get_parameter_cache().get(sql).is_none());
     assert!(db_a.get_query_cache().get(sql).is_none());
+    assert!(db_a.get_row_description_cache().get(&row_desc_key).is_none());
     assert!(db_a.get_catalog_cols_cache().lock().get(cat_sql).is_none());
 
     // Database b caches remain intact with b's metadata
@@ -437,6 +500,7 @@ fn cache_invalidation_is_strictly_scoped_per_db_handler() {
         db_b.get_catalog_cols_cache().lock().get(cat_sql),
         Some(&vec!["b_col".to_string()])
     );
+    assert!(db_b.get_row_description_cache().get(&row_desc_key).is_some());
 }
 
 #[test]

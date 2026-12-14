@@ -3,7 +3,7 @@ use uuid::Uuid;
 use rusqlite::OptionalExtension;
 use regex::Regex;
 use once_cell::sync::Lazy;
-use crate::cache::{ParameterTypeCache, QueryCache, SchemaCache};
+use crate::cache::{ParameterTypeCache, QueryCache, RowDescriptionCache, SchemaCache};
 use crate::optimization::{OptimizationManager, statement_cache_optimizer::StatementCacheOptimizer};
 use crate::error_message;
 use crate::query::{
@@ -59,6 +59,7 @@ pub struct DbHandler {
     table_schema_cache: Arc<parking_lot::RwLock<std::collections::HashMap<String, TableSchemaInfo>>>,
     parameter_cache: Arc<ParameterTypeCache>,
     query_cache: Arc<QueryCache>,
+    row_description_cache: Arc<RowDescriptionCache>,
     catalog_cols_cache: Arc<parking_lot::Mutex<std::collections::HashMap<String, Vec<String>>>>,
     string_validator: Arc<StringConstraintValidator>,
     numeric_validator: Arc<NumericValidator>,
@@ -337,6 +338,10 @@ impl DbHandler {
             query_cache: Arc::new(QueryCache::new(
                 config.query_cache_size,
                 config.query_cache_ttl,
+            )),
+            row_description_cache: Arc::new(RowDescriptionCache::new(
+                config.row_desc_cache_size,
+                config.row_desc_cache_ttl_duration(),
             )),
             catalog_cols_cache: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
             string_validator: Arc::new(StringConstraintValidator::new()),
@@ -2666,6 +2671,7 @@ impl DbHandler {
         self.table_schema_cache.write().remove(table_name);
         self.query_cache.invalidate_table(table_name);
         self.parameter_cache.clear();
+        self.row_description_cache.clear();
         self.catalog_cols_cache.lock().clear();
         self.numeric_validator.invalidate_cache(table_name);
         debug!("Invalidated schema cache for table: {}", table_name);
@@ -2675,6 +2681,7 @@ impl DbHandler {
         self.table_schema_cache.write().clear();
         self.query_cache.clear();
         self.parameter_cache.clear();
+        self.row_description_cache.clear();
         self.catalog_cols_cache.lock().clear();
         self.numeric_validator.clear_cache();
         debug!("Invalidated all schema cache");
@@ -2686,6 +2693,10 @@ impl DbHandler {
 
     pub fn get_query_cache(&self) -> &Arc<QueryCache> {
         &self.query_cache
+    }
+
+    pub fn get_row_description_cache(&self) -> &Arc<RowDescriptionCache> {
+        &self.row_description_cache
     }
 
     pub fn get_catalog_cols_cache(

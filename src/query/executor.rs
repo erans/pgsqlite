@@ -2,7 +2,7 @@ use crate::protocol::{BackendMessage, FieldDescription};
 use crate::session::{DbHandler, SessionState, QueryRouter};
 use crate::translator::{JsonTranslator, ReturningTranslator, BatchUpdateTranslator, BatchDeleteTranslator, FtsTranslator};
 use crate::types::PgType;
-use crate::cache::{RowDescriptionKey, GLOBAL_ROW_DESCRIPTION_CACHE};
+use crate::cache::RowDescriptionKey;
 use crate::metadata::EnumTriggers;
 use crate::PgSqliteError;
 use crate::query::join_type_inference::build_column_to_table_mapping;
@@ -1141,7 +1141,7 @@ impl QueryExecutor {
         };
         
         // Check cache first
-        let fields = if let Some(cached_fields) = GLOBAL_ROW_DESCRIPTION_CACHE.get(&cache_key) {
+        let fields = if let Some(cached_fields) = db.get_row_description_cache().get(&cache_key) {
             cached_fields
         } else {
             // Pre-fetch schema types for all columns if we have a table name
@@ -1367,7 +1367,7 @@ impl QueryExecutor {
                 .collect();
             
             // Cache the field descriptions
-            GLOBAL_ROW_DESCRIPTION_CACHE.insert(cache_key, fields.clone());
+            db.get_row_description_cache().insert(cache_key, fields.clone());
             
             fields
         };

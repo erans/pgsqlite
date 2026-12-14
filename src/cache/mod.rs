@@ -25,7 +25,7 @@ pub use statement_pool::{StatementPool, StatementMetadata, StatementPoolStats};
 pub use enhanced_statement_pool::{EnhancedStatementPool, StatementMetadata as EnhancedStatementMetadata, PoolStats};
 pub use execution::{ExecutionCache, ExecutionMetadata, global_execution_cache, global_type_converter_table};
 pub use result_cache::{ResultSetCache, ResultCacheKey, CachedResultSet, global_result_cache};
-pub use row_description::{RowDescriptionCache, RowDescriptionKey, CachedRowDescription, GLOBAL_ROW_DESCRIPTION_CACHE};
+pub use row_description::{RowDescriptionCache, RowDescriptionKey, CachedRowDescription};
 pub use parameter_cache::{ParameterTypeCache, CachedParameterInfo, GLOBAL_PARAM_VALUE_CACHE};
 pub use enum_cache::{EnumCache, global_enum_cache};
 pub use translation_cache::{TranslationCache, global_translation_cache};

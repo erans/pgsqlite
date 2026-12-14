@@ -4,7 +4,7 @@ use crate::catalog::CatalogInterceptor;
 use crate::translator::{JsonTranslator, ReturningTranslator, CastTranslator};
 use crate::types::{DecimalHandler, PgType};
 use std::str::FromStr;
-use crate::cache::{RowDescriptionKey, GLOBAL_ROW_DESCRIPTION_CACHE, CachedParameterInfo};
+use crate::cache::{RowDescriptionKey, CachedParameterInfo};
 use crate::query::{ParameterParser, TransactionCommand, detect_transaction_command};
 use crate::PgSqliteError;
 use tokio_util::codec::Framed;
@@ -4766,7 +4766,7 @@ impl ExtendedQueryHandler {
             };
             
             // Check cache first
-            let fields = if let Some(cached_fields) = GLOBAL_ROW_DESCRIPTION_CACHE.get(&cache_key) {
+            let fields = if let Some(cached_fields) = db.get_row_description_cache().get(&cache_key) {
                 // Update formats from portal
                 let portals = session.portals.read().await;
                 let portal = portals.get(portal_name).unwrap();
@@ -5077,7 +5077,7 @@ impl ExtendedQueryHandler {
                     type_modifier: f.type_modifier,
                     format: 0, // Default format for cache
                 }).collect::<Vec<_>>();
-                GLOBAL_ROW_DESCRIPTION_CACHE.insert(cache_key, cache_fields);
+                db.get_row_description_cache().insert(cache_key, cache_fields);
                 
                 fields
             };
