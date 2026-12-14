@@ -118,6 +118,50 @@ async fn ctas_with_storage_options_before_as_copies_rows() {
 }
 
 #[tokio::test]
+async fn ctas_handles_comments_without_creating_rows_or_breaking_sql() {
+    let server = setup().await;
+
+    server
+        .client
+        .simple_query("CREATE TABLE comment_empty (x INTEGER) -- AS SELECT 1\n")
+        .await
+        .expect("commented non-CTAS should succeed");
+    assert_eq!(
+        first_column(&server.client, "SELECT count(*) FROM comment_empty").await,
+        vec!["0"]
+    );
+
+    server
+        .client
+        .simple_query("CREATE TABLE comment_ctas (name) AS SELECT name FROM src -- trailing comment")
+        .await
+        .expect("CTAS with a trailing comment should succeed");
+    assert_eq!(
+        first_column(&server.client, "SELECT name FROM comment_ctas").await,
+        vec!["alice"]
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn ctas_preserves_quoted_column_name_with_comma() {
+    let server = setup().await;
+
+    server
+        .client
+        .simple_query("CREATE TABLE comma_snap (\"a,b\") AS SELECT 1")
+        .await
+        .expect("quoted comma column CTAS should succeed");
+    assert_eq!(
+        first_column(&server.client, "SELECT \"a,b\" FROM comma_snap").await,
+        vec!["1"]
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
 async fn ctas_column_mismatch_error_does_not_expose_internal_prefix() {
     let server = setup().await;
 
