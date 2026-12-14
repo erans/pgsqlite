@@ -400,40 +400,24 @@ async fn ctas_with_explicit_column_list_never_leaks_internal_prefix() {
     })
     .await;
 
-    // `CREATE TABLE t (name TEXT) AS SELECT ...` is valid PostgreSQL. Rewriting
-    // its body produced valid SQL, but downstream CreateTableTranslator's greedy
-    // CREATE_TABLE_REGEX swallowed the `AS SELECT` once a parenthesized subquery
-    // followed the column list; rusqlite embeds the whole statement in its error
-    // and pgsqlite propagates it verbatim, so the client got a message
-    // containing `__pgsqlite_` — the exact opposite of what the flag promises.
-    //
-    // The filter now skips this shape, so it behaves as with the flag off. This
-    // test does not care whether the statement succeeds or fails; it only
-    // requires that nothing pastes the internal prefix at the client.
-    //
-    // Verified against the unguarded code, which fails this assertion with:
-    //   SQLite error: near "SELECT": syntax error in CREATE TABLE
-    //   typed_snapshot (name TEXT AS SELECT name FROM (SELECT * FROM
-    //   sqlite_master WHERE SUBSTR(name, 1, 11) <> '__pgsqlite_' ...
     let sql = "CREATE TABLE typed_snapshot (name TEXT) AS SELECT name FROM sqlite_master";
-    if let Err(err) = server.client.simple_query(sql).await {
-        let text = err.to_string();
-        assert!(
-            !text.contains("__pgsqlite_"),
-            "internal prefix leaked into a client-facing error for `{sql}`: {text}"
-        );
-        return;
-    }
+    server
+        .client
+        .simple_query(sql)
+        .await
+        .expect("CTAS with an explicit column list should succeed");
 
-    // If it succeeded, the table must still not expose internal rows. Note that
-    // CreateTableTranslator's greedy CREATE_TABLE_REGEX drops the `AS SELECT`
-    // clause outright for this shape, so the table comes out empty. That is a
-    // pre-existing bug in the translator, unrelated to this flag and out of
-    // scope here (it reproduces with --hide-internal-tables off); this test
-    // only pins that we do not make it *worse* by leaking the prefix.
+    // The CTAS must copy the filtered rows, not create an empty table, and must
+    // not leak internal objects into the snapshot.
     let names = table_names(&server.client, "SELECT name FROM typed_snapshot ORDER BY name").await;
     assert!(
-        !names.iter().any(|n| n.contains("__pgsqlite_")),
+        names.iter().any(|n| n == "orders"),
+        "expected user table rows in CTAS snapshot: {names:?}"
+    );
+    assert!(
+        !names.iter().any(|n| n.contains("__pgsqlite_")
+            || n.starts_with("pg_")
+            || n.starts_with("information_schema_")),
         "internal tables leaked into a typed CTAS snapshot: {names:?}"
     );
 }

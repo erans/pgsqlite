@@ -9,8 +9,142 @@ use once_cell::sync::Lazy;
 // Pre-compiled regex patterns
 static CREATE_TABLE_REGEX: Lazy<Result<Regex, regex::Error>> = Lazy::new(|| {
     // Updated regex to handle quoted table names like "django_migrations"
-    Regex::new(r#"(?is)CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:"([^"]+)"|(\w+))\s*\((.*)\)"#)
+    Regex::new(r#"(?is)CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:"([^"]+)"|(\w+))\s*\("#)
 });
+
+/// Find the closing parenthesis matching the `(` at `open_index`.
+fn find_matching_paren(sql: &str, open_index: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    let mut chars = sql[open_index..].char_indices().peekable();
+
+    while let Some((offset, ch)) = chars.next() {
+        if let Some(q) = quote {
+            if ch == q {
+                if chars.peek().is_some_and(|(_, next)| *next == q) {
+                    chars.next();
+                } else {
+                    quote = None;
+                }
+            }
+            continue;
+        }
+
+        match ch {
+            '\'' | '"' => quote = Some(ch),
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(open_index + offset);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    None
+}
+
+/// Split a comma-separated column list at top level, respecting parentheses
+/// and quoted identifiers/strings.
+fn split_top_level_commas(value: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    let mut chars = value.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if let Some(q) = quote {
+            current.push(ch);
+            if ch == q {
+                if chars.peek() == Some(&q) {
+                    current.push(chars.next().unwrap());
+                } else {
+                    quote = None;
+                }
+            }
+            continue;
+        }
+
+        match ch {
+            '\'' | '"' => {
+                quote = Some(ch);
+                current.push(ch);
+            }
+            '(' => {
+                depth += 1;
+                current.push(ch);
+            }
+            ')' => {
+                depth = depth.saturating_sub(1);
+                current.push(ch);
+            }
+            ',' if depth == 0 => {
+                parts.push(current.trim().to_string());
+                current.clear();
+            }
+            _ => current.push(ch),
+        }
+    }
+
+    if !current.trim().is_empty() {
+        parts.push(current.trim().to_string());
+    }
+    parts
+}
+
+fn extract_column_name(column_def: &str) -> Option<String> {
+    let trimmed = column_def.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('\'') {
+        return None;
+    }
+    if trimmed.starts_with('"') {
+        let mut chars = trimmed.char_indices().peekable();
+        chars.next();
+        while let Some((offset, ch)) = chars.next() {
+            if ch == '"' {
+                if chars.peek().is_some_and(|(_, next)| *next == '"') {
+                    chars.next();
+                } else {
+                    return Some(trimmed[..=offset].to_string());
+                }
+            }
+        }
+        return None;
+    }
+    let end = trimmed
+        .find(|c: char| c.is_whitespace() || c == '(')
+        .unwrap_or(trimmed.len());
+    let name = trimmed[..end].trim();
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+/// `CREATE TABLE t (a, b) AS SELECT ...` is valid PostgreSQL but SQLite
+/// rejects a column list combined with `AS SELECT`. Wrap the query in a CTE
+/// carrying the explicit column names, then create the table from that CTE;
+/// SQLite preserves the SELECT's inferred column types through the CTE.
+fn translate_ctas_with_columns(
+    if_not_exists: &str,
+    table_name_for_output: &str,
+    column_names: &[String],
+    query: &str,
+) -> String {
+    const CTE_NAME: &str = "__pgsqlite_ctas_source";
+    format!(
+        "CREATE TABLE {}{} AS WITH {}({}) AS ({}) SELECT * FROM {}",
+        if_not_exists,
+        table_name_for_output,
+        CTE_NAME,
+        column_names.join(", "),
+        query,
+        CTE_NAME
+    )
+}
 
 #[derive(Debug)]
 pub struct CreateTableResult {
@@ -59,6 +193,9 @@ impl CreateTableTranslator {
         let regex = CREATE_TABLE_REGEX.as_ref()
             .map_err(|e| PgSqliteError::Protocol(format!("Regex compilation error: {}", e)))?;
         if let Some(captures) = regex.captures(pg_sql) {
+            let open_paren = captures.get(0).map_or(0, |m| m.end() - 1);
+            let close_paren = find_matching_paren(pg_sql, open_paren)
+                .ok_or_else(|| PgSqliteError::Protocol("Unclosed CREATE TABLE column list".to_string()))?;
             // Handle both quoted and unquoted table names
             let (table_name, table_name_for_output) = if let Some(quoted) = captures.get(1) {
                 // quoted name - preserve quotes in output
@@ -70,9 +207,16 @@ impl CreateTableTranslator {
             } else {
                 return Err(PgSqliteError::Protocol("Could not extract table name".to_string()));
             };
-            let columns_str = captures.get(3)
-                .ok_or_else(|| PgSqliteError::Protocol("Could not extract column definitions".to_string()))?
-                .as_str();
+            let columns_str = &pg_sql[open_paren + 1..close_paren];
+            let tail = pg_sql[close_paren + 1..].trim();
+            let tail_trimmed = tail.trim_end_matches(';').trim_end();
+            let ctas_query = tail_trimmed
+                .get(..2)
+                .filter(|prefix| prefix.eq_ignore_ascii_case("AS"))
+                .and_then(|_| tail_trimmed.get(2..))
+                .filter(|rest| rest.starts_with(char::is_whitespace) || rest.starts_with('('))
+                .map(str::trim)
+                .filter(|query| !query.is_empty());
 
             // Parse columns
             let sqlite_columns = Self::parse_and_translate_columns(
@@ -94,7 +238,24 @@ impl CreateTableTranslator {
                 .join(" ")
                 .to_uppercase();
             let if_not_exists = if header.ends_with("IF NOT EXISTS") { "IF NOT EXISTS " } else { "" };
-            let sqlite_sql = format!("CREATE TABLE {}{} ({})", if_not_exists, table_name_for_output, final_columns);
+            let sqlite_sql = if let Some(query) = ctas_query {
+                let column_names: Vec<String> = split_top_level_commas(&final_columns)
+                    .iter()
+                    .filter_map(|column| extract_column_name(column))
+                    .collect();
+                if column_names.is_empty() {
+                    format!("CREATE TABLE {}{} AS {}", if_not_exists, table_name_for_output, query)
+                } else {
+                    translate_ctas_with_columns(
+                        if_not_exists,
+                        &table_name_for_output,
+                        &column_names,
+                        query,
+                    )
+                }
+            } else {
+                format!("CREATE TABLE {}{} ({})", if_not_exists, table_name_for_output, final_columns)
+            };
             
             Ok(CreateTableResult {
                 sql: sqlite_sql,
