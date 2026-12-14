@@ -9,11 +9,11 @@ use once_cell::sync::Lazy;
 // Pre-compiled regex patterns
 static CREATE_TABLE_REGEX: Lazy<Result<Regex, regex::Error>> = Lazy::new(|| {
     // Updated regex to handle quoted table names like "django_migrations"
-    Regex::new(r#"(?is)CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:"([^"]+)"|(\w+))\s*\("#)
+    Regex::new(r#"(?is)CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:"((?:""|[^"])+)"|(\w+))\s*\("#)
 });
 
 static CREATE_TABLE_AS_REGEX: Lazy<Result<Regex, regex::Error>> = Lazy::new(|| {
-    Regex::new(r#"(?is)^\s*CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:"([^"]+)"|(\w+))\s+(.*)$"#)
+    Regex::new(r#"(?is)^\s*CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:"((?:""|[^"])+)"|(\w+))\s+(.*)$"#)
 });
 
 /// Find the closing parenthesis matching the `(` at `open_index`.
@@ -394,6 +394,22 @@ fn strip_ctas_data_modifier(query: &str) -> (&str, bool, &str) {
     (query, false, "")
 }
 
+fn strip_outer_parentheses(mut query: &str) -> &str {
+    loop {
+        let trimmed = query.trim();
+        if !trimmed.starts_with('(') {
+            return trimmed;
+        }
+        let Some(close) = find_matching_paren(trimmed, 0) else {
+            return trimmed;
+        };
+        if close + 1 != trimmed.len() {
+            return trimmed;
+        }
+        query = trimmed[1..close].trim();
+    }
+}
+
 fn translate_ctas_with_columns(
     if_not_exists: &str,
     table_name_for_output: &str,
@@ -467,11 +483,14 @@ impl CreateTableTranslator {
             // Handle both quoted and unquoted table names
             let (table_name, table_name_for_output) = if let Some(quoted) = captures.get(1) {
                 // quoted name - preserve quotes in output
-                (quoted.as_str(), format!("\"{}\"", quoted.as_str()))
+                (
+                    quoted.as_str().replace("\"\"", "\""),
+                    format!("\"{}\"", quoted.as_str()),
+                )
             } else if let Some(unquoted) = captures.get(2) {
                 // unquoted name - use as-is
                 let name = unquoted.as_str();
-                (name, name.to_string())
+                (name.to_string(), name.to_string())
             } else {
                 return Err(PgSqliteError::Protocol("Could not extract table name".to_string()));
             };
@@ -482,7 +501,7 @@ impl CreateTableTranslator {
             let (ctas_query, with_no_data, ctas_trailing) = match ctas_query {
                 Some(query) => {
                     let (query, no_data, trailing) = strip_ctas_data_modifier(query);
-                    (Some(query), no_data, trailing)
+                    (Some(strip_outer_parentheses(query)), no_data, trailing)
                 }
                 None => (None, false, ""),
             };
@@ -490,7 +509,7 @@ impl CreateTableTranslator {
             // Parse columns
             let sqlite_columns = Self::parse_and_translate_columns(
                 columns_str,
-                table_name,
+                &table_name,
                 &mut type_mapping,
                 &mut context,
                 conn
@@ -582,6 +601,7 @@ impl CreateTableTranslator {
             return None;
         }
         let (query, with_no_data, trailing) = strip_ctas_data_modifier(query);
+        let query = strip_outer_parentheses(query);
         let table_name_start = captures.get(1).or_else(|| captures.get(2)).map_or(0, |m| m.start());
         let header = pg_sql[..table_name_start]
             .split_whitespace()

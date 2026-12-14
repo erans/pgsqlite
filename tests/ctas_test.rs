@@ -118,6 +118,33 @@ async fn ctas_with_storage_options_before_as_copies_rows() {
 }
 
 #[tokio::test]
+async fn ctas_accepts_parenthesized_query_and_escaped_table_identifier() {
+    let server = setup().await;
+
+    server
+        .client
+        .simple_query("CREATE TABLE paren_snap (name) AS (SELECT name FROM src)")
+        .await
+        .expect("parenthesized CTAS query should succeed");
+    assert_eq!(
+        first_column(&server.client, "SELECT name FROM paren_snap").await,
+        vec!["alice"]
+    );
+
+    server
+        .client
+        .simple_query("CREATE TABLE \"a\"\"b\" (name) AS SELECT name FROM src")
+        .await
+        .expect("escaped-quote table name should succeed");
+    assert_eq!(
+        first_column(&server.client, "SELECT name FROM \"a\"\"b\"").await,
+        vec!["alice"]
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
 async fn ctas_handles_comments_without_creating_rows_or_breaking_sql() {
     let server = setup().await;
 
