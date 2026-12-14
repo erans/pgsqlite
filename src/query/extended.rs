@@ -1,11 +1,10 @@
 use crate::protocol::{BackendMessage, FieldDescription};
-use crate::session::{DbHandler, SessionState, PreparedStatement, Portal, GLOBAL_QUERY_CACHE};
+use crate::session::{DbHandler, SessionState, PreparedStatement, Portal};
 use crate::catalog::CatalogInterceptor;
 use crate::translator::{JsonTranslator, ReturningTranslator, CastTranslator};
 use crate::types::{DecimalHandler, PgType};
 use std::str::FromStr;
-use crate::cache::{RowDescriptionKey, GLOBAL_ROW_DESCRIPTION_CACHE, GLOBAL_PARAMETER_CACHE, CachedParameterInfo};
-use crate::validator::NumericValidator;
+use crate::cache::{RowDescriptionKey, GLOBAL_ROW_DESCRIPTION_CACHE, CachedParameterInfo};
 use crate::query::{ParameterParser, TransactionCommand, detect_transaction_command};
 use crate::PgSqliteError;
 use tokio_util::codec::Framed;
@@ -114,7 +113,7 @@ impl ExtendedQueryHandler {
         } else {
             // For unnamed statements, check if we have cached info about this query
             // This is important for benchmarks that use parameterized queries
-            if let Some(cached_info) = GLOBAL_PARAMETER_CACHE.get(&query) {
+            if let Some(cached_info) = db.get_parameter_cache().get(&query) {
                 // Translate the query for cached statements too
                 // In per-session mode, we can't get a connection during parse,
                 // so we'll translate without connection (which handles most cases)
@@ -308,7 +307,7 @@ impl ExtendedQueryHandler {
             actual_param_types = extracted_param_types.clone();
             
             // Also cache the extracted parameter info for fast path access
-            GLOBAL_PARAMETER_CACHE.insert(query.clone(), CachedParameterInfo {
+            db.get_parameter_cache().insert(query.clone(), CachedParameterInfo {
                 param_types: extracted_param_types.clone(),
                 original_types: extracted_param_types.clone(), // Same as param_types since we extracted them directly
                 table_name: None, // Will be populated later if needed
@@ -318,17 +317,17 @@ impl ExtendedQueryHandler {
             // Cached parameter types
         } else if param_types.is_empty() && cleaned_query.contains('$') {
             // First check parameter cache
-            if let Some(cached_info) = GLOBAL_PARAMETER_CACHE.get(&query) {
+            if let Some(cached_info) = db.get_parameter_cache().get(&query) {
                 actual_param_types = cached_info.param_types;
                 debug!("Using cached parameter types for query: {:?}", actual_param_types);
             } else {
                 // Check if we have this query cached in query cache
-                if let Some(cached) = GLOBAL_QUERY_CACHE.get(&query) {
+                if let Some(cached) = db.get_query_cache().get(&query) {
                     actual_param_types = cached.param_types.clone();
                     debug!("Using cached parameter types from query cache: {:?}", actual_param_types);
                     
                     // Also cache in parameter cache for faster access
-                    GLOBAL_PARAMETER_CACHE.insert(query.clone(), CachedParameterInfo {
+                    db.get_parameter_cache().insert(query.clone(), CachedParameterInfo {
                         param_types: actual_param_types.clone(),
                         original_types: actual_param_types.clone(), // Use same types since we don't have original info here
                         table_name: cached.table_names.first().cloned(),
@@ -375,7 +374,7 @@ impl ExtendedQueryHandler {
                     actual_param_types = analyzed_types.clone();
                     
                     // Cache the parameter info
-                    GLOBAL_PARAMETER_CACHE.insert(query.clone(), CachedParameterInfo {
+                    db.get_parameter_cache().insert(query.clone(), CachedParameterInfo {
                         param_types: analyzed_types,
                         original_types: original_types_opt.unwrap_or_else(|| actual_param_types.clone()),
                         table_name,
@@ -390,7 +389,7 @@ impl ExtendedQueryHandler {
                     )
                         && let Some(statement) = parsed.first() {
                             let table_names = Self::extract_table_names_from_statement(statement);
-                            GLOBAL_QUERY_CACHE.insert(cleaned_query.clone(), crate::cache::CachedQuery {
+                            db.get_query_cache().insert(cleaned_query.clone(), crate::cache::CachedQuery {
                                 statement: statement.clone(),
                                 param_types: actual_param_types.clone(),
                                 is_decimal_query: false, // Will be determined later
@@ -1731,7 +1730,7 @@ impl ExtendedQueryHandler {
             } else {
             
             // Get original types from cache if available
-            let original_types = if let Some(cached_info) = GLOBAL_PARAMETER_CACHE.get(effective_query) {
+            let original_types = if let Some(cached_info) = db.get_parameter_cache().get(effective_query) {
                 cached_info.original_types
             } else {
                 param_types.clone()
@@ -1803,7 +1802,7 @@ impl ExtendedQueryHandler {
                 let validation_query = Self::substitute_parameters(query_to_use, &bound_values, &param_formats, &param_types)?;
                 
                 match db.with_session_connection(&session.id, |conn| {
-                    match NumericValidator::validate_insert(conn, &validation_query, &table_name) {
+                    match db.get_numeric_validator().validate_insert(conn, &validation_query, &table_name) {
                         Ok(()) => Ok(()),
                         Err(crate::error::PgError::NumericValueOutOfRange { .. }) => {
                             Err(rusqlite::Error::SqliteFailure(
@@ -1838,7 +1837,7 @@ impl ExtendedQueryHandler {
                 let validation_query = Self::substitute_parameters(query_to_use, &bound_values, &param_formats, &param_types)?;
                 
                 match db.with_session_connection(&session.id, |conn| {
-                    match NumericValidator::validate_update(conn, &validation_query, &table_name) {
+                    match db.get_numeric_validator().validate_update(conn, &validation_query, &table_name) {
                         Ok(()) => Ok(()),
                         Err(crate::error::PgError::NumericValueOutOfRange { .. }) => {
                             Err(rusqlite::Error::SqliteFailure(
@@ -2004,13 +2003,9 @@ impl ExtendedQueryHandler {
         session: &Arc<SessionState>,
         query: &str,
     ) -> Option<Vec<String>> {
-        static V29I_CATALOG_COLS: once_cell::sync::Lazy<
-            parking_lot::Mutex<std::collections::HashMap<String, Vec<String>>>,
-        > = once_cell::sync::Lazy::new(|| {
-            parking_lot::Mutex::new(std::collections::HashMap::new())
-        });
+        let db = session.get_db_handler().await?;
 
-        if let Some(hit) = V29I_CATALOG_COLS.lock().get(query).cloned() {
+        if let Some(hit) = db.get_catalog_cols_cache().lock().get(query).cloned() {
             return if hit.is_empty() { None } else { Some(hit) };
         }
 
@@ -2031,10 +2026,9 @@ impl ExtendedQueryHandler {
         probe = probe.replace("LIMIT NULL", "LIMIT 0");
         probe = probe.replace("OFFSET NULL", "");
 
-        let db = session.get_db_handler().await?;
         let cols = match CatalogInterceptor::intercept_query(
             &probe,
-            db,
+            db.clone(),
             Some(session.clone()),
         )
         .await
@@ -2044,7 +2038,7 @@ impl ExtendedQueryHandler {
         };
 
         {
-            let mut cache = V29I_CATALOG_COLS.lock();
+            let mut cache = db.get_catalog_cols_cache().lock();
             if cache.len() > 512 {
                 cache.clear();
             }

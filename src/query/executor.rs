@@ -16,8 +16,6 @@ use std::sync::Arc;
 use std::borrow::Cow;
 use rusqlite::params;
 use serde_json;
-use std::collections::HashMap;
-use parking_lot::RwLock;
 use once_cell::sync::Lazy;
 use uuid::Uuid;
 use regex::Regex;
@@ -46,41 +44,23 @@ fn preprocess_query(query: &str) -> String {
 
 /// Combined schema information for a table
 #[derive(Clone)]
-struct TableSchemaInfo {
-    boolean_columns: std::collections::HashSet<String>,
-    datetime_columns: std::collections::HashMap<String, String>,
-    column_types: std::collections::HashMap<String, String>,
-    enum_columns: std::collections::HashMap<String, String>, // column_name -> enum_type
+pub struct TableSchemaInfo {
+    pub boolean_columns: std::collections::HashSet<String>,
+    pub datetime_columns: std::collections::HashMap<String, String>,
+    pub column_types: std::collections::HashMap<String, String>,
+    pub enum_columns: std::collections::HashMap<String, String>, // column_name -> enum_type
 }
-
-/// Cache for table schema information to avoid repeated database queries
-static TABLE_SCHEMA_CACHE: Lazy<RwLock<HashMap<String, TableSchemaInfo>>> =
-    Lazy::new(|| RwLock::new(HashMap::new()));
 
 /// Regex pattern for DROP TABLE statements
 static DROP_TABLE_REGEX: Lazy<Result<Regex, regex::Error>> = Lazy::new(|| {
     Regex::new(r"(?i)DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?([a-zA-Z_][a-zA-Z0-9_]*)")
 });
 
-/// Invalidate cached schema information for a table
-fn invalidate_table_schema_cache(table_name: &str) {
-    let mut cache = TABLE_SCHEMA_CACHE.write();
-    cache.remove(table_name);
-    debug!("Invalidated schema cache for table: {}", table_name);
-}
-
-/// Invalidate all cached schema information
-pub fn invalidate_all_schema_cache() {
-    let mut cache = TABLE_SCHEMA_CACHE.write();
-    cache.clear();
-    debug!("Invalidated all schema cache");
-}
-
 /// Get all schema information for a table in one query
 async fn get_table_schema_info(table_name: &str, db: &Arc<DbHandler>, session_id: &Uuid) -> TableSchemaInfo {
     // Check cache first
     {
-        let cache = TABLE_SCHEMA_CACHE.read();
+        let cache = db.get_table_schema_cache().read();
         if let Some(cached_info) = cache.get(table_name) {
             return cached_info.clone();
         }
@@ -145,7 +125,7 @@ async fn get_table_schema_info(table_name: &str, db: &Arc<DbHandler>, session_id
     
     // Cache the result
     {
-        let mut cache = TABLE_SCHEMA_CACHE.write();
+        let mut cache = db.get_table_schema_cache().write();
         cache.insert(table_name.to_optimized_string().into_owned(), schema_info.clone());
     }
     
@@ -1658,7 +1638,6 @@ impl QueryExecutor {
         
         // Validate numeric constraints for INSERT/UPDATE before execution
         use crate::query::{QueryTypeDetector, QueryType};
-        use crate::validator::NumericValidator;
         
         // Validate before executing - do all database work before any await
         let validation_error = match QueryTypeDetector::detect_query_type(query) {
@@ -1666,7 +1645,7 @@ impl QueryExecutor {
                 if let Some(table_name) = extract_table_name_from_insert(query) {
                     // Validate numeric constraints using session connection
                     match db.with_session_connection(&session.id, |conn| {
-                        match NumericValidator::validate_insert(conn, query, &table_name) {
+                        match db.get_numeric_validator().validate_insert(conn, query, &table_name) {
                             Ok(()) => Ok(()),
                             Err(crate::error::PgError::NumericValueOutOfRange { .. }) => {
                                 Err(rusqlite::Error::SqliteFailure(
@@ -1699,7 +1678,7 @@ impl QueryExecutor {
                 if let Some(table_name) = extract_table_name_from_update(query) {
                     // Validate numeric constraints using session connection
                     match db.with_session_connection(&session.id, |conn| {
-                        match NumericValidator::validate_update(conn, query, &table_name) {
+                        match db.get_numeric_validator().validate_update(conn, query, &table_name) {
                             Ok(()) => Ok(()),
                             Err(crate::error::PgError::NumericValueOutOfRange { .. }) => {
                                 Err(rusqlite::Error::SqliteFailure(
@@ -2065,7 +2044,7 @@ impl QueryExecutor {
         // If this was a DROP TABLE, clean up enum usage records and invalidate cache
         if let Some(table_name) = table_name_to_clean {
             // Invalidate schema cache for the dropped table
-            invalidate_table_schema_cache(&table_name);
+            db.invalidate_table_schema_cache(&table_name);
 
             db.with_session_connection_mut(&session.id, |conn| {
                 use crate::metadata::EnumTriggers;
@@ -2236,7 +2215,7 @@ impl QueryExecutor {
                 }
 
                 // Invalidate schema cache for the created table to ensure fresh schema data
-                invalidate_table_schema_cache(&table_name);
+                db.invalidate_table_schema_cache(&table_name);
 
                 // Numeric validation is now handled at the application layer in execute_dml
                 // No need for triggers anymore
@@ -2265,7 +2244,7 @@ impl QueryExecutor {
         if matches!(QueryTypeDetector::detect_query_type(query), QueryType::Alter) {
             // For ALTER operations, we invalidate all schema cache since determining
             // which specific table was altered would require complex parsing
-            invalidate_all_schema_cache();
+            db.invalidate_all_table_schema_cache();
         }
 
         let tag = match QueryTypeDetector::detect_query_type(query) {
