@@ -37,6 +37,7 @@ lazy_static! {
         register_v28_pg_class_full_columns(&mut registry);
         register_v29_information_schema_namespace(&mut registry);
         register_v30_multi_database_registry(&mut registry);
+        register_v31_pg_class_exact_namespace(&mut registry);
 
         registry
     };
@@ -3346,6 +3347,147 @@ fn register_v30_multi_database_registry(registry: &mut BTreeMap<u32, Migration>)
             "#,
         ])),
         dependencies: vec![29],
+    });
+}
+
+fn register_v31_pg_class_exact_namespace(registry: &mut BTreeMap<u32, Migration>) {
+    registry.insert(31, Migration {
+        version: 31,
+        name: "pg_class_exact_namespace",
+        description: "Assign pg_class.relnamespace from the exact internal-relation registry instead of name prefixes",
+        up: MigrationAction::SqlBatch(&[
+            r#"DROP VIEW IF EXISTS pg_class"#,
+            r#"
+            CREATE VIEW pg_class AS
+            WITH base AS (
+                SELECT name, type,
+                    ((unicode(substr(name, 1, 1)) * 1000000) +
+                     (unicode(substr(name || ' ', 2, 1)) * 10000) +
+                     (unicode(substr(name || '  ', 3, 1)) * 100) +
+                     (length(name) * 7)) % 1000000 + 16384 AS oid_num
+                FROM sqlite_master
+                WHERE type IN ('table', 'view', 'index')
+                  AND name NOT LIKE 'sqlite_%'
+                  AND name NOT LIKE '__pgsqlite_%'
+            )
+            SELECT
+                CAST(oid_num AS TEXT) as oid,
+                name as relname,
+                __pgsqlite_relnamespace(name) as relnamespace,
+                CAST(oid_num + 1 AS TEXT) as reltype,
+                0 as reloftype,
+                10 as relowner,
+                CASE WHEN type = 'index' THEN 403 ELSE 0 END as relam,
+                0 as relfilenode,
+                0 as reltablespace,
+                0 as relpages,
+                -1 as reltuples,
+                0 as relallvisible,
+                0 as reltoastrelid,
+                CASE WHEN type = 'table' THEN 't' ELSE 'f' END as relhasindex,
+                'f' as relisshared,
+                'p' as relpersistence,
+                CASE type
+                    WHEN 'table' THEN 'r'
+                    WHEN 'view' THEN 'v'
+                    WHEN 'index' THEN 'i'
+                END as relkind,
+                (SELECT COUNT(*) FROM pragma_table_info(base.name)) as relnatts,
+                0 as relchecks,
+                'f' as relhasrules,
+                CASE WHEN EXISTS(
+                    SELECT 1 FROM sqlite_master t
+                    WHERE t.type = 'trigger' AND t.tbl_name = base.name
+                ) THEN 't' ELSE 'f' END as relhastriggers,
+                'f' as relhassubclass,
+                'f' as relrowsecurity,
+                'f' as relforcerowsecurity,
+                't' as relispopulated,
+                'd' as relreplident,
+                'f' as relispartition,
+                0 as relrewrite,
+                0 as relfrozenxid,
+                0 as relminmxid,
+                NULL as relacl,
+                NULL as reloptions,
+                NULL as relpartbound
+            FROM base
+            "#,
+            r#"
+            UPDATE __pgsqlite_metadata
+            SET value = '31', updated_at = strftime('%s', 'now')
+            WHERE key = 'schema_version';
+            "#,
+        ]),
+        down: Some(MigrationAction::SqlBatch(&[
+            r#"DROP VIEW IF EXISTS pg_class"#,
+            r#"
+            CREATE VIEW pg_class AS
+            WITH base AS (
+                SELECT name, type,
+                    ((unicode(substr(name, 1, 1)) * 1000000) +
+                     (unicode(substr(name || ' ', 2, 1)) * 10000) +
+                     (unicode(substr(name || '  ', 3, 1)) * 100) +
+                     (length(name) * 7)) % 1000000 + 16384 AS oid_num
+                FROM sqlite_master
+                WHERE type IN ('table', 'view', 'index')
+                  AND name NOT LIKE 'sqlite_%'
+                  AND name NOT LIKE '__pgsqlite_%'
+            )
+            SELECT
+                CAST(oid_num AS TEXT) as oid,
+                name as relname,
+                CASE
+                    WHEN name LIKE 'pg\_%' ESCAPE '\' THEN 11
+                    WHEN name LIKE 'information\_schema\_%' ESCAPE '\' THEN 13000
+                    ELSE 2200
+                END as relnamespace,
+                CAST(oid_num + 1 AS TEXT) as reltype,
+                0 as reloftype,
+                10 as relowner,
+                CASE WHEN type = 'index' THEN 403 ELSE 0 END as relam,
+                0 as relfilenode,
+                0 as reltablespace,
+                0 as relpages,
+                -1 as reltuples,
+                0 as relallvisible,
+                0 as reltoastrelid,
+                CASE WHEN type = 'table' THEN 't' ELSE 'f' END as relhasindex,
+                'f' as relisshared,
+                'p' as relpersistence,
+                CASE type
+                    WHEN 'table' THEN 'r'
+                    WHEN 'view' THEN 'v'
+                    WHEN 'index' THEN 'i'
+                END as relkind,
+                (SELECT COUNT(*) FROM pragma_table_info(base.name)) as relnatts,
+                0 as relchecks,
+                'f' as relhasrules,
+                CASE WHEN EXISTS(
+                    SELECT 1 FROM sqlite_master t
+                    WHERE t.type = 'trigger' AND t.tbl_name = base.name
+                ) THEN 't' ELSE 'f' END as relhastriggers,
+                'f' as relhassubclass,
+                'f' as relrowsecurity,
+                'f' as relforcerowsecurity,
+                't' as relispopulated,
+                'd' as relreplident,
+                'f' as relispartition,
+                0 as relrewrite,
+                0 as relfrozenxid,
+                0 as relminmxid,
+                NULL as relacl,
+                NULL as reloptions,
+                NULL as relpartbound
+            FROM base
+            "#,
+            r#"
+            UPDATE __pgsqlite_metadata
+            SET value = '30', updated_at = strftime('%s', 'now')
+            WHERE key = 'schema_version';
+            "#,
+        ])),
+        dependencies: vec![30],
     });
 }
 
