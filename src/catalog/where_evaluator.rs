@@ -6,12 +6,24 @@ use tracing::debug;
 pub struct WhereEvaluator;
 
 impl WhereEvaluator {
-    /// Evaluate a WHERE clause expression against a row of data
+    /// Evaluate a WHERE clause expression against a row of data.
+    /// Unknown predicates default to including the row.
     pub fn evaluate(
         expr: &Expr,
         row_data: &HashMap<String, String>,
         column_mapping: &HashMap<String, usize>,
     ) -> bool {
+        Self::evaluate_opt(expr, row_data, column_mapping).unwrap_or(true)
+    }
+
+    /// Evaluate a WHERE clause expression, returning `None` when it cannot be
+    /// evaluated. Keeping unknown as `None` lets `NOT` preserve uncertainty
+    /// instead of flipping it into exclusion.
+    pub fn evaluate_opt(
+        expr: &Expr,
+        row_data: &HashMap<String, String>,
+        column_mapping: &HashMap<String, usize>,
+    ) -> Option<bool> {
         match expr {
             Expr::BinaryOp { left, op, right } => {
                 Self::evaluate_binary_op(left, op, right, row_data, column_mapping)
@@ -19,45 +31,41 @@ impl WhereEvaluator {
             Expr::UnaryOp { op, expr } => {
                 Self::evaluate_unary_op(op, expr, row_data, column_mapping)
             }
+            Expr::Nested(expr) => Self::evaluate_opt(expr, row_data, column_mapping),
             Expr::InList { expr, list, negated } => {
-                Self::evaluate_in_list(expr, list, *negated, row_data, column_mapping)
+                Some(Self::evaluate_in_list(expr, list, *negated, row_data, column_mapping))
             }
             Expr::IsNull(expr) => {
                 let value = Self::get_column_value(expr, row_data);
-                value.is_none()
+                Some(value.is_none())
             }
             Expr::IsNotNull(expr) => {
                 let value = Self::get_column_value(expr, row_data);
-                value.is_some()
+                Some(value.is_some())
             }
             Expr::Like { expr, pattern, negated, .. } => {
-                Self::evaluate_like(expr, pattern, *negated, row_data, column_mapping)
+                Some(Self::evaluate_like(expr, pattern, *negated, row_data, column_mapping))
             }
             Expr::ILike { expr, pattern, negated, .. } => {
-                Self::evaluate_ilike(expr, pattern, *negated, row_data, column_mapping)
+                Some(Self::evaluate_ilike(expr, pattern, *negated, row_data, column_mapping))
             }
-            Expr::Value(val) => {
-                // A literal value evaluates to its boolean interpretation
-                match &val.value {
-                    SqlValue::Boolean(b) => *b,
-                    SqlValue::SingleQuotedString(s) => s == "t" || s == "true",
-                    _ => false,
-                }
-            }
+            Expr::Value(val) => Some(match &val.value {
+                SqlValue::Boolean(b) => *b,
+                SqlValue::SingleQuotedString(s) => s == "t" || s == "true",
+                _ => false,
+            }),
             Expr::Function(func) => {
-                // Handle function calls in WHERE clause
                 let func_name = func.name.to_string().to_lowercase();
                 if func_name == "pg_table_is_visible" || func_name == "pg_catalog.pg_table_is_visible" {
-                    // pg_table_is_visible always returns true for all tables in SQLite
-                    true
+                    Some(true)
                 } else {
                     debug!("Unsupported function in WHERE clause: {}", func_name);
-                    true
+                    None
                 }
             }
             _ => {
                 debug!("Unsupported WHERE expression type: {:?}", expr);
-                true // Default to including the row if we can't evaluate
+                None
             }
         }
     }
@@ -68,19 +76,19 @@ impl WhereEvaluator {
         right: &Expr,
         row_data: &HashMap<String, String>,
         column_mapping: &HashMap<String, usize>,
-    ) -> bool {
+    ) -> Option<bool> {
         match op {
             BinaryOperator::Eq => {
                 let left_val = Self::get_expression_value(left, row_data);
                 let right_val = Self::get_expression_value(right, row_data);
-                left_val == right_val
+                Some(left_val == right_val)
             }
             BinaryOperator::NotEq => {
                 let left_val = Self::get_expression_value(left, row_data);
                 let right_val = Self::get_expression_value(right, row_data);
-                left_val != right_val
+                Some(left_val != right_val)
             }
-            BinaryOperator::Lt => {
+            BinaryOperator::Lt => Some(
                 if let (Some(left_val), Some(right_val)) = (
                     Self::get_expression_value(left, row_data),
                     Self::get_expression_value(right, row_data),
@@ -88,9 +96,9 @@ impl WhereEvaluator {
                     Self::compare_values(&left_val, &right_val) < 0
                 } else {
                     false
-                }
-            }
-            BinaryOperator::LtEq => {
+                },
+            ),
+            BinaryOperator::LtEq => Some(
                 if let (Some(left_val), Some(right_val)) = (
                     Self::get_expression_value(left, row_data),
                     Self::get_expression_value(right, row_data),
@@ -98,9 +106,9 @@ impl WhereEvaluator {
                     Self::compare_values(&left_val, &right_val) <= 0
                 } else {
                     false
-                }
-            }
-            BinaryOperator::Gt => {
+                },
+            ),
+            BinaryOperator::Gt => Some(
                 if let (Some(left_val), Some(right_val)) = (
                     Self::get_expression_value(left, row_data),
                     Self::get_expression_value(right, row_data),
@@ -108,9 +116,9 @@ impl WhereEvaluator {
                     Self::compare_values(&left_val, &right_val) > 0
                 } else {
                     false
-                }
-            }
-            BinaryOperator::GtEq => {
+                },
+            ),
+            BinaryOperator::GtEq => Some(
                 if let (Some(left_val), Some(right_val)) = (
                     Self::get_expression_value(left, row_data),
                     Self::get_expression_value(right, row_data),
@@ -118,25 +126,35 @@ impl WhereEvaluator {
                     Self::compare_values(&left_val, &right_val) >= 0
                 } else {
                     false
+                },
+            ),
+            BinaryOperator::And => {
+                let left = Self::evaluate_opt(left, row_data, column_mapping);
+                let right = Self::evaluate_opt(right, row_data, column_mapping);
+                match (left, right) {
+                    (Some(false), _) | (_, Some(false)) => Some(false),
+                    (Some(true), Some(true)) => Some(true),
+                    _ => None,
                 }
             }
-            BinaryOperator::And => {
-                Self::evaluate(left, row_data, column_mapping)
-                    && Self::evaluate(right, row_data, column_mapping)
-            }
             BinaryOperator::Or => {
-                Self::evaluate(left, row_data, column_mapping)
-                    || Self::evaluate(right, row_data, column_mapping)
+                let left = Self::evaluate_opt(left, row_data, column_mapping);
+                let right = Self::evaluate_opt(right, row_data, column_mapping);
+                match (left, right) {
+                    (Some(true), _) | (_, Some(true)) => Some(true),
+                    (Some(false), Some(false)) => Some(false),
+                    _ => None,
+                }
             }
             BinaryOperator::PGRegexMatch => {
-                Self::evaluate_regex_match(left, right, false, row_data)
+                Some(Self::evaluate_regex_match(left, right, false, row_data))
             }
             BinaryOperator::PGRegexNotMatch => {
-                Self::evaluate_regex_match(left, right, true, row_data)
+                Some(Self::evaluate_regex_match(left, right, true, row_data))
             }
             _ => {
                 debug!("Unsupported binary operator: {:?}", op);
-                true
+                None
             }
         }
     }
@@ -146,12 +164,12 @@ impl WhereEvaluator {
         expr: &Expr,
         row_data: &HashMap<String, String>,
         column_mapping: &HashMap<String, usize>,
-    ) -> bool {
+    ) -> Option<bool> {
         match op {
-            UnaryOperator::Not => !Self::evaluate(expr, row_data, column_mapping),
+            UnaryOperator::Not => Self::evaluate_opt(expr, row_data, column_mapping).map(|v| !v),
             _ => {
                 debug!("Unsupported unary operator: {:?}", op);
-                true
+                None
             }
         }
     }
@@ -381,6 +399,86 @@ impl WhereEvaluator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sqlparser::ast::{SetExpr, Statement};
+    use sqlparser::dialect::PostgreSqlDialect;
+    use sqlparser::parser::Parser;
+
+    fn parse_where(where_sql: &str) -> Expr {
+        let sql = format!("SELECT * FROM t WHERE {where_sql}");
+        let mut statements = Parser::parse_sql(&PostgreSqlDialect {}, &sql).unwrap();
+        let Statement::Query(query) = statements.remove(0) else {
+            panic!("expected query");
+        };
+        let SetExpr::Select(select) = *query.body else {
+            panic!("expected select");
+        };
+        select.selection.expect("expected where clause")
+    }
+
+    #[test]
+    fn test_unknown_function_is_unknown_and_not_stays_unknown() {
+        let mut row_data = HashMap::new();
+        row_data.insert("relname".to_string(), "users".to_string());
+        let column_mapping = HashMap::new();
+
+        let unknown = parse_where("foobar(relname)");
+        assert_eq!(WhereEvaluator::evaluate_opt(&unknown, &row_data, &column_mapping), None);
+        assert!(WhereEvaluator::evaluate(&unknown, &row_data, &column_mapping));
+
+        let negated = parse_where("NOT foobar(relname)");
+        assert_eq!(WhereEvaluator::evaluate_opt(&negated, &row_data, &column_mapping), None);
+        assert!(WhereEvaluator::evaluate(&negated, &row_data, &column_mapping));
+    }
+
+    #[test]
+    fn test_unknown_combines_with_known_boolean_values() {
+        let mut row_data = HashMap::new();
+        row_data.insert("relkind".to_string(), "r".to_string());
+        let column_mapping = HashMap::new();
+
+        assert_eq!(
+            WhereEvaluator::evaluate_opt(
+                &parse_where("foobar(relname) AND relkind = 'r'"),
+                &row_data,
+                &column_mapping,
+            ),
+            None
+        );
+        assert_eq!(
+            WhereEvaluator::evaluate_opt(
+                &parse_where("foobar(relname) AND relkind = 'x'"),
+                &row_data,
+                &column_mapping,
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            WhereEvaluator::evaluate_opt(
+                &parse_where("foobar(relname) OR relkind = 'r'"),
+                &row_data,
+                &column_mapping,
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            WhereEvaluator::evaluate_opt(
+                &parse_where("foobar(relname) OR relkind = 'x'"),
+                &row_data,
+                &column_mapping,
+            ),
+            None
+        );
+        assert!(WhereEvaluator::evaluate(
+            &parse_where("NOT (foobar(relname) AND relkind = 'r')"),
+            &row_data,
+            &column_mapping,
+        ));
+        assert!(!WhereEvaluator::evaluate(
+            &parse_where("NOT (foobar(relname) OR relkind = 'r')"),
+            &row_data,
+            &column_mapping,
+        ));
+    }
 
     #[test]
     fn test_simple_equality() {
