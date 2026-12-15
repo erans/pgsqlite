@@ -39,7 +39,7 @@ fn database_registry_names() -> Vec<String> {
 
 /// Replace the contents of single-quoted SQL strings with spaces so catalog
 /// fingerprints are only matched against SQL code, not user data.
-fn mask_string_literals(query: &str) -> String {
+pub(crate) fn mask_string_literals(query: &str) -> String {
     let mut masked = String::with_capacity(query.len());
     let mut chars = query.chars().peekable();
     let mut in_string = false;
@@ -105,8 +105,8 @@ pub struct CatalogInterceptor;
 
 impl CatalogInterceptor {
     /// Check if a query is targeting pg_catalog and handle it
-        pub fn is_catalog_query(query: &str) -> bool {
-        let lower_query = query.to_lowercase();
+    pub fn is_catalog_query(query: &str) -> bool {
+        let lower_query = mask_string_literals(query).to_lowercase();
 
         // pgsqlite's own cache-status pseudo table is served by the interceptor.
         if lower_query.contains("select * from pgsqlite_cache_status") {
@@ -120,32 +120,7 @@ impl CatalogInterceptor {
             return false;
         }
 
-        // Check for catalog tables
-        let has_catalog_tables = lower_query.contains("pg_catalog") || lower_query.contains("pg_type") ||
-           lower_query.contains("pg_namespace") || lower_query.contains("pg_range") ||
-           lower_query.contains("pg_tablespace") ||
-           lower_query.contains("pg_class") || lower_query.contains("pg_attribute") ||
-           lower_query.contains("pg_enum") ||
-           lower_query.contains("pg_description") || lower_query.contains("pg_roles") ||
-           lower_query.contains("pg_user") || lower_query.contains("pg_authid") ||
-           lower_query.contains("pg_stats") || lower_query.contains("pg_constraint") ||
-           lower_query.contains("pg_depend") || lower_query.contains("pg_sequence") ||
-           lower_query.contains("pg_trigger") || lower_query.contains("pg_settings") ||
-           lower_query.contains("pg_collation") ||
-           lower_query.contains("pg_replication_slots") ||
-           lower_query.contains("pg_shdepend") ||
-           lower_query.contains("pg_statistic") ||
-           lower_query.contains("information_schema") ||
-           lower_query.contains("pg_stat_") || lower_query.contains("pg_database") ||
-           lower_query.contains("pg_foreign_data_wrapper");
-
-        // Check for system functions
-        let has_system_functions = lower_query.contains("to_regtype") ||
-           lower_query.contains("pg_get_constraintdef") || lower_query.contains("pg_table_is_visible") ||
-           lower_query.contains("format_type") || lower_query.contains("pg_get_expr") ||
-           lower_query.contains("pg_get_userbyid") || lower_query.contains("pg_get_indexdef") ||
-           lower_query.contains("pg_size_pretty");
-
+        let (has_catalog_tables, has_system_functions) = catalog_references(&lower_query);
         has_catalog_tables || has_system_functions
     }
     async fn v38_jdbc_metadata(

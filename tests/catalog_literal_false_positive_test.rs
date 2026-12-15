@@ -1,6 +1,9 @@
 mod common;
 
 use common::setup_test_server;
+use pgsqlite::session::DbHandler;
+use std::sync::Arc;
+use uuid::Uuid;
 
 #[tokio::test]
 async fn catalog_words_inside_literals_are_not_intercepted() {
@@ -19,6 +22,80 @@ async fn catalog_words_inside_literals_are_not_intercepted() {
         .await
         .unwrap();
     assert_eq!(row.get::<_, &str>(0), "pg_attrdef pg_get_expr");
+}
+
+#[tokio::test]
+async fn catalog_words_in_literals_do_not_change_count_type() {
+    let server = setup_test_server().await;
+
+    server
+        .client
+        .execute("CREATE TABLE notes (id INT, msg TEXT)", &[])
+        .await
+        .unwrap();
+    server
+        .client
+        .execute(
+            "INSERT INTO notes VALUES (1, 'see pg_catalog.pg_class for details')",
+            &[],
+        )
+        .await
+        .unwrap();
+
+    let row = server
+        .client
+        .query_one(
+            "SELECT count(*) FROM notes WHERE msg = 'see pg_catalog.pg_class for details'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, i64>(0), 1);
+}
+
+#[tokio::test]
+async fn count_star_over_pg_class_is_int8() {
+    let server = setup_test_server().await;
+
+    let row = server
+        .client
+        .query_one("SELECT count(*) FROM pg_class", &[])
+        .await
+        .unwrap();
+    assert!(row.get::<_, i64>(0) >= 0);
+}
+
+#[tokio::test]
+async fn db_handler_preserves_information_schema_literals() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let db_path = temp_dir.path().join("literal.db");
+    let db_handler = Arc::new(DbHandler::new(db_path.to_str().unwrap()).unwrap());
+    let session_id = Uuid::new_v4();
+    db_handler.create_session_connection(session_id).await.unwrap();
+
+    db_handler
+        .execute_with_session("CREATE TABLE notes (msg TEXT)", &session_id)
+        .await
+        .unwrap();
+    db_handler
+        .execute_with_session(
+            "INSERT INTO notes VALUES ('information_schema.tables')",
+            &session_id,
+        )
+        .await
+        .unwrap();
+
+    let result = db_handler
+        .query_with_session(
+            "SELECT msg FROM notes WHERE msg = 'information_schema.tables'",
+            &session_id,
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.rows.len(), 1);
+    assert_eq!(result.rows[0][0].as_deref(), Some(b"information_schema.tables".as_slice()));
+
+    db_handler.remove_session_connection(&session_id);
 }
 
 #[tokio::test]

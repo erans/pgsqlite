@@ -206,7 +206,7 @@ impl SchemaPrefixTranslator {
         "referential_constraints"
     ];
 
-    fn rewrite_information_schema_views(query: &str) -> String {
+    pub(crate) fn rewrite_information_schema_views(query: &str) -> String {
         let mut out = query.to_string();
         for obj in Self::V33_ISCHEMA_VIEWS {
             let needle = format!("information_schema.{obj}");
