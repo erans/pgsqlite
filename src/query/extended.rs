@@ -1970,38 +1970,77 @@ impl ExtendedQueryHandler {
     /// pg_attribute boolean/char columns so existing clients do not regress.
     fn v29i_fields_from_columns_for_query(cols: &[String], query: &str) -> Vec<FieldDescription> {
         let mut fields = Self::v29i_fields_from_columns(cols);
-        for field in &mut fields {
-            let lower = field.name.to_lowercase();
-            if lower != "count" && lower != "count(*)" {
-                field.type_oid = Self::get_catalog_column_type(&lower, query);
-            }
-        }
         if let Ok(parsed) = sqlparser::parser::Parser::parse_sql(
             &sqlparser::dialect::PostgreSqlDialect {},
             query,
         ) && let Some(sqlparser::ast::Statement::Query(query_stmt)) = parsed.first()
             && let sqlparser::ast::SetExpr::Select(select) = &*query_stmt.body
-            && select.projection.len() == fields.len()
         {
-            for (field, projection) in fields.iter_mut().zip(select.projection.iter()) {
-                let expr = match projection {
-                    sqlparser::ast::SelectItem::UnnamedExpr(expr) => expr,
-                    sqlparser::ast::SelectItem::ExprWithAlias { expr, .. } => expr,
-                    _ => continue,
-                };
-                if let sqlparser::ast::Expr::Cast { data_type, .. } = expr {
-                    let datatype = data_type.to_string().to_uppercase();
-                    if datatype.contains("TEXT") || datatype.contains("VARCHAR") || datatype.contains("CHAR") {
-                        field.type_oid = PgType::Text.to_oid();
-                    } else if datatype.contains("BIGINT") || datatype == "INT8" {
-                        field.type_oid = PgType::Int8.to_oid();
-                    } else if datatype.contains("INT") {
-                        field.type_oid = PgType::Int4.to_oid();
-                    }
+            if select.projection.len() == fields.len() {
+                for (field, projection) in fields.iter_mut().zip(select.projection.iter()) {
+                    let expr = match projection {
+                        sqlparser::ast::SelectItem::UnnamedExpr(expr) => expr,
+                        sqlparser::ast::SelectItem::ExprWithAlias { expr, .. } => expr,
+                        sqlparser::ast::SelectItem::Wildcard(_)
+                        | sqlparser::ast::SelectItem::QualifiedWildcard(_, _) => continue,
+                    };
+                    field.type_oid = Self::v29i_expression_oid(expr, query);
+                }
+                return fields;
+            }
+            if select.projection.iter().all(|projection| {
+                matches!(
+                    projection,
+                    sqlparser::ast::SelectItem::Wildcard(_)
+                        | sqlparser::ast::SelectItem::QualifiedWildcard(_, _)
+                )
+            }) {
+                for field in &mut fields {
+                    field.type_oid =
+                        Self::get_catalog_column_type(&field.name.to_lowercase(), query);
                 }
             }
         }
         fields
+    }
+
+    fn v29i_expression_oid(expr: &sqlparser::ast::Expr, query: &str) -> i32 {
+        match expr {
+            sqlparser::ast::Expr::Identifier(ident) => {
+                Self::get_catalog_column_type(&ident.value.to_lowercase(), query)
+            }
+            sqlparser::ast::Expr::CompoundIdentifier(parts) => {
+                let name = parts
+                    .last()
+                    .map(|part| part.value.to_lowercase())
+                    .unwrap_or_default();
+                Self::get_catalog_column_type(&name, query)
+            }
+            sqlparser::ast::Expr::Function(func) => {
+                if func.name.to_string().eq_ignore_ascii_case("count") {
+                    PgType::Int8.to_oid()
+                } else {
+                    PgType::Text.to_oid()
+                }
+            }
+            sqlparser::ast::Expr::Cast { data_type, .. } => {
+                let datatype = data_type.to_string().to_uppercase();
+                if datatype.contains("TEXT")
+                    || datatype.contains("VARCHAR")
+                    || datatype.contains("CHAR")
+                {
+                    PgType::Text.to_oid()
+                } else if datatype.contains("BIGINT") || datatype == "INT8" {
+                    PgType::Int8.to_oid()
+                } else if datatype.contains("INT") {
+                    PgType::Int4.to_oid()
+                } else {
+                    PgType::Text.to_oid()
+                }
+            }
+            sqlparser::ast::Expr::Nested(inner) => Self::v29i_expression_oid(inner, query),
+            _ => PgType::Text.to_oid(),
+        }
     }
 
     fn v29i_fields_from_columns(cols: &[String]) -> Vec<FieldDescription> {

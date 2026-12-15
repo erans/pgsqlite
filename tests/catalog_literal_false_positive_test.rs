@@ -66,6 +66,28 @@ async fn count_star_over_pg_class_is_int8() {
 }
 
 #[tokio::test]
+async fn aliased_catalog_expression_types_follow_projection() {
+    let server = setup_test_server().await;
+
+    let row = server
+        .client
+        .query_one("SELECT count(*) AS total FROM pg_class", &[])
+        .await
+        .unwrap();
+    assert!(row.get::<_, i64>("total") >= 0);
+
+    let rows = server
+        .client
+        .query("SELECT 'x' AS relhasindex FROM pg_class", &[])
+        .await
+        .unwrap();
+    assert!(!rows.is_empty());
+    assert_eq!(rows[0].get::<_, &str>("relhasindex"), "x");
+
+    server.abort();
+}
+
+#[tokio::test]
 async fn prepare_deferred_catalog_handler_reports_columns() {
     let server = setup_test_server().await;
 
