@@ -127,6 +127,33 @@ async fn aliased_catalog_expression_types_follow_projection() {
 }
 
 #[tokio::test]
+async fn standalone_system_function_types_are_preserved() {
+    let server = setup_test_server().await;
+
+    let stmt = server
+        .client
+        .prepare("SELECT to_regtype('integer')")
+        .await
+        .unwrap();
+    assert_eq!(
+        stmt.columns()[0].type_(),
+        &tokio_postgres::types::Type::INT4
+    );
+
+    let stmt = server
+        .client
+        .prepare("SELECT pg_table_is_visible(oid) FROM pg_class")
+        .await
+        .unwrap();
+    assert_eq!(
+        stmt.columns()[0].type_(),
+        &tokio_postgres::types::Type::BOOL
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
 async fn prepare_deferred_catalog_handler_reports_columns() {
     let server = setup_test_server().await;
 

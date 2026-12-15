@@ -2017,10 +2017,12 @@ impl ExtendedQueryHandler {
                 Self::get_catalog_column_type(&name, query)
             }
             sqlparser::ast::Expr::Function(func) => {
-                if func.name.to_string().eq_ignore_ascii_case("count") {
-                    PgType::Int8.to_oid()
-                } else {
-                    PgType::Text.to_oid()
+                let fname = func.name.to_string().to_lowercase();
+                match fname.as_str() {
+                    "count" => PgType::Int8.to_oid(),
+                    "to_regtype" | "pg_catalog.to_regtype" => PgType::Int4.to_oid(),
+                    "pg_table_is_visible" | "pg_catalog.pg_table_is_visible" => PgType::Bool.to_oid(),
+                    _ => PgType::Text.to_oid(),
                 }
             }
             sqlparser::ast::Expr::Value(value) => match &value.value {
