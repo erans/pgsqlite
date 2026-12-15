@@ -35,13 +35,9 @@ impl WhereEvaluator {
             Expr::InList { expr, list, negated } => {
                 Self::evaluate_in_list(expr, list, *negated, row_data, column_mapping)
             }
-            Expr::IsNull(expr) => {
-                let value = Self::get_column_value(expr, row_data);
-                Some(value.is_none())
-            }
+            Expr::IsNull(expr) => Self::get_expression_value(expr, row_data).map(|v| v.is_none()),
             Expr::IsNotNull(expr) => {
-                let value = Self::get_column_value(expr, row_data);
-                Some(value.is_some())
+                Self::get_expression_value(expr, row_data).map(|v| v.is_some())
             }
             Expr::Like { expr, pattern, negated, .. } => {
                 Self::evaluate_like(expr, pattern, *negated, row_data, column_mapping)
@@ -437,6 +433,8 @@ mod tests {
             "NOT (foobar(relname) <> 'x')",
             "NOT (foobar(relname) LIKE 'x%')",
             "NOT (foobar(relname) IN ('x'))",
+            "NOT (foobar(relname) IS NULL)",
+            "NOT (foobar(relname) IS NOT NULL)",
         ] {
             let expr = parse_where(where_sql);
             assert_eq!(
