@@ -33,7 +33,7 @@ impl WhereEvaluator {
             }
             Expr::Nested(expr) => Self::evaluate_opt(expr, row_data, column_mapping),
             Expr::InList { expr, list, negated } => {
-                Some(Self::evaluate_in_list(expr, list, *negated, row_data, column_mapping))
+                Self::evaluate_in_list(expr, list, *negated, row_data, column_mapping)
             }
             Expr::IsNull(expr) => {
                 let value = Self::get_column_value(expr, row_data);
@@ -44,10 +44,10 @@ impl WhereEvaluator {
                 Some(value.is_some())
             }
             Expr::Like { expr, pattern, negated, .. } => {
-                Some(Self::evaluate_like(expr, pattern, *negated, row_data, column_mapping))
+                Self::evaluate_like(expr, pattern, *negated, row_data, column_mapping)
             }
             Expr::ILike { expr, pattern, negated, .. } => {
-                Some(Self::evaluate_ilike(expr, pattern, *negated, row_data, column_mapping))
+                Self::evaluate_ilike(expr, pattern, *negated, row_data, column_mapping)
             }
             Expr::Value(val) => Some(match &val.value {
                 SqlValue::Boolean(b) => *b,
@@ -81,53 +81,31 @@ impl WhereEvaluator {
             BinaryOperator::Eq => {
                 let left_val = Self::get_expression_value(left, row_data);
                 let right_val = Self::get_expression_value(right, row_data);
-                Some(left_val == right_val)
+                match (left_val, right_val) {
+                    (Some(left_val), Some(right_val)) => Some(left_val == right_val),
+                    _ => None,
+                }
             }
             BinaryOperator::NotEq => {
                 let left_val = Self::get_expression_value(left, row_data);
                 let right_val = Self::get_expression_value(right, row_data);
-                Some(left_val != right_val)
+                match (left_val, right_val) {
+                    (Some(left_val), Some(right_val)) => Some(left_val != right_val),
+                    _ => None,
+                }
             }
-            BinaryOperator::Lt => Some(
-                if let (Some(left_val), Some(right_val)) = (
-                    Self::get_expression_value(left, row_data),
-                    Self::get_expression_value(right, row_data),
-                ) {
-                    Self::compare_values(&left_val, &right_val) < 0
-                } else {
-                    false
-                },
-            ),
-            BinaryOperator::LtEq => Some(
-                if let (Some(left_val), Some(right_val)) = (
-                    Self::get_expression_value(left, row_data),
-                    Self::get_expression_value(right, row_data),
-                ) {
-                    Self::compare_values(&left_val, &right_val) <= 0
-                } else {
-                    false
-                },
-            ),
-            BinaryOperator::Gt => Some(
-                if let (Some(left_val), Some(right_val)) = (
-                    Self::get_expression_value(left, row_data),
-                    Self::get_expression_value(right, row_data),
-                ) {
-                    Self::compare_values(&left_val, &right_val) > 0
-                } else {
-                    false
-                },
-            ),
-            BinaryOperator::GtEq => Some(
-                if let (Some(left_val), Some(right_val)) = (
-                    Self::get_expression_value(left, row_data),
-                    Self::get_expression_value(right, row_data),
-                ) {
-                    Self::compare_values(&left_val, &right_val) >= 0
-                } else {
-                    false
-                },
-            ),
+            BinaryOperator::Lt => Self::compare_operands(left, right, row_data, |l, r| {
+                Self::compare_values(l, r) < 0
+            }),
+            BinaryOperator::LtEq => Self::compare_operands(left, right, row_data, |l, r| {
+                Self::compare_values(l, r) <= 0
+            }),
+            BinaryOperator::Gt => Self::compare_operands(left, right, row_data, |l, r| {
+                Self::compare_values(l, r) > 0
+            }),
+            BinaryOperator::GtEq => Self::compare_operands(left, right, row_data, |l, r| {
+                Self::compare_values(l, r) >= 0
+            }),
             BinaryOperator::And => {
                 let left = Self::evaluate_opt(left, row_data, column_mapping);
                 let right = Self::evaluate_opt(right, row_data, column_mapping);
@@ -147,10 +125,10 @@ impl WhereEvaluator {
                 }
             }
             BinaryOperator::PGRegexMatch => {
-                Some(Self::evaluate_regex_match(left, right, false, row_data))
+                Self::evaluate_regex_match(left, right, false, row_data)
             }
             BinaryOperator::PGRegexNotMatch => {
-                Some(Self::evaluate_regex_match(left, right, true, row_data))
+                Self::evaluate_regex_match(left, right, true, row_data)
             }
             _ => {
                 debug!("Unsupported binary operator: {:?}", op);
@@ -174,32 +152,54 @@ impl WhereEvaluator {
         }
     }
 
+    fn compare_operands(
+        left: &Expr,
+        right: &Expr,
+        row_data: &HashMap<String, String>,
+        compare: impl FnOnce(&str, &str) -> bool,
+    ) -> Option<bool> {
+        match (
+            Self::get_expression_value(left, row_data),
+            Self::get_expression_value(right, row_data),
+        ) {
+            (Some(Some(left_val)), Some(Some(right_val))) => Some(compare(&left_val, &right_val)),
+            (Some(_), Some(_)) => Some(false),
+            _ => None,
+        }
+    }
+
     fn evaluate_in_list(
         expr: &Expr,
         list: &[Expr],
         negated: bool,
         row_data: &HashMap<String, String>,
         _column_mapping: &HashMap<String, usize>,
-    ) -> bool {
-        let value = Self::get_expression_value(expr, row_data);
-        if value.is_none() {
-            return false;
-        }
-        let value = value.unwrap();
+    ) -> Option<bool> {
+        let value = match Self::get_expression_value(expr, row_data) {
+            Some(Some(value)) => value,
+            Some(None) => return Some(false),
+            None => return None,
+        };
 
         let mut found = false;
+        let mut unknown = false;
         for item in list {
-            if let Some(item_val) = Self::get_expression_value(item, row_data)
-                && value == item_val {
+            match Self::get_expression_value(item, row_data) {
+                Some(Some(item_val)) if value == item_val => {
                     found = true;
                     break;
                 }
+                Some(_) => {}
+                None => unknown = true,
+            }
         }
 
-        if negated {
-            !found
+        if !found && unknown {
+            None
+        } else if negated {
+            Some(!found)
         } else {
-            found
+            Some(found)
         }
     }
 
@@ -209,21 +209,21 @@ impl WhereEvaluator {
         negated: bool,
         row_data: &HashMap<String, String>,
         _column_mapping: &HashMap<String, usize>,
-    ) -> bool {
-        if let (Some(value), Some(pattern_str)) = (
+    ) -> Option<bool> {
+        match (
             Self::get_expression_value(expr, row_data),
             Self::get_expression_value(pattern, row_data),
         ) {
-            let matches = Self::like_match(&value, &pattern_str);
-            debug!("LIKE evaluation: '{}' LIKE '{}' = {}", value, pattern_str, matches);
-            if negated {
-                !matches
-            } else {
-                matches
+            (Some(Some(value)), Some(Some(pattern_str))) => {
+                let matches = Self::like_match(&value, &pattern_str);
+                debug!("LIKE evaluation: '{}' LIKE '{}' = {}", value, pattern_str, matches);
+                Some(if negated { !matches } else { matches })
             }
-        } else {
-            debug!("LIKE evaluation failed to get values from expressions");
-            false
+            (Some(_), Some(_)) => {
+                debug!("LIKE evaluation failed to get values from expressions");
+                Some(false)
+            }
+            _ => None,
         }
     }
 
@@ -233,19 +233,17 @@ impl WhereEvaluator {
         negated: bool,
         row_data: &HashMap<String, String>,
         _column_mapping: &HashMap<String, usize>,
-    ) -> bool {
-        if let (Some(value), Some(pattern_str)) = (
+    ) -> Option<bool> {
+        match (
             Self::get_expression_value(expr, row_data),
             Self::get_expression_value(pattern, row_data),
         ) {
-            let matches = Self::like_match(&value.to_lowercase(), &pattern_str.to_lowercase());
-            if negated {
-                !matches
-            } else {
-                matches
+            (Some(Some(value)), Some(Some(pattern_str))) => {
+                let matches = Self::like_match(&value.to_lowercase(), &pattern_str.to_lowercase());
+                Some(if negated { !matches } else { matches })
             }
-        } else {
-            false
+            (Some(_), Some(_)) => Some(false),
+            _ => None,
         }
     }
 
@@ -254,36 +252,29 @@ impl WhereEvaluator {
         pattern: &Expr,
         negated: bool,
         row_data: &HashMap<String, String>,
-    ) -> bool {
-        if let (Some(value), Some(pattern_str)) = (
+    ) -> Option<bool> {
+        match (
             Self::get_expression_value(expr, row_data),
             Self::get_expression_value(pattern, row_data),
         ) {
-            // PostgreSQL ~ operator uses POSIX regex
-            // For now, use simple pattern matching as a placeholder
-            let matches = if pattern_str.starts_with('^') && pattern_str.ends_with('$') {
-                // Exact match pattern
-                let pattern_content = &pattern_str[1..pattern_str.len()-1];
-                value == pattern_content
-            } else if let Some(pattern_content) = pattern_str.strip_prefix('^') {
-                // Starts with pattern
-                value.starts_with(pattern_content)
-            } else if pattern_str.ends_with('$') {
-                // Ends with pattern
-                let pattern_content = &pattern_str[..pattern_str.len()-1];
-                value.ends_with(pattern_content)
-            } else {
-                // Contains pattern
-                value.contains(&pattern_str)
-            };
-
-            if negated {
-                !matches
-            } else {
-                matches
+            (Some(Some(value)), Some(Some(pattern_str))) => {
+                // PostgreSQL ~ operator uses POSIX regex
+                // For now, use simple pattern matching as a placeholder
+                let matches = if pattern_str.starts_with('^') && pattern_str.ends_with('$') {
+                    let pattern_content = &pattern_str[1..pattern_str.len() - 1];
+                    value == pattern_content
+                } else if let Some(pattern_content) = pattern_str.strip_prefix('^') {
+                    value.starts_with(pattern_content)
+                } else if pattern_str.ends_with('$') {
+                    let pattern_content = &pattern_str[..pattern_str.len() - 1];
+                    value.ends_with(pattern_content)
+                } else {
+                    value.contains(&pattern_str)
+                };
+                Some(if negated { !matches } else { matches })
             }
-        } else {
-            false
+            (Some(_), Some(_)) => Some(false),
+            _ => None,
         }
     }
 
@@ -304,18 +295,23 @@ impl WhereEvaluator {
         }
     }
 
-    fn get_expression_value(expr: &Expr, row_data: &HashMap<String, String>) -> Option<String> {
+    /// Returns `None` for unevaluable expressions and `Some(None)` for SQL NULL.
+    fn get_expression_value(
+        expr: &Expr,
+        row_data: &HashMap<String, String>,
+    ) -> Option<Option<String>> {
         match expr {
             Expr::Value(val) => match &val.value {
-                SqlValue::SingleQuotedString(s) => Some(s.clone()),
-                SqlValue::Number(n, _) => Some(n.clone()),
-                SqlValue::Boolean(b) => Some(if *b { "t".to_string() } else { "f".to_string() }),
-                SqlValue::Null => None,
+                SqlValue::SingleQuotedString(s) => Some(Some(s.clone())),
+                SqlValue::Number(n, _) => Some(Some(n.clone())),
+                SqlValue::Boolean(b) => Some(Some(if *b { "t".to_string() } else { "f".to_string() })),
+                SqlValue::Null => Some(None),
                 _ => None,
             },
             Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
-                Self::get_column_value(expr, row_data)
+                Some(Self::get_column_value(expr, row_data))
             }
+            Expr::Nested(expr) => Self::get_expression_value(expr, row_data),
             _ => None,
         }
     }
@@ -428,6 +424,31 @@ mod tests {
         let negated = parse_where("NOT foobar(relname)");
         assert_eq!(WhereEvaluator::evaluate_opt(&negated, &row_data, &column_mapping), None);
         assert!(WhereEvaluator::evaluate(&negated, &row_data, &column_mapping));
+    }
+
+    #[test]
+    fn test_unknown_operand_in_value_predicates_stays_unknown() {
+        let mut row_data = HashMap::new();
+        row_data.insert("relname".to_string(), "users".to_string());
+        let column_mapping = HashMap::new();
+
+        for where_sql in [
+            "NOT (foobar(relname) = 'x')",
+            "NOT (foobar(relname) <> 'x')",
+            "NOT (foobar(relname) LIKE 'x%')",
+            "NOT (foobar(relname) IN ('x'))",
+        ] {
+            let expr = parse_where(where_sql);
+            assert_eq!(
+                WhereEvaluator::evaluate_opt(&expr, &row_data, &column_mapping),
+                None,
+                "{where_sql} should stay unknown"
+            );
+            assert!(
+                WhereEvaluator::evaluate(&expr, &row_data, &column_mapping),
+                "{where_sql} should include the row at top level"
+            );
+        }
     }
 
     #[test]
