@@ -107,6 +107,22 @@ async fn aliased_catalog_expression_types_follow_projection() {
     assert!(!rows.is_empty());
     assert_eq!(rows[0].get::<_, f64>("amount"), 1.5);
 
+    let rows = server
+        .client
+        .query("SELECT 2147483648 AS n FROM pg_class", &[])
+        .await
+        .unwrap();
+    assert!(!rows.is_empty());
+    assert_eq!(rows[0].get::<_, i64>("n"), 2147483648);
+
+    let rows = server
+        .client
+        .query("SELECT relhasindex FROM PG_CLASS", &[])
+        .await
+        .unwrap();
+    assert!(!rows.is_empty());
+    let _: bool = rows[0].get("relhasindex");
+
     server.abort();
 }
 

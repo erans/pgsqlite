@@ -2028,8 +2028,12 @@ impl ExtendedQueryHandler {
                 sqlparser::ast::Value::Number(number, _) => {
                     if number.contains(['.', 'e', 'E']) {
                         PgType::Float8.to_oid()
-                    } else {
+                    } else if number.parse::<i32>().is_ok() {
                         PgType::Int4.to_oid()
+                    } else if number.parse::<i64>().is_ok() {
+                        PgType::Int8.to_oid()
+                    } else {
+                        PgType::Numeric.to_oid()
                     }
                 }
                 _ => PgType::Text.to_oid(),
@@ -3721,7 +3725,7 @@ impl ExtendedQueryHandler {
     
     // Helper function to get the PostgreSQL type OID for a catalog column
     fn get_catalog_column_type(column_name: &str, query: &str) -> i32 {
-        let query = crate::catalog::query_interceptor::mask_string_literals(query);
+        let query = crate::catalog::query_interceptor::mask_string_literals(query).to_lowercase();
         let query = query.as_str();
         // OID type constant (not in PgType enum)
         const OID_TYPE: i32 = 26;
