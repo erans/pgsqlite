@@ -84,6 +84,29 @@ async fn aliased_catalog_expression_types_follow_projection() {
     assert!(!rows.is_empty());
     assert_eq!(rows[0].get::<_, &str>("relhasindex"), "x");
 
+    let rows = server
+        .client
+        .query("SELECT 'pg_attribute' AS attnotnull", &[])
+        .await
+        .unwrap();
+    assert_eq!(rows[0].get::<_, &str>("attnotnull"), "pg_attribute");
+
+    let rows = server
+        .client
+        .query("SELECT CAST(true AS BOOLEAN) AS enabled FROM pg_class", &[])
+        .await
+        .unwrap();
+    assert!(!rows.is_empty());
+    assert!(rows[0].get::<_, bool>("enabled"));
+
+    let rows = server
+        .client
+        .query("SELECT 1.5 AS amount FROM pg_class", &[])
+        .await
+        .unwrap();
+    assert!(!rows.is_empty());
+    assert_eq!(rows[0].get::<_, f64>("amount"), 1.5);
+
     server.abort();
 }
 

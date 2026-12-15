@@ -2023,17 +2023,39 @@ impl ExtendedQueryHandler {
                     PgType::Text.to_oid()
                 }
             }
+            sqlparser::ast::Expr::Value(value) => match &value.value {
+                sqlparser::ast::Value::Boolean(_) => PgType::Bool.to_oid(),
+                sqlparser::ast::Value::Number(number, _) => {
+                    if number.contains(['.', 'e', 'E']) {
+                        PgType::Float8.to_oid()
+                    } else {
+                        PgType::Int4.to_oid()
+                    }
+                }
+                _ => PgType::Text.to_oid(),
+            },
             sqlparser::ast::Expr::Cast { data_type, .. } => {
                 let datatype = data_type.to_string().to_uppercase();
-                if datatype.contains("TEXT")
+                if datatype.contains("BOOL") {
+                    PgType::Bool.to_oid()
+                } else if datatype.contains("TEXT")
                     || datatype.contains("VARCHAR")
                     || datatype.contains("CHAR")
+                    || datatype.contains("STRING")
                 {
                     PgType::Text.to_oid()
                 } else if datatype.contains("BIGINT") || datatype == "INT8" {
                     PgType::Int8.to_oid()
+                } else if datatype.contains("SMALLINT") || datatype == "INT2" {
+                    PgType::Int2.to_oid()
                 } else if datatype.contains("INT") {
                     PgType::Int4.to_oid()
+                } else if datatype.contains("REAL") || datatype == "FLOAT4" {
+                    PgType::Float4.to_oid()
+                } else if datatype.contains("DOUBLE") || datatype.contains("FLOAT") {
+                    PgType::Float8.to_oid()
+                } else if datatype.contains("NUMERIC") || datatype.contains("DECIMAL") {
+                    PgType::Numeric.to_oid()
                 } else {
                     PgType::Text.to_oid()
                 }
@@ -2215,6 +2237,7 @@ impl ExtendedQueryHandler {
 
             // Check if this is a catalog query that needs special handling
             let query = &stmt.query;
+            let masked_query = crate::catalog::query_interceptor::mask_string_literals(query).to_lowercase();
             let is_catalog_query = CatalogInterceptor::is_catalog_query(query);
 
             // Then send RowDescription or NoData
@@ -2223,7 +2246,11 @@ impl ExtendedQueryHandler {
 
                 // Fix field types for catalog queries before sending RowDescription
                 let mut corrected_fields = stmt.field_descriptions.clone();
-                if is_catalog_query || query.contains("pg_attribute") || query.contains("a.attnotnull") || query.contains("a.atthasdef") {
+                if is_catalog_query
+                    || masked_query.contains("pg_attribute")
+                    || masked_query.contains("a.attnotnull")
+                    || masked_query.contains("a.atthasdef")
+                {
                     for fd in &mut corrected_fields {
                         let col_lower = fd.name.to_lowercase();
                         match col_lower.as_str() {
@@ -2253,7 +2280,6 @@ impl ExtendedQueryHandler {
                 // even though we skipped them during Parse
                 info!("Catalog query detected in Describe, generating field descriptions for: {}", query);
                 
-                let masked_query = crate::catalog::query_interceptor::mask_string_literals(query).to_lowercase();
                 // Parse the query to extract the selected columns (keep JSON path placeholders for now)
                 let field_descriptions = if let Ok(parsed) = sqlparser::parser::Parser::parse_sql(
                     &sqlparser::dialect::PostgreSqlDialect {},
@@ -4760,6 +4786,7 @@ impl ExtendedQueryHandler {
             None
         };
         let query: &str = __v47fix5_public_owned.as_deref().unwrap_or(query);
+        let masked_query = crate::catalog::query_interceptor::mask_string_literals(query).to_lowercase();
 
         // Check if this is a catalog query first
         info!("execute_select: Checking if query is catalog query: {}", query);
@@ -4781,7 +4808,7 @@ impl ExtendedQueryHandler {
             drop(portals);
             
             if has_binary_format {
-                if query.contains("pg_attribute") {
+                if masked_query.contains("pg_attribute") {
                     info!("Converting catalog text data for binary encoding");
                     // pg_attribute specific handling - ensure numeric columns are properly formatted
                     for row in &mut catalog_response.rows {
@@ -5093,9 +5120,11 @@ impl ExtendedQueryHandler {
 
                 // Fix field types for catalog queries - both single table and JOINs
                 let mut corrected_field_types = field_types;
-                let should_correct = query.contains("pg_attribute") || (query.contains("a.attnotnull") || query.contains("a.atthasdef"));
+                let should_correct = masked_query.contains("pg_attribute")
+                    || masked_query.contains("a.attnotnull")
+                    || masked_query.contains("a.atthasdef");
                 info!("EXECUTE_SELECT: Boolean type correction check - should_correct={}, query contains pg_attribute={}, query contains a.attnotnull={}",
-                      should_correct, query.contains("pg_attribute"), query.contains("a.attnotnull"));
+                      should_correct, masked_query.contains("pg_attribute"), masked_query.contains("a.attnotnull"));
                 if should_correct {
                     for (i, col_name) in response.columns.iter().enumerate() {
                         let col_lower = col_name.to_lowercase();
@@ -5279,7 +5308,10 @@ impl ExtendedQueryHandler {
             };
 
             // Fix field types for catalog queries - both single table and JOINs
-            if query.contains("pg_attribute") || (query.contains("a.attnotnull") || query.contains("a.atthasdef")) {
+            if masked_query.contains("pg_attribute")
+                || masked_query.contains("a.attnotnull")
+                || masked_query.contains("a.atthasdef")
+            {
                 for (i, col_name) in response.columns.iter().enumerate() {
                     let col_lower = col_name.to_lowercase();
                     match col_lower.as_str() {
@@ -5362,7 +5394,7 @@ impl ExtendedQueryHandler {
         };
         
         // Debug logging for catalog queries
-        if query.contains("pg_catalog") || query.contains("pg_attribute") {
+        if masked_query.contains("pg_catalog") || masked_query.contains("pg_attribute") {
             info!("Catalog query data encoding:");
             info!("  Result formats: {:?}", result_formats);
             info!("  Field types: {:?}", field_types);
