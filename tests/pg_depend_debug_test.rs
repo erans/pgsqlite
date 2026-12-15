@@ -79,7 +79,8 @@ async fn test_pg_depend_debug() {
 
         // Check if there are any records in pg_depend
         let count = client.query("SELECT COUNT(*) FROM pg_depend", &[]).await.unwrap();
-        let count_parsed: i64 = count[0].get(0);
+        let count_val: &str = count[0].get(0);
+        let count_parsed = count_val.parse::<i64>().unwrap_or(0);
         println!("Records in pg_depend table: {}", count_parsed);
 
         if count_parsed > 0 {

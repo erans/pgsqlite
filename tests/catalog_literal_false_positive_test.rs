@@ -66,6 +66,20 @@ async fn count_star_over_pg_class_is_int8() {
 }
 
 #[tokio::test]
+async fn prepare_deferred_catalog_handler_reports_columns() {
+    let server = setup_test_server().await;
+
+    let stmt = server
+        .client
+        .prepare("SELECT * FROM pg_sequence")
+        .await
+        .unwrap();
+    assert_eq!(stmt.columns().len(), 8);
+
+    server.abort();
+}
+
+#[tokio::test]
 async fn db_handler_preserves_information_schema_literals() {
     let temp_dir = tempfile::tempdir().unwrap();
     let db_path = temp_dir.path().join("literal.db");
