@@ -307,6 +307,16 @@ impl WhereEvaluator {
             Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
                 Some(Self::get_column_value(expr, row_data))
             }
+            Expr::Function(func) => {
+                let func_name = func.name.to_string().to_lowercase();
+                if func_name == "pg_table_is_visible"
+                    || func_name == "pg_catalog.pg_table_is_visible"
+                {
+                    Some(Some("t".to_string()))
+                } else {
+                    None
+                }
+            }
             Expr::Nested(expr) => Self::get_expression_value(expr, row_data),
             _ => None,
         }
@@ -447,6 +457,21 @@ mod tests {
                 "{where_sql} should include the row at top level"
             );
         }
+    }
+
+    #[test]
+    fn test_supported_function_operand_is_still_evaluated() {
+        let mut row_data = HashMap::new();
+        row_data.insert("oid".to_string(), "100".to_string());
+        let column_mapping = HashMap::new();
+
+        let expr = parse_where("pg_table_is_visible(oid) = false");
+        assert_eq!(WhereEvaluator::evaluate_opt(&expr, &row_data, &column_mapping), Some(false));
+        assert!(!WhereEvaluator::evaluate(&expr, &row_data, &column_mapping));
+
+        let expr = parse_where("pg_table_is_visible(oid) = true");
+        assert_eq!(WhereEvaluator::evaluate_opt(&expr, &row_data, &column_mapping), Some(true));
+        assert!(WhereEvaluator::evaluate(&expr, &row_data, &column_mapping));
     }
 
     #[test]
