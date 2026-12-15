@@ -150,8 +150,95 @@ async fn user_table_named_like_a_catalog_relation_is_visible() {
     assert_eq!(rows.len(), 1);
     assert_eq!(
         rows[0].get::<_, &str>(0),
-        "pg_catalog",
-        "known divergence until #102 lands; flip this to 'public' there"
+        "public",
+        "pg_class must use the exact internal-relation registry, not the pg_% prefix"
+    );
+}
+
+#[tokio::test]
+async fn pg_class_namespaces_internal_indexes_and_user_indexes() {
+    let server = setup_test_server().await;
+    let client = &server.client;
+
+    client
+        .simple_query("CREATE TABLE pg_myreport (id INTEGER PRIMARY KEY)")
+        .await
+        .unwrap();
+    client
+        .simple_query("CREATE INDEX idx_myreport_id ON pg_myreport(id)")
+        .await
+        .unwrap();
+
+    let user_objects: Vec<(String, String)> = client
+        .query(
+            "SELECT c.relname, n.nspname FROM pg_class c \
+             JOIN pg_namespace n ON n.oid = c.relnamespace \
+             WHERE c.relname IN ('pg_myreport', 'idx_myreport_id') ORDER BY c.relname",
+            &[],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| (row.get::<_, String>(0), row.get::<_, String>(1)))
+        .collect();
+    assert_eq!(
+        user_objects,
+        vec![
+            ("idx_myreport_id".to_string(), "public".to_string()),
+            ("pg_myreport".to_string(), "public".to_string()),
+        ]
+    );
+
+    let internal_index_namespaces: Vec<String> = client
+        .query(
+            "SELECT DISTINCT n.nspname FROM pg_class c \
+             JOIN pg_namespace n ON n.oid = c.relnamespace \
+             WHERE c.relname IN ('idx_enum_values_label', 'idx_string_constraints_table') \
+             ORDER BY n.nspname",
+            &[],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.get::<_, String>(0))
+        .collect();
+    assert_eq!(internal_index_namespaces, vec!["pg_catalog".to_string()]);
+
+    let agreement: Vec<(String, String, String)> = client
+        .query(
+            "SELECT pc.relname, pc.nspname AS pg_schema, ist.table_schema AS is_schema \
+             FROM (SELECT c.relname, n.nspname FROM pg_class c \
+                   JOIN pg_namespace n ON n.oid = c.relnamespace \
+                   WHERE c.relkind IN ('r', 'v')) pc \
+             JOIN information_schema.tables ist ON ist.table_name = pc.relname \
+             WHERE pc.relname IN ('pg_class', 'pg_myreport') ORDER BY pc.relname",
+            &[],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row.get::<_, String>(0),
+                row.get::<_, String>(1),
+                row.get::<_, String>(2),
+            )
+        })
+        .collect();
+    assert_eq!(
+        agreement,
+        vec![
+            (
+                "pg_class".to_string(),
+                "pg_catalog".to_string(),
+                "pg_catalog".to_string(),
+            ),
+            (
+                "pg_myreport".to_string(),
+                "public".to_string(),
+                "public".to_string(),
+            ),
+        ]
     );
 }
 
