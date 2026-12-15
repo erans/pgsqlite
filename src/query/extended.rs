@@ -537,11 +537,7 @@ impl ExtendedQueryHandler {
         let field_descriptions = if query_starts_with_ignore_case(&cleaned_query, "SELECT") {
             // Don't try to get field descriptions if this is a catalog query
             // These queries are handled specially and don't need real field info
-            if cleaned_query.contains("pg_catalog") || cleaned_query.contains("pg_type") ||
-               cleaned_query.contains("pg_class") || cleaned_query.contains("pg_attribute") ||
-               cleaned_query.contains("pg_namespace") || cleaned_query.contains("pg_enum") ||
-               cleaned_query.contains("pg_constraint") || cleaned_query.contains("pg_depend") ||
-               cleaned_query.contains("pg_database") {
+            if CatalogInterceptor::is_catalog_query(&cleaned_query) {
                 // Leave catalog field descriptions empty at Parse. Describe will
                 // derive the real column names and types; filling them here
                 // with name-only probe data would type every catalog column
@@ -1972,6 +1968,109 @@ impl ExtendedQueryHandler {
     /// Catalog values are shipped as text bytes, so Text is the honest
     /// default; the two exceptions below preserve the pre-v29i typing of
     /// pg_attribute boolean/char columns so existing clients do not regress.
+    fn v29i_fields_from_columns_for_query(cols: &[String], query: &str) -> Vec<FieldDescription> {
+        let mut fields = Self::v29i_fields_from_columns(cols);
+        if let Ok(parsed) = sqlparser::parser::Parser::parse_sql(
+            &sqlparser::dialect::PostgreSqlDialect {},
+            query,
+        ) && let Some(sqlparser::ast::Statement::Query(query_stmt)) = parsed.first()
+            && let sqlparser::ast::SetExpr::Select(select) = &*query_stmt.body
+        {
+            if select.projection.len() == fields.len() {
+                for (field, projection) in fields.iter_mut().zip(select.projection.iter()) {
+                    let expr = match projection {
+                        sqlparser::ast::SelectItem::UnnamedExpr(expr) => expr,
+                        sqlparser::ast::SelectItem::ExprWithAlias { expr, .. } => expr,
+                        sqlparser::ast::SelectItem::Wildcard(_)
+                        | sqlparser::ast::SelectItem::QualifiedWildcard(_, _) => continue,
+                    };
+                    field.type_oid = Self::v29i_expression_oid(expr, query);
+                }
+                return fields;
+            }
+            if select.projection.iter().all(|projection| {
+                matches!(
+                    projection,
+                    sqlparser::ast::SelectItem::Wildcard(_)
+                        | sqlparser::ast::SelectItem::QualifiedWildcard(_, _)
+                )
+            }) {
+                for field in &mut fields {
+                    field.type_oid =
+                        Self::get_catalog_column_type(&field.name.to_lowercase(), query);
+                }
+            }
+        }
+        fields
+    }
+
+    fn v29i_expression_oid(expr: &sqlparser::ast::Expr, query: &str) -> i32 {
+        match expr {
+            sqlparser::ast::Expr::Identifier(ident) => {
+                Self::get_catalog_column_type(&ident.value.to_lowercase(), query)
+            }
+            sqlparser::ast::Expr::CompoundIdentifier(parts) => {
+                let name = parts
+                    .last()
+                    .map(|part| part.value.to_lowercase())
+                    .unwrap_or_default();
+                Self::get_catalog_column_type(&name, query)
+            }
+            sqlparser::ast::Expr::Function(func) => {
+                let fname = func.name.to_string().to_lowercase();
+                match fname.as_str() {
+                    "count" => PgType::Int8.to_oid(),
+                    "to_regtype" | "pg_catalog.to_regtype" => PgType::Int4.to_oid(),
+                    "pg_table_is_visible" | "pg_catalog.pg_table_is_visible" => PgType::Bool.to_oid(),
+                    _ => PgType::Text.to_oid(),
+                }
+            }
+            sqlparser::ast::Expr::Value(value) => match &value.value {
+                sqlparser::ast::Value::Boolean(_) => PgType::Bool.to_oid(),
+                sqlparser::ast::Value::Number(number, _) => {
+                    if number.contains(['.', 'e', 'E']) {
+                        PgType::Float8.to_oid()
+                    } else if number.parse::<i32>().is_ok() {
+                        PgType::Int4.to_oid()
+                    } else if number.parse::<i64>().is_ok() {
+                        PgType::Int8.to_oid()
+                    } else {
+                        PgType::Numeric.to_oid()
+                    }
+                }
+                _ => PgType::Text.to_oid(),
+            },
+            sqlparser::ast::Expr::Cast { data_type, .. } => {
+                let datatype = data_type.to_string().to_uppercase();
+                if datatype.contains("BOOL") {
+                    PgType::Bool.to_oid()
+                } else if datatype.contains("TEXT")
+                    || datatype.contains("VARCHAR")
+                    || datatype.contains("CHAR")
+                    || datatype.contains("STRING")
+                {
+                    PgType::Text.to_oid()
+                } else if datatype.contains("BIGINT") || datatype == "INT8" {
+                    PgType::Int8.to_oid()
+                } else if datatype.contains("SMALLINT") || datatype == "INT2" {
+                    PgType::Int2.to_oid()
+                } else if datatype.contains("INT") {
+                    PgType::Int4.to_oid()
+                } else if datatype.contains("REAL") || datatype == "FLOAT4" {
+                    PgType::Float4.to_oid()
+                } else if datatype.contains("DOUBLE") || datatype.contains("FLOAT") {
+                    PgType::Float8.to_oid()
+                } else if datatype.contains("NUMERIC") || datatype.contains("DECIMAL") {
+                    PgType::Numeric.to_oid()
+                } else {
+                    PgType::Text.to_oid()
+                }
+            }
+            sqlparser::ast::Expr::Nested(inner) => Self::v29i_expression_oid(inner, query),
+            _ => PgType::Text.to_oid(),
+        }
+    }
+
     fn v29i_fields_from_columns(cols: &[String]) -> Vec<FieldDescription> {
         cols.iter()
             .enumerate()
@@ -2042,7 +2141,7 @@ impl ExtendedQueryHandler {
         probe = probe.replace("LIMIT NULL", "LIMIT 0");
         probe = probe.replace("OFFSET NULL", "");
 
-        let cols = match CatalogInterceptor::intercept_query(
+        let mut cols = match CatalogInterceptor::intercept_query(
             &probe,
             db.clone(),
             Some(session.clone()),
@@ -2052,6 +2151,22 @@ impl ExtendedQueryHandler {
             Some(Ok(resp)) if !resp.columns.is_empty() => Some(resp.columns),
             _ => None,
         };
+
+        if cols.is_none() {
+            // Catalog-named SQLite views (e.g. pg_stat_user_tables) are not
+            // handled by the interceptor; run a zero-row probe against SQLite
+            // so Describe still announces their real shape.
+            let cached_conn = Self::get_or_cache_connection(session, &db).await;
+            let probe_body = probe.trim().trim_end_matches(';');
+            let wrapped = format!("SELECT * FROM ({probe_body}) LIMIT 0");
+            if let Ok(resp) = db
+                .query_with_session_cached(&wrapped, &session.id, cached_conn.as_ref())
+                .await
+                && !resp.columns.is_empty()
+            {
+                cols = Some(resp.columns);
+            }
+        }
 
         {
             let mut cache = db.get_catalog_cols_cache().lock();
@@ -2098,19 +2213,15 @@ impl ExtendedQueryHandler {
             // "unexpected message from server" (DataGrip: empty table list).
             // Ask the interceptor up-front for the real column list.
             if query_starts_with_ignore_case(&query_text, "SELECT")
-                && (query_text.contains("pg_catalog") || query_text.contains("pg_type")
-                    || query_text.contains("pg_namespace") || query_text.contains("pg_class")
-                    || query_text.contains("pg_attribute") || query_text.contains("pg_constraint")
-                    || query_text.contains("pg_index") || query_text.contains("pg_depend")
-                    || query_text.contains("pg_database") || query_text.contains("information_schema"))
+                && CatalogInterceptor::is_catalog_query(&query_text)
             {
                 if let Some(cols) = Self::v29i_probe_catalog_columns(session, &query_text).await {
-                    if fd_len > 0 && fd_len != cols.len() {
+                    if fd_len == 0 || fd_len != cols.len() {
                         warn!(
                             "v29i truth probe: statement '{}' announced {} fields but the catalog returns {} -> realigning. query: {}",
                             name, fd_len, cols.len(), query_text
                         );
-                        let fields = Self::v29i_fields_from_columns(&cols);
+                        let fields = Self::v29i_fields_from_columns_for_query(&cols, &query_text);
                         {
                             let mut sm = session.prepared_statements.write().await;
                             if let Some(stmt_mut) = sm.get_mut(&name) {
@@ -2132,11 +2243,8 @@ impl ExtendedQueryHandler {
 
             // Check if this is a catalog query that needs special handling
             let query = &stmt.query;
-            let is_catalog_query = query.contains("pg_catalog") || query.contains("pg_type") ||
-                                   query.contains("pg_namespace") || query.contains("pg_class") ||
-                                   query.contains("pg_attribute") || query.contains("pg_constraint") ||
-                                   query.contains("pg_index") || query.contains("pg_depend") ||
-                                   query.contains("pg_database") || query.contains("information_schema");
+            let masked_query = crate::catalog::query_interceptor::mask_string_literals(query).to_lowercase();
+            let is_catalog_query = CatalogInterceptor::is_catalog_query(query);
 
             // Then send RowDescription or NoData
             if !stmt.field_descriptions.is_empty() {
@@ -2144,7 +2252,11 @@ impl ExtendedQueryHandler {
 
                 // Fix field types for catalog queries before sending RowDescription
                 let mut corrected_fields = stmt.field_descriptions.clone();
-                if is_catalog_query || query.contains("pg_attribute") || query.contains("a.attnotnull") || query.contains("a.atthasdef") {
+                if is_catalog_query
+                    || masked_query.contains("pg_attribute")
+                    || masked_query.contains("a.attnotnull")
+                    || masked_query.contains("a.atthasdef")
+                {
                     for fd in &mut corrected_fields {
                         let col_lower = fd.name.to_lowercase();
                         match col_lower.as_str() {
@@ -2190,7 +2302,7 @@ impl ExtendedQueryHandler {
                             if is_select_star {
                                 // For SELECT *, we need to determine which catalog table is being queried
                                 // and return all its columns
-                                if query.contains("pg_database") {
+                                if masked_query.contains("pg_database") {
                                     info!("DESCRIBE: Generating field descriptions for pg_database SELECT *");
                                     println!("DEBUG: pg_database field descriptions being generated");
                                     // Return all pg_database columns
@@ -2229,7 +2341,7 @@ impl ExtendedQueryHandler {
                                             format: 0,
                                         });
                                     }
-                                } else if query.contains("pg_class") {
+                                } else if masked_query.contains("pg_class") {
                                     // Return all pg_class columns (33 total in current PostgreSQL)
                                     const OID_TYPE: i32 = 26;
                                     const XID_TYPE: i32 = 28;
@@ -2284,7 +2396,7 @@ impl ExtendedQueryHandler {
                                             format: 0,
                                         });
                                     }
-                                } else if query.contains("pg_attribute") {
+                                } else if masked_query.contains("pg_attribute") {
                                     // Return all pg_attribute columns
                                     const OID_TYPE: i32 = 26;
                                     
@@ -2328,7 +2440,7 @@ impl ExtendedQueryHandler {
                                             format: 0,
                                         });
                                     }
-                                } else if query.contains("pg_constraint") {
+                                } else if masked_query.contains("pg_constraint") {
                                     // Return all pg_constraint columns
                                     let all_columns = vec![
                                         ("oid", PgType::Text.to_oid()), // Returned as text for now
@@ -2370,7 +2482,7 @@ impl ExtendedQueryHandler {
                                             format: 0,
                                         });
                                     }
-                                } else if query.contains("pg_depend") {
+                                } else if masked_query.contains("pg_depend") {
                                     // Return all pg_depend columns
                                     let all_columns = vec![
                                         ("classid", PgType::Text.to_oid()), // Returned as text for now
@@ -2393,7 +2505,7 @@ impl ExtendedQueryHandler {
                                             format: 0,
                                         });
                                     }
-                                } else if query.contains("information_schema.schemata") {
+                                } else if masked_query.contains("information_schema.schemata") {
                                     // Return all information_schema.schemata columns
                                     let all_columns = vec![
                                         ("catalog_name", PgType::Text.to_oid()),
@@ -2415,7 +2527,7 @@ impl ExtendedQueryHandler {
                                             format: 0,
                                         });
                                     }
-                                } else if query.contains("information_schema.tables") {
+                                } else if masked_query.contains("information_schema.tables") {
                                     // information_schema.tables now executes against the
                                     // information_schema_tables SQLite view (#88), but Describe
                                     // still needs static metadata for SELECT * -- this mirrors
@@ -2445,7 +2557,7 @@ impl ExtendedQueryHandler {
                                             format: 0,
                                         });
                                     }
-                                } else if query.contains("information_schema.columns") {
+                                } else if masked_query.contains("information_schema.columns") {
                                     // Return all information_schema.columns columns (44 total)
                                     let all_columns = vec![
                                         ("table_catalog", PgType::Text.to_oid()),
@@ -2504,7 +2616,7 @@ impl ExtendedQueryHandler {
                                             format: 0,
                                         });
                                     }
-                                } else if query.contains("information_schema.key_column_usage") {
+                                } else if masked_query.contains("information_schema.key_column_usage") {
                                     // Return all information_schema.key_column_usage columns (9 total)
                                     let all_columns = vec![
                                         ("constraint_catalog", PgType::Text.to_oid()),
@@ -2528,7 +2640,7 @@ impl ExtendedQueryHandler {
                                             format: 0,
                                         });
                                     }
-                                } else if query.contains("information_schema.table_constraints") {
+                                } else if masked_query.contains("information_schema.table_constraints") {
                                     // Return all information_schema.table_constraints columns
                                     let all_columns = vec![
                                         ("constraint_catalog", PgType::Text.to_oid()),
@@ -2575,10 +2687,7 @@ impl ExtendedQueryHandler {
                                                     let fname = func.name.to_string().to_lowercase();
                                                     // PostgreSQL names an unaliased aggregate column after
                                                     // the function itself, e.g. `count(*)` -> "count".
-                                                    // Scoped to information_schema (#88 fall-through routing)
-                                                    // so pg_depend/pg_class COUNT(*) callers, which read the
-                                                    // result as text today, are unaffected.
-                                                    let type_oid = if fname == "count" && query.contains("information_schema") {
+                                                    let type_oid = if fname == "count" {
                                                         PgType::Int8.to_oid()
                                                     } else {
                                                         PgType::Text.to_oid()
@@ -2599,7 +2708,7 @@ impl ExtendedQueryHandler {
                                                 }
                                                 sqlparser::ast::Expr::Function(func) => {
                                                     let fname = func.name.to_string().to_lowercase();
-                                                    if fname == "count" && query.contains("information_schema") {
+                                                    if fname == "count" {
                                                         PgType::Int8.to_oid()
                                                     } else {
                                                         PgType::Text.to_oid()
@@ -2680,15 +2789,11 @@ impl ExtendedQueryHandler {
                     (stmt.query.clone(), stmt.field_descriptions.len(), portal.statement_name.clone())
                 };
                 let is_catalog = query_starts_with_ignore_case(&q, "SELECT")
-                    && (q.contains("pg_catalog") || q.contains("pg_type")
-                        || q.contains("pg_namespace") || q.contains("pg_class")
-                        || q.contains("pg_attribute") || q.contains("pg_constraint")
-                        || q.contains("pg_index") || q.contains("pg_depend")
-                        || q.contains("pg_database") || q.contains("information_schema"));
+                    && CatalogInterceptor::is_catalog_query(&q);
                 if is_catalog && fd_len > 0 {
                     if let Some(cols) = Self::v29i_probe_catalog_columns(session, &q).await {
                         if cols.len() != fd_len {
-                            let fields = Self::v29i_fields_from_columns(&cols);
+                            let fields = Self::v29i_fields_from_columns_for_query(&cols, &q);
                             let mut sm = session.prepared_statements.write().await;
                             if let Some(stmt_mut) = sm.get_mut(&sname) {
                                 stmt_mut.field_descriptions = fields.clone();
@@ -2789,14 +2894,10 @@ impl ExtendedQueryHandler {
                 drop(portals);
                 drop(statements);
                 let is_catalog = query_starts_with_ignore_case(&query_text, "SELECT")
-                    && (query_text.contains("pg_catalog") || query_text.contains("pg_type")
-                        || query_text.contains("pg_namespace") || query_text.contains("pg_class")
-                        || query_text.contains("pg_attribute") || query_text.contains("pg_constraint")
-                        || query_text.contains("pg_index") || query_text.contains("pg_depend")
-                        || query_text.contains("pg_database") || query_text.contains("information_schema"));
+                    && CatalogInterceptor::is_catalog_query(&query_text);
                 if is_catalog {
                     if let Some(cols) = Self::v29i_probe_catalog_columns(session, &query_text).await {
-                        let fields = Self::v29i_fields_from_columns(&cols);
+                        let fields = Self::v29i_fields_from_columns_for_query(&cols, &query_text);
                         let mut sm = session.prepared_statements.write().await;
                         if let Some(stmt_mut) = sm.get_mut(&statement_name) {
                             stmt_mut.field_descriptions = fields.clone();
@@ -3626,6 +3727,8 @@ impl ExtendedQueryHandler {
     
     // Helper function to get the PostgreSQL type OID for a catalog column
     fn get_catalog_column_type(column_name: &str, query: &str) -> i32 {
+        let query = crate::catalog::query_interceptor::mask_string_literals(query).to_lowercase();
+        let query = query.as_str();
         // OID type constant (not in PgType enum)
         const OID_TYPE: i32 = 26;
         const XID_TYPE: i32 = 28;
@@ -4689,6 +4792,7 @@ impl ExtendedQueryHandler {
             None
         };
         let query: &str = __v47fix5_public_owned.as_deref().unwrap_or(query);
+        let masked_query = crate::catalog::query_interceptor::mask_string_literals(query).to_lowercase();
 
         // Check if this is a catalog query first
         info!("execute_select: Checking if query is catalog query: {}", query);
@@ -4710,7 +4814,7 @@ impl ExtendedQueryHandler {
             drop(portals);
             
             if has_binary_format {
-                if query.contains("pg_attribute") {
+                if masked_query.contains("pg_attribute") {
                     info!("Converting catalog text data for binary encoding");
                     // pg_attribute specific handling - ensure numeric columns are properly formatted
                     for row in &mut catalog_response.rows {
@@ -5022,9 +5126,11 @@ impl ExtendedQueryHandler {
 
                 // Fix field types for catalog queries - both single table and JOINs
                 let mut corrected_field_types = field_types;
-                let should_correct = query.contains("pg_attribute") || (query.contains("a.attnotnull") || query.contains("a.atthasdef"));
+                let should_correct = masked_query.contains("pg_attribute")
+                    || masked_query.contains("a.attnotnull")
+                    || masked_query.contains("a.atthasdef");
                 info!("EXECUTE_SELECT: Boolean type correction check - should_correct={}, query contains pg_attribute={}, query contains a.attnotnull={}",
-                      should_correct, query.contains("pg_attribute"), query.contains("a.attnotnull"));
+                      should_correct, masked_query.contains("pg_attribute"), masked_query.contains("a.attnotnull"));
                 if should_correct {
                     for (i, col_name) in response.columns.iter().enumerate() {
                         let col_lower = col_name.to_lowercase();
@@ -5208,7 +5314,10 @@ impl ExtendedQueryHandler {
             };
 
             // Fix field types for catalog queries - both single table and JOINs
-            if query.contains("pg_attribute") || (query.contains("a.attnotnull") || query.contains("a.atthasdef")) {
+            if masked_query.contains("pg_attribute")
+                || masked_query.contains("a.attnotnull")
+                || masked_query.contains("a.atthasdef")
+            {
                 for (i, col_name) in response.columns.iter().enumerate() {
                     let col_lower = col_name.to_lowercase();
                     match col_lower.as_str() {
@@ -5291,7 +5400,7 @@ impl ExtendedQueryHandler {
         };
         
         // Debug logging for catalog queries
-        if query.contains("pg_catalog") || query.contains("pg_attribute") {
+        if masked_query.contains("pg_catalog") || masked_query.contains("pg_attribute") {
             info!("Catalog query data encoding:");
             info!("  Result formats: {:?}", result_formats);
             info!("  Field types: {:?}", field_types);

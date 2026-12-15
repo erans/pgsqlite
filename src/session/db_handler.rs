@@ -645,7 +645,7 @@ impl DbHandler {
     /// Query without session (uses temporary connection)
     pub async fn query(&self, query: &str) -> Result<DbResponse, rusqlite::Error> {
         // Check for pg_stats queries first - they should be intercepted regardless of database type
-        let lower_query = query.to_lowercase();
+        let lower_query = crate::catalog::query_interceptor::mask_string_literals(query).to_lowercase();
 
         // Handle pg_sequence queries
         if lower_query.contains("pg_sequence") || lower_query.contains("pg_catalog.pg_sequence") {
@@ -976,7 +976,7 @@ impl DbHandler {
     ) -> Result<DbResponse, PgSqliteError> {
         // Check if this is a catalog query that should be intercepted
         // We need to do this before applying translations
-        let lower_query = query.to_lowercase();
+        let lower_query = crate::catalog::query_interceptor::mask_string_literals(query).to_lowercase();
 
         // We'll rewrite the query just before execution if needed
         
@@ -1304,7 +1304,7 @@ impl DbHandler {
         debug!("query_with_session called with query: {}", query);
         // Check if this is a catalog query that should be intercepted
         // We need to do this before applying translations
-        let lower_query = query.to_lowercase();
+        let lower_query = crate::catalog::query_interceptor::mask_string_literals(query).to_lowercase();
 
         // Handle special system function queries
         if lower_query.trim() == "select current_user()" {
@@ -2841,13 +2841,7 @@ impl DbHandler {
 
     /// Rewrite information_schema queries to use real SQLite views
     fn rewrite_information_schema_query(&self, query: &str) -> String {
-        query
-            .replace("information_schema.tables", "information_schema_tables")
-            .replace("information_schema.columns", "information_schema_columns")
-            .replace("information_schema.key_column_usage", "information_schema_key_column_usage")
-            .replace("information_schema.table_constraints", "information_schema_table_constraints")
-            .replace("information_schema.referential_constraints", "information_schema_referential_constraints")
-            .replace("information_schema.schemata", "information_schema_schemata")
+        crate::translator::SchemaPrefixTranslator::rewrite_information_schema_views(query)
     }
 }
 
