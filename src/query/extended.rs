@@ -2074,7 +2074,7 @@ impl ExtendedQueryHandler {
         probe = probe.replace("LIMIT NULL", "LIMIT 0");
         probe = probe.replace("OFFSET NULL", "");
 
-        let cols = match CatalogInterceptor::intercept_query(
+        let mut cols = match CatalogInterceptor::intercept_query(
             &probe,
             db.clone(),
             Some(session.clone()),
@@ -2084,6 +2084,22 @@ impl ExtendedQueryHandler {
             Some(Ok(resp)) if !resp.columns.is_empty() => Some(resp.columns),
             _ => None,
         };
+
+        if cols.is_none() {
+            // Catalog-named SQLite views (e.g. pg_stat_user_tables) are not
+            // handled by the interceptor; run a zero-row probe against SQLite
+            // so Describe still announces their real shape.
+            let cached_conn = Self::get_or_cache_connection(session, &db).await;
+            let probe_body = probe.trim().trim_end_matches(';');
+            let wrapped = format!("SELECT * FROM ({probe_body}) LIMIT 0");
+            if let Ok(resp) = db
+                .query_with_session_cached(&wrapped, &session.id, cached_conn.as_ref())
+                .await
+                && !resp.columns.is_empty()
+            {
+                cols = Some(resp.columns);
+            }
+        }
 
         {
             let mut cache = db.get_catalog_cols_cache().lock();

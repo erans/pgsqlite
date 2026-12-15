@@ -76,6 +76,13 @@ async fn prepare_deferred_catalog_handler_reports_columns() {
         .unwrap();
     assert_eq!(stmt.columns().len(), 8);
 
+    let stmt = server
+        .client
+        .prepare("SELECT * FROM pg_stat_user_tables")
+        .await
+        .unwrap();
+    assert!(!stmt.columns().is_empty());
+
     server.abort();
 }
 
