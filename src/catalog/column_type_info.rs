@@ -209,7 +209,29 @@ pub fn pg_column_info(pg_type: &str) -> PgColumnInfo {
             numeric_scale: None,
             udt_name: "float4".to_string(),
         },
-        "DOUBLE PRECISION" | "FLOAT8" | "FLOAT" | "DOUBLE" => PgColumnInfo {
+        "FLOAT" => {
+            let is_single = param(0).is_some_and(|p| p <= 24);
+            if is_single {
+                PgColumnInfo {
+                    data_type: "real".to_string(),
+                    character_maximum_length: None,
+                    character_octet_length: None,
+                    numeric_precision: Some(24),
+                    numeric_scale: None,
+                    udt_name: "float4".to_string(),
+                }
+            } else {
+                PgColumnInfo {
+                    data_type: "double precision".to_string(),
+                    character_maximum_length: None,
+                    character_octet_length: None,
+                    numeric_precision: Some(53),
+                    numeric_scale: None,
+                    udt_name: "float8".to_string(),
+                }
+            }
+        }
+        "DOUBLE PRECISION" | "FLOAT8" | "DOUBLE" => PgColumnInfo {
             data_type: "double precision".to_string(),
             character_maximum_length: None,
             character_octet_length: None,
@@ -364,6 +386,15 @@ mod tests {
             pg_column_info("TIMESTAMP(6) WITH TIME ZONE[]").udt_name,
             "_timestamptz"
         );
+        let f24 = pg_column_info("FLOAT(24)");
+        assert_eq!(f24.data_type, "real");
+        assert_eq!(f24.numeric_precision, Some(24));
+        assert_eq!(f24.udt_name, "float4");
+        let f25 = pg_column_info("FLOAT(25)");
+        assert_eq!(f25.data_type, "double precision");
+        assert_eq!(f25.numeric_precision, Some(53));
+        assert_eq!(f25.udt_name, "float8");
+        assert_eq!(pg_column_info("FLOAT").udt_name, "float8");
         assert_eq!(pg_column_info("BIT(8)").udt_name, "bit");
         assert_eq!(pg_column_info("BIT(8)").character_maximum_length, None);
         assert_eq!(pg_column_info("BIT VARYING(32)").udt_name, "varbit");

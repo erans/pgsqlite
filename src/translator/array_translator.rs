@@ -153,9 +153,23 @@ impl ArrayTranslator {
         let bytes = sql.as_bytes();
         let mut depth = 0usize;
         let mut segment_start = 0usize;
+        let mut quote: Option<u8> = None;
         let mut i = 0usize;
         while i < start && i < bytes.len() {
-            match bytes[i] {
+            let b = bytes[i];
+            if let Some(q) = quote {
+                if b == q {
+                    if i + 1 < bytes.len() && bytes[i + 1] == q {
+                        i += 2;
+                        continue;
+                    }
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            match b {
+                b'\'' | b'"' => quote = Some(b),
                 b'(' => depth += 1,
                 b')' => depth = depth.saturating_sub(1),
                 b',' if depth == base_depth => segment_start = i + 1,
@@ -163,14 +177,49 @@ impl ArrayTranslator {
             }
             i += 1;
         }
-        let prefix = sql[segment_start..start].to_ascii_uppercase();
+
         const EXPR_KEYWORDS: &[&str] = &[
             "CHECK", "DEFAULT", "GENERATED", "COLLATE", "REFERENCES",
             "PRIMARY", "UNIQUE", "CONSTRAINT",
         ];
-        !prefix
-            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-            .any(|token| EXPR_KEYWORDS.contains(&token))
+        let prefix = &sql[segment_start..start];
+        let bytes = prefix.as_bytes();
+        let mut quote: Option<u8> = None;
+        let mut word = String::new();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if let Some(q) = quote {
+                if b == q {
+                    if i + 1 < bytes.len() && bytes[i + 1] == q {
+                        i += 2;
+                        continue;
+                    }
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'\'' || b == b'"' {
+                if EXPR_KEYWORDS.contains(&word.as_str()) {
+                    return false;
+                }
+                word.clear();
+                quote = Some(b);
+                i += 1;
+                continue;
+            }
+            if b.is_ascii_alphanumeric() || b == b'_' {
+                word.push((b as char).to_ascii_uppercase());
+            } else {
+                if EXPR_KEYWORDS.contains(&word.as_str()) {
+                    return false;
+                }
+                word.clear();
+            }
+            i += 1;
+        }
+        !EXPR_KEYWORDS.contains(&word.as_str())
     }
 
     /// Translate array operators in SQL statement
@@ -1147,5 +1196,11 @@ mod issue107_tests {
         let alter = "ALTER TABLE t ADD COLUMN b INTEGER[] CHECK (b[1] > 0)";
         let translated = ArrayTranslator::translate_array_operators(alter).unwrap();
         assert!(translated.contains("json_extract(b, '$[0]')"), "{translated}");
+
+        let quoted_paren = "CREATE TEMP TABLE t (note TEXT DEFAULT ')', b INTEGER[3])";
+        assert_eq!(
+            ArrayTranslator::translate_array_operators(quoted_paren).unwrap(),
+            quoted_paren
+        );
     }
 }

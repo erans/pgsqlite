@@ -543,27 +543,24 @@ impl TypeMapper {
                 }
             }
         
-        // Handle multi-word types
-        if compact.starts_with("DOUBLE PRECISION") {
-            return Some("double precision".to_string());
-        }
-        if compact.starts_with("TIME WITH TIME ZONE") {
-            return Some("time with time zone".to_string());
-        }
-        if compact.starts_with("TIME WITHOUT TIME ZONE") {
-            return Some("time without time zone".to_string());
-        }
-        if compact.starts_with("TIMESTAMP WITH TIME ZONE") {
-            return Some("timestamp with time zone".to_string());
-        }
-        if compact.starts_with("TIMESTAMP WITHOUT TIME ZONE") {
-            return Some("timestamp without time zone".to_string());
-        }
-        if compact.starts_with("CHARACTER VARYING") {
-            return Some("character varying".to_string());
-        }
-        if compact.starts_with("BIT VARYING") {
-            return Some("bit varying".to_string());
+        // Handle multi-word and unqualified compact types
+        match compact.as_str() {
+            "DOUBLE PRECISION" => return Some("double precision".to_string()),
+            "TIME WITH TIME ZONE" | "TIMETZ" => {
+                return Some("time with time zone".to_string())
+            }
+            "TIME WITHOUT TIME ZONE" | "TIME" => {
+                return Some("time without time zone".to_string())
+            }
+            "TIMESTAMP WITH TIME ZONE" | "TIMESTAMPTZ" => {
+                return Some("timestamp with time zone".to_string())
+            }
+            "TIMESTAMP WITHOUT TIME ZONE" | "TIMESTAMP" | "DATETIME" => {
+                return Some("timestamp without time zone".to_string())
+            }
+            "CHARACTER VARYING" => return Some("character varying".to_string()),
+            "BIT VARYING" | "VARBIT" => return Some("bit varying".to_string()),
+            _ => {}
         }
         
         None
