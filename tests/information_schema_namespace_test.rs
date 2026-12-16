@@ -600,7 +600,8 @@ async fn character_octet_length_and_udt_name_match_postgresql() {
                 f24 FLOAT(24),
                 f25 FLOAT(25),
                 f24arr FLOAT(24)[],
-                tsarr TIMESTAMP(6) WITH TIME ZONE[]
+                tsarr TIMESTAMP(6) WITH TIME ZONE[],
+                charr CHARACTER[]
             )",
         )
         .await
@@ -653,11 +654,12 @@ async fn character_octet_length_and_udt_name_match_postgresql() {
             ("f25".to_string(), None, None, "float8".to_string()),
             ("f24arr".to_string(), None, None, "_float4".to_string()),
             ("tsarr".to_string(), None, None, "_timestamptz".to_string()),
+            ("charr".to_string(), None, None, "_bpchar".to_string()),
         ]
     );
 
     let stmt = client
-        .prepare("SELECT bounded, bounded2, matrix, f24arr, tsarr, f24, bits, bitflags, bitarr FROM udt_probe")
+        .prepare("SELECT bounded, bounded2, matrix, f24arr, tsarr, f24, bits, bitflags, bitarr, charr FROM udt_probe")
         .await
         .unwrap();
     assert_eq!(stmt.columns()[0].type_().oid(), 1007);
@@ -669,6 +671,7 @@ async fn character_octet_length_and_udt_name_match_postgresql() {
     assert_eq!(stmt.columns()[6].type_().oid(), 1560);
     assert_eq!(stmt.columns()[7].type_().oid(), 1562);
     assert_eq!(stmt.columns()[8].type_().oid(), 1563);
+    assert_eq!(stmt.columns()[9].type_().oid(), 1014);
 
     let time_storage: String = client
         .query_one(

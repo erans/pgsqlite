@@ -162,7 +162,7 @@ impl SchemaTypeMapper {
                 "smallint" | "int2" => 1005,
                 "text" => 1009,
                 "varchar" | "character varying" => 1015,
-                "char" | "character" | "bpchar" => 1002,
+                "char" | "character" | "bpchar" => PgType::CharArray.to_oid(),
                 "real" | "float4" => 1021,
                 "float" => if float_is_real { 1021 } else { 1022 },
                 "double precision" | "float8" => 1022,
