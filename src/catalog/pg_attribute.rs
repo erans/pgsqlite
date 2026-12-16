@@ -1,7 +1,7 @@
 use crate::session::db_handler::{DbHandler, DbResponse};
 use crate::PgSqliteError;
 use crate::types::PgType;
-use sqlparser::ast::{Select, Expr, Value as SqlValue, SelectItem};
+use sqlparser::ast::{Select, Expr, Value as SqlValue, SelectItem, FunctionArg, FunctionArgExpr};
 use tracing::debug;
 use std::collections::HashMap;
 use super::where_evaluator::WhereEvaluator;
@@ -135,6 +135,14 @@ impl PgAttributeHandler {
             }
         }
         
+        if let Some(count_column) = count_star_output_name(&select.projection) {
+            return Ok(DbResponse {
+                columns: vec![count_column],
+                rows: vec![vec![Some(rows.len().to_string().into_bytes())]],
+                rows_affected: 1,
+            });
+        }
+
         let rows_affected = rows.len();
         
         
@@ -378,6 +386,42 @@ async fn add_table_attributes(
     }
     
     Ok(())
+}
+
+fn count_star_output_name(projection: &[SelectItem]) -> Option<String> {
+    if projection.len() != 1 {
+        return None;
+    }
+    let (expr, alias) = match &projection[0] {
+        SelectItem::UnnamedExpr(expr) => (expr, None),
+        SelectItem::ExprWithAlias { expr, alias } => (expr, Some(alias)),
+        _ => return None,
+    };
+    let Expr::Function(function) = expr else {
+        return None;
+    };
+    let name = function.name.to_string().to_lowercase();
+    let base = name.rsplit('.').next().unwrap_or(&name);
+    if base != "count" {
+        return None;
+    }
+    let is_wildcard = matches!(
+        &function.args,
+        sqlparser::ast::FunctionArguments::List(args)
+            if args.args.len() == 1
+                && matches!(
+                    &args.args[0],
+                    FunctionArg::Unnamed(FunctionArgExpr::Wildcard)
+                )
+    );
+    if !is_wildcard {
+        return None;
+    }
+    Some(match alias {
+        Some(alias) if alias.quote_style.is_some() => alias.value.clone(),
+        Some(alias) => alias.value.to_lowercase(),
+        None => "count".to_string(),
+    })
 }
 
 fn extract_table_filter(select: &Select) -> Option<String> {
