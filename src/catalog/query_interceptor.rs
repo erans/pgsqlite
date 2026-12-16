@@ -102,31 +102,12 @@ fn catalog_references(lower_query: &str) -> (bool, bool) {
 }
 
 const ISCHEMA_SQLITE_RESOLVABLE: &[&str] = &[
-    // v14
     "tables",
     "columns",
     "schemata",
     "key_column_usage",
     "table_constraints",
     "referential_constraints",
-    // v33
-    "applicable_roles",
-    "character_sets",
-    "collations",
-    "column_privileges",
-    "column_udt_usage",
-    "constraint_column_usage",
-    "domain_constraints",
-    "domains",
-    "element_types",
-    "enabled_roles",
-    "information_schema_catalog_name",
-    "parameters",
-    "role_table_grants",
-    "sequences",
-    "table_privileges",
-    "view_column_usage",
-    "view_table_usage",
 ];
 
 /// Intercepts and handles queries to pg_catalog tables
@@ -2253,6 +2234,29 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
                 TableFactor::Table { name, .. }
                     if name.to_string().to_lowercase().contains("pg_type")
             )
+            && (select.selection.is_none()
+                || matches!(
+                    &select.selection,
+                    Some(Expr::BinaryOp { left, op: sqlparser::ast::BinaryOperator::Eq, right, .. })
+                        if matches!(
+                            left.as_ref(),
+                            Expr::Identifier(ident) if ident.value.eq_ignore_ascii_case("oid")
+                        ) || matches!(
+                            left.as_ref(),
+                            Expr::CompoundIdentifier(parts) if parts.last().is_some_and(|p| p.value.eq_ignore_ascii_case("oid"))
+                        )
+                        && matches!(
+                            right.as_ref(),
+                            Expr::Value(v)
+                                if matches!(
+                                    v.value,
+                                    sqlparser::ast::Value::Number(_, _)
+                                        | sqlparser::ast::Value::Placeholder(_)
+                                        | sqlparser::ast::Value::Null
+                                        | sqlparser::ast::Value::SingleQuotedString(_)
+                                )
+                        )
+                ))
         {
             fn is_column(expr: &Expr) -> bool {
                 matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_))
@@ -2322,7 +2326,27 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
             .or_else(|| lower.strip_prefix("information_schema."));
         matches!(
             info_schema,
-            Some("routines") | Some("views") | Some("check_constraints") | Some("triggers")
+            Some("routines")
+                | Some("views")
+                | Some("check_constraints")
+                | Some("triggers")
+                | Some("applicable_roles")
+                | Some("character_sets")
+                | Some("collations")
+                | Some("column_privileges")
+                | Some("column_udt_usage")
+                | Some("constraint_column_usage")
+                | Some("domain_constraints")
+                | Some("domains")
+                | Some("element_types")
+                | Some("enabled_roles")
+                | Some("information_schema_catalog_name")
+                | Some("parameters")
+                | Some("role_table_grants")
+                | Some("sequences")
+                | Some("table_privileges")
+                | Some("view_column_usage")
+                | Some("view_table_usage")
         )
     }
 

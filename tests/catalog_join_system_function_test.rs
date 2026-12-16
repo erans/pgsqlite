@@ -230,6 +230,32 @@ async fn test_derived_relation_join_with_format_type_is_sqlite_routable() {
 }
 
 #[tokio::test]
+async fn test_pg_type_namespace_join_evaluates_namespace_predicate() {
+    let server = setup().await;
+    let rows = server.client.query(
+        "SELECT t.typname FROM pg_type t JOIN pg_namespace n \
+         ON t.typnamespace = n.oid WHERE n.nspname = 'public'",
+        &[],
+    ).await.expect("pg_type/pg_namespace join should execute in SQLite");
+    assert!(rows.is_empty(), "built-in types are in pg_catalog, not public");
+}
+
+#[tokio::test]
+async fn test_unavailable_information_schema_join_is_rejected() {
+    let server = setup().await;
+    let result = server.client.query(
+        "SELECT format_type(a.atttypid, -1) FROM information_schema.applicable_roles r \
+         JOIN pg_attribute a ON 1 = 0",
+        &[],
+    ).await;
+    let err = result.expect_err("unavailable information_schema relation must be rejected");
+    assert!(
+        err.to_string().contains("unsupported catalog JOIN"),
+        "expected explicit unsupported error, got: {err}"
+    );
+}
+
+#[tokio::test]
 async fn test_pg_type_join_with_false_pg_range_predicate_is_rejected() {
     let server = setup().await;
     let result = server.client.query(
