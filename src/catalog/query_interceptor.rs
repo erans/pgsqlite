@@ -2095,7 +2095,8 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
                 if statements.len() == 1
                     && let Statement::Query(query_stmt) = &mut statements[0] {
                         // First check if query contains system functions that need processing
-                        let contains_functions = Self::query_contains_system_functions(query_stmt);
+                        let original_contains_functions = Self::query_contains_system_functions(query_stmt);
+                        let contains_functions = original_contains_functions;
                         // Query contains system functions
                         if contains_functions {
                             // Clone the query and process system functions
@@ -2158,7 +2159,12 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
                         
                         // Normal catalog table handling
                         debug!("INTERCEPT: About to call handle_catalog_query");
-                        if let Some(catalog_result) = Self::handle_catalog_query(query_stmt, db.clone(), session.clone()).await {
+                        if let Some(catalog_result) = Self::handle_catalog_query(
+                            query_stmt,
+                            db.clone(),
+                            session.clone(),
+                            original_contains_functions,
+                        ).await {
                             debug!("INTERCEPT: handle_catalog_query returned Some(result)");
                             return Some(catalog_result);
                         }
@@ -2220,7 +2226,7 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
 
     fn query_relations_are_sqlite_backed(query: &Query) -> bool {
         struct Collector {
-            relations: Vec<String>,
+            relations: Vec<(String, bool)>,
             ctes: HashSet<String>,
         }
         impl Visitor for Collector {
@@ -2234,13 +2240,17 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
                 ControlFlow::Continue(())
             }
             fn pre_visit_relation(&mut self, relation: &ObjectName) -> ControlFlow<()> {
+                let quoted = relation
+                    .0
+                    .iter()
+                    .any(|part| part.as_ident().is_some_and(|ident| ident.quote_style.is_some()));
                 let key = relation
                     .0
                     .iter()
                     .filter_map(|part| part.as_ident().map(|ident| ident.value.to_lowercase()))
                     .collect::<Vec<_>>()
                     .join(".");
-                self.relations.push(key);
+                self.relations.push((key, quoted));
                 ControlFlow::Continue(())
             }
         }
@@ -2250,12 +2260,19 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
         };
         let _ = query.visit(&mut collector);
         !collector.relations.is_empty()
-            && collector.relations.iter().all(|relation| {
-                collector.ctes.contains(relation) || Self::is_sqlite_backed_relation(relation)
+            && collector.relations.iter().all(|(relation, quoted)| {
+                collector.ctes.contains(relation)
+                    || (!(*quoted && relation.contains('.'))
+                        && Self::is_sqlite_backed_relation(relation))
             })
     }
 
-    async fn handle_catalog_query(query: &sqlparser::ast::Query, db: Arc<DbHandler>, session: Option<Arc<SessionState>>) -> Option<Result<DbResponse, PgSqliteError>> {
+    async fn handle_catalog_query(
+        query: &sqlparser::ast::Query,
+        db: Arc<DbHandler>,
+        session: Option<Arc<SessionState>>,
+        original_has_system_functions: bool,
+    ) -> Option<Result<DbResponse, PgSqliteError>> {
         debug!("handle_catalog_query called");
         debug!("HANDLE_CATALOG_QUERY: called with query");
         // Check if this is a SELECT from pg_catalog tables
@@ -2376,7 +2393,8 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
                 // Check if the query contains system functions that need special handling
                 let query_str = query.to_string();
                 let query_str_lower = mask_string_literals(&query_str).to_lowercase();
-                let contains_system_functions = Self::query_contains_system_functions(query)
+                let contains_system_functions = original_has_system_functions
+                    || Self::query_contains_system_functions(query)
                     || query_str_lower.contains("pg_table_is_visible")
                     || query_str_lower.contains("pg_get_constraintdef")
                     || query_str_lower.contains("format_type")
@@ -5549,6 +5567,16 @@ mod sqlite_backed_routing_tests {
              SELECT a.attname FROM pg_attribute a JOIN t ON a.attrelid = t.oid",
         );
         assert!(CatalogInterceptor::query_relations_are_sqlite_backed(&query));
+    }
+
+    #[test]
+    fn quoted_dotted_information_schema_is_not_delegated() {
+        let query = parse_query(
+            "SELECT c.table_name, format_type(a.atttypid, -1) \
+             FROM \"information_schema\".\"columns\" c \
+             JOIN pg_attribute a ON a.attname = c.column_name",
+        );
+        assert!(!CatalogInterceptor::query_relations_are_sqlite_backed(&query));
     }
 
     #[test]
