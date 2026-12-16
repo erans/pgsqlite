@@ -155,7 +155,13 @@ impl PgAttributeHandler {
             }
             sqlparser::ast::GroupByExpr::All(_) => true,
         };
-        if has_group_by || select.having.is_some() {
+        if has_group_by
+            || select.having.is_some()
+            || select.distinct.is_some()
+            || select.top.is_some()
+            || select.qualify.is_some()
+            || !select.named_window.is_empty()
+        {
             return false;
         }
         const AGGREGATES: &[&str] = &[

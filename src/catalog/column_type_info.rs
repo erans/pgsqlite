@@ -128,6 +128,12 @@ pub fn pg_type_layout(pg_type: &str) -> PgTypeLayout {
             layout(-1, false, "x", "i")
         }
         "numeric" => layout(-1, false, "m", "i"),
+        "inet" | "cidr" => layout(-1, false, "x", "i"),
+        "macaddr" => layout(6, false, "p", "i"),
+        "macaddr8" => layout(8, false, "p", "d"),
+        "int4range" | "int8range" | "numrange" | "tsrange" | "tstzrange" | "daterange" => {
+            layout(-1, false, "x", "d")
+        }
         _ => layout(4, true, "p", "i"),
     }
 }
@@ -149,7 +155,7 @@ pub fn pg_atttypmod(pg_type: &str) -> i32 {
         let scale = info.numeric_scale.unwrap_or(0);
         return ((precision << 16) | scale) + 4;
     }
-    if matches!(info.udt_name.as_str(), "time" | "timetz" | "timestamp" | "timestamptz") {
+    if matches!(info.udt_name.as_str(), "time" | "timetz" | "timestamp" | "timestamptz" | "bit" | "varbit") {
         let upper = pg_type.to_uppercase();
         if let Some(open) = upper.find('(') {
             let precision = upper[open + 1..]

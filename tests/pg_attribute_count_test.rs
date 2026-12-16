@@ -7,7 +7,7 @@ async fn test_pg_attribute_count_star() {
         Box::pin(async move {
             db.execute("CREATE TABLE t1 (a INTEGER PRIMARY KEY, b TEXT NOT NULL DEFAULT 'x')").await?;
             db.execute("CREATE TABLE t2 (c INTEGER)").await?;
-            db.execute("CREATE TABLE t3 (big BIGINT, flag BOOLEAN, span INTERVAL, note TEXT)").await?;
+            db.execute("CREATE TABLE t3 (big BIGINT, flag BOOLEAN, span INTERVAL, note TEXT, bits BIT(8), net INET)").await?;
             Ok(())
         })
     }).await;
@@ -136,6 +136,32 @@ async fn test_pg_attribute_count_star() {
         &[],
     ).await.expect("interval attlen predicate should succeed");
     assert_eq!(interval_len[0].get::<_, i64>(0), 1);
+
+    let bit_typmod = server.client.query(
+        "SELECT COUNT(*) FROM pg_attribute \
+         WHERE attrelid = (SELECT oid FROM pg_class WHERE relname = 't3') \
+           AND attname = 'bits' AND atttypmod = 8",
+        &[],
+    ).await.expect("bit typmod predicate should succeed");
+    assert_eq!(bit_typmod[0].get::<_, i64>(0), 1);
+
+    let distinct = server.client.query(
+        "SELECT DISTINCT attlen FROM pg_attribute ORDER BY attlen",
+        &[],
+    ).await.expect("DISTINCT query should fall back to SQLite view");
+    let lens: Vec<i16> = distinct.iter().map(|r| r.get(0)).collect();
+    let mut unique_lens = lens.clone();
+    unique_lens.dedup();
+    assert_eq!(lens, unique_lens);
+
+    let net_layout = server.client.query(
+        "SELECT attlen, attstorage, attbyval FROM pg_attribute \
+         WHERE attrelid = (SELECT oid FROM pg_class WHERE relname = 't3') AND attname = 'net'",
+        &[],
+    ).await.expect("network type layout query should succeed");
+    assert_eq!(net_layout[0].get::<_, i16>(0), -1);
+    assert_eq!(net_layout[0].get::<_, String>(1), "x");
+    assert!(!net_layout[0].get::<_, bool>(2));
 
     let layout = server.client.query(
         "SELECT attstorage, attalign, attbyval FROM pg_attribute \
