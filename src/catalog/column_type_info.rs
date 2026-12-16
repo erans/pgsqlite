@@ -46,34 +46,6 @@ impl PgColumnInfo {
     }
 }
 
-fn udt_name_for_base(base: &str) -> Option<&'static str> {
-    match base {
-        "VARCHAR" | "CHARACTER VARYING" => Some("varchar"),
-        "CHAR" | "CHARACTER" | "BPCHAR" => Some("bpchar"),
-        "TEXT" => Some("text"),
-        "SMALLINT" | "INT2" | "SMALLSERIAL" => Some("int2"),
-        "INTEGER" | "INT" | "INT4" | "SERIAL" => Some("int4"),
-        "BIGINT" | "INT8" | "BIGSERIAL" => Some("int8"),
-        "REAL" | "FLOAT4" => Some("float4"),
-        "DOUBLE PRECISION" | "FLOAT8" | "FLOAT" | "DOUBLE" => Some("float8"),
-        "NUMERIC" | "DECIMAL" => Some("numeric"),
-        "BYTEA" | "BLOB" => Some("bytea"),
-        "BOOLEAN" | "BOOL" => Some("bool"),
-        "UUID" => Some("uuid"),
-        "JSON" => Some("json"),
-        "JSONB" => Some("jsonb"),
-        "BIT" => Some("bit"),
-        "BIT VARYING" | "VARBIT" => Some("varbit"),
-        "MONEY" => Some("money"),
-        "INTERVAL" => Some("interval"),
-        "DATE" => Some("date"),
-        "TIME" | "TIME WITHOUT TIME ZONE" => Some("time"),
-        "TIMETZ" | "TIME WITH TIME ZONE" => Some("timetz"),
-        "TIMESTAMP" | "DATETIME" | "TIMESTAMP WITHOUT TIME ZONE" => Some("timestamp"),
-        "TIMESTAMPTZ" | "TIMESTAMP WITH TIME ZONE" => Some("timestamptz"),
-        _ => None,
-    }
-}
 
 fn strip_array_suffixes(input: &str) -> Option<&str> {
     let mut element = input.trim();
@@ -125,28 +97,14 @@ pub fn pg_column_info(pg_type: &str) -> PgColumnInfo {
     // Array types report `ARRAY`, with the element type in udt_name in real
     // PostgreSQL. Checked before modifiers so `NUMERIC(10,2)[]` is an array.
     if let Some(element) = strip_array_suffixes(&upper) {
-        let (element_base, _, suffix) = split_modifier(element);
-        let element_type = if suffix.is_empty() {
-            element_base.to_string()
-        } else {
-            format!("{element_base} {suffix}")
-        };
-        let udt_name = udt_name_for_base(&element_type)
-            .map(|name| format!("_{name}"))
-            .unwrap_or_else(|| {
-                if element_type.is_empty() {
-                    "_text".to_string()
-                } else {
-                    format!("_{}", element_type.to_lowercase())
-                }
-            });
+        let element_info = pg_column_info(element);
         return PgColumnInfo {
             data_type: "ARRAY".to_string(),
             character_maximum_length: None,
             character_octet_length: None,
             numeric_precision: None,
             numeric_scale: None,
-            udt_name,
+            udt_name: format!("_{}", element_info.udt_name),
         };
     }
 

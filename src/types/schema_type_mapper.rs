@@ -110,13 +110,31 @@ impl SchemaTypeMapper {
     
     /// Map PostgreSQL type string to OID
     pub fn pg_type_string_to_oid(pg_type: &str) -> i32 {
-        // Handle array types first (before basic types)
-        if let Some(base_type) = pg_type.strip_suffix("[]") {
+        // Handle array types first, stripping any number of trailing
+        // dimensions, empty (`[]`) or bounded (`[3]`).
+        let mut array_base = pg_type.trim();
+        let mut is_array = false;
+        loop {
+            let trimmed = array_base.trim_end();
+            if !trimmed.ends_with(']') {
+                break;
+            }
+            let Some(open) = trimmed.rfind('[') else {
+                break;
+            };
+            let inside = &trimmed[open + 1..trimmed.len() - 1];
+            if !inside.is_empty() && !inside.chars().all(|c| c.is_ascii_digit()) {
+                break;
+            }
+            is_array = true;
+            array_base = trimmed[..open].trim_end();
+        }
+        if is_array {
             // Remove any parameters like (50) from VARCHAR(50)
-            let base_without_params = if let Some(paren_pos) = base_type.find('(') {
-                &base_type[..paren_pos]
+            let base_without_params = if let Some(paren_pos) = array_base.find('(') {
+                &array_base[..paren_pos]
             } else {
-                base_type
+                array_base
             };
             return match base_without_params.to_lowercase().as_str() {
                 "boolean" | "bool" => 1000,       // BOOLEAN[]

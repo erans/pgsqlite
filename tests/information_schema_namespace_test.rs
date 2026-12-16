@@ -651,6 +651,24 @@ async fn character_octet_length_and_udt_name_match_postgresql() {
             ("f25".to_string(), None, None, "float8".to_string()),
         ]
     );
+
+    let stmt = client
+        .prepare("SELECT bounded, bounded2, matrix FROM udt_probe")
+        .await
+        .unwrap();
+    assert_eq!(stmt.columns()[0].type_().oid(), 1007);
+    assert_eq!(stmt.columns()[1].type_().oid(), 1007);
+    assert_eq!(stmt.columns()[2].type_().oid(), 1007);
+
+    let time_storage: String = client
+        .query_one(
+            "SELECT type FROM pragma_table_info('udt_probe') WHERE name = 'time6'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(time_storage, "INTEGER");
 }
 
 #[tokio::test]
