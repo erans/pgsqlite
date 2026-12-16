@@ -267,8 +267,9 @@ async fn add_table_attributes(
     
     // Also check if we have type info in __pgsqlite_schema. Views have no
     // schema rows, and a stale table row must not shadow the view definition.
-    let object_type_query =
-        format!("SELECT type FROM sqlite_master WHERE name = '{escaped_table}' LIMIT 1");
+    let object_type_query = format!(
+        "SELECT type FROM sqlite_master WHERE name = '{escaped_table}' COLLATE NOCASE LIMIT 1"
+    );
     let object_type = db
         .query(&object_type_query)
         .await

@@ -220,7 +220,7 @@ fn resolve_set_expr_ordinal(
             let left_type = resolve_set_expr_ordinal(connection, left, ordinal, ctes, depth + 1);
             let right_type = resolve_set_expr_ordinal(connection, right, ordinal, ctes, depth + 1);
             match (left_type, right_type) {
-                (Some(left), Some(right)) if left.eq_ignore_ascii_case(&right) => Some(left),
+                (Some(left), Some(right)) => common_type(&left, &right),
                 (Some(left), None) => Some(left),
                 (None, Some(right)) => Some(right),
                 _ => None,
@@ -783,6 +783,47 @@ fn resolve_among_source_group(
         return None;
     }
     Some(first)
+}
+
+fn common_type(left: &str, right: &str) -> Option<String> {
+    if left.eq_ignore_ascii_case(right) {
+        return Some(left.to_string());
+    }
+    let left_info = crate::catalog::column_type_info::pg_column_info(left);
+    let right_info = crate::catalog::column_type_info::pg_column_info(right);
+    let numeric_rank = |data_type: &str| match data_type {
+        "smallint" => Some(1),
+        "integer" => Some(2),
+        "bigint" => Some(3),
+        "numeric" => Some(4),
+        "real" => Some(5),
+        "double precision" => Some(6),
+        _ => None,
+    };
+    if let (Some(left_rank), Some(right_rank)) = (
+        numeric_rank(&left_info.data_type),
+        numeric_rank(&right_info.data_type),
+    ) {
+        return Some(match left_rank.max(right_rank) {
+            1 => "SMALLINT",
+            2 => "INTEGER",
+            3 => "BIGINT",
+            4 => "NUMERIC",
+            5 => "REAL",
+            _ => "DOUBLE PRECISION",
+        }.to_string());
+    }
+    let character_types = ["character varying", "character", "text", "name"];
+    if character_types.contains(&left_info.data_type.as_str())
+        && character_types.contains(&right_info.data_type.as_str())
+    {
+        return Some(if left_info.data_type == right_info.data_type {
+            left_info.data_type
+        } else {
+            "TEXT".to_string()
+        });
+    }
+    None
 }
 
 fn cast_data_type(data_type: &DataType) -> String {
