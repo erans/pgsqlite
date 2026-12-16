@@ -3798,40 +3798,59 @@ fn migrate_v32_comment_oids(conn: &rusqlite::Connection) -> anyhow::Result<()> {
 /// Find a case variant of `name` that reproduces a legacy DefaultHasher comment key.
 /// Case-insensitive COMMENT could store any ASCII-case spelling of a relation name.
 fn legacy_case_variant_matches(name: &str, target_oid: i64) -> Option<String> {
-    let chars: Vec<char> = name.chars().collect();
-    let alpha_positions: Vec<usize> = chars
+    let base = name.as_bytes();
+    let alpha_positions: Vec<usize> = base
         .iter()
         .enumerate()
-        .filter_map(|(i, c)| c.is_ascii_alphabetic().then_some(i))
+        .filter_map(|(i, b)| b.is_ascii_alphabetic().then_some(i))
         .collect();
-    if alpha_positions.len() > 16 {
-        return None;
+    if alpha_positions.is_empty() {
+        return (legacy_default_hash_oid(name) as i64 == target_oid).then(|| name.to_string());
     }
-    for mask in 0..(1u32 << alpha_positions.len()) {
-        let mut variant = chars.clone();
-        for (bit, &pos) in alpha_positions.iter().enumerate() {
-            let c = variant[pos];
-            variant[pos] = if (mask >> bit) & 1 == 1 {
-                c.to_ascii_uppercase()
-            } else {
-                c.to_ascii_lowercase()
-            };
-        }
-        let candidate: String = variant.into_iter().collect();
-        if i64::from(legacy_default_hash_oid(&candidate)) == target_oid {
-            return Some(candidate);
+
+    let mut bytes = base.to_vec();
+    for &pos in &alpha_positions {
+        bytes[pos] = bytes[pos].to_ascii_lowercase();
+    }
+    let check = |bytes: &[u8]| legacy_default_hash_bytes(bytes) as i64 == target_oid;
+    if check(&bytes) {
+        return Some(String::from_utf8_lossy(&bytes).into_owned());
+    }
+
+    // The legacy target is only a 20-bit hash space, so long names have many
+    // matching case variants. Exhaustive up to 24 letters; beyond that scan a
+    // 25-bit Gray-code slice and report unresolved rows if none matches.
+    let bits = alpha_positions.len().min(25);
+    let total = 1u64 << bits;
+    for i in 1..total {
+        let bit = i.trailing_zeros() as usize;
+        let pos = alpha_positions[bit];
+        let c = bytes[pos];
+        bytes[pos] = if c.is_ascii_lowercase() {
+            c.to_ascii_uppercase()
+        } else {
+            c.to_ascii_lowercase()
+        };
+        if check(&bytes) {
+            return Some(String::from_utf8_lossy(&bytes).into_owned());
         }
     }
     None
 }
 
+/// Legacy DefaultHasher key for a UTF-8 string, matching `str::hash`.
+fn legacy_default_hash_bytes(bytes: &[u8]) -> u32 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::Hasher;
+    let mut hasher = DefaultHasher::new();
+    hasher.write(bytes);
+    hasher.write_u8(0xff);
+    ((hasher.finish() & 0x7FFFFFFF) % 1_000_000 + 16_384) as u32
+}
+
 /// Legacy ObjectResolver comment OID, retained only to migrate old comments.
 fn legacy_default_hash_oid(name: &str) -> u32 {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    let mut hasher = DefaultHasher::new();
-    name.hash(&mut hasher);
-    ((hasher.finish() & 0x7FFFFFFF) % 1_000_000 + 16_384) as u32
+    legacy_default_hash_bytes(name.as_bytes())
 }
 
 #[cfg(test)]
