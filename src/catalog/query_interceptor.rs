@@ -2231,7 +2231,8 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
             "pg_stat_activity", "pg_stat_all_indexes", "pg_stat_all_tables",
             "pg_stat_database", "pg_stat_user_indexes", "pg_stat_user_tables",
         ];
-        if SQLITE_BACKED.iter().any(|relation| lower.contains(relation)) {
+        let base = lower.rsplit('.').next().unwrap_or(&lower);
+        if SQLITE_BACKED.contains(&base) {
             return true;
         }
         let info_schema = lower
@@ -2242,6 +2243,33 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
                 .iter()
                 .any(|allowed| object == *allowed)
         })
+    }
+
+    fn is_handler_only_catalog_relation(name: &str) -> bool {
+        let lower = name.to_lowercase();
+        let base = lower.rsplit('.').next().unwrap_or(&lower);
+        if matches!(
+            base,
+            "pg_range"
+                | "pg_tablespace"
+                | "pg_collation"
+                | "pg_replication_slots"
+                | "pg_shdepend"
+                | "pg_statistic"
+                | "pg_stats"
+                | "pg_sequence"
+                | "pg_trigger"
+                | "pg_settings"
+        ) {
+            return true;
+        }
+        let info_schema = lower
+            .strip_prefix("information_schema_")
+            .or_else(|| lower.strip_prefix("information_schema."));
+        matches!(
+            info_schema,
+            Some("routines") | Some("views") | Some("check_constraints") | Some("triggers")
+        )
     }
 
     fn query_relations_are_sqlite_backed(query: &Query) -> bool {
@@ -2288,15 +2316,19 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
                     return false;
                 }
                 let base = relation.rsplit('.').next().unwrap_or(relation);
-                if relation.starts_with("information_schema_")
-                    || relation.starts_with("information_schema.")
+                if Self::is_sqlite_backed_relation(relation) {
+                    return true;
+                }
+                if crate::catalog::internal_relations::all_internal_relation_names()
+                    .any(|name| name == base)
                 {
-                    return Self::is_sqlite_backed_relation(relation);
+                    return false;
                 }
-                if base.starts_with("pg_") {
-                    return Self::is_sqlite_backed_relation(relation);
+                if Self::is_handler_only_catalog_relation(relation) {
+                    return false;
                 }
-                // Ordinary user tables are SQLite relations.
+                // Ordinary user tables (including pg_* / information_schema_*
+                // names not in the internal registry) are SQLite relations.
                 true
             })
     }
@@ -3592,7 +3624,16 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
                 | "pg_get_userbyid"
                 | "pg_get_indexdef"
                 | "to_regtype"
+                | "to_regclass"
+                | "to_regproc"
+                | "to_regprocedure"
+                | "to_regnamespace"
+                | "to_regrole"
                 | "pg_size_pretty"
+                | "obj_description"
+                | "col_description"
+                | "shobj_description"
+                | "current_setting"
         )
     }
 

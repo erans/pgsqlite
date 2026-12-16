@@ -9,6 +9,8 @@ async fn setup() -> common::TestServer {
             db.execute("CREATE TABLE empty_table (id INTEGER)").await?;
             db.execute("CREATE TABLE defaults_table (id INTEGER PRIMARY KEY, val TEXT DEFAULT 'x')").await?;
             db.execute("CREATE TABLE format_type (id INTEGER)").await?;
+            db.execute("CREATE TABLE pg_myreport (id INTEGER PRIMARY KEY)").await?;
+            db.execute("CREATE TABLE information_schema_export (id INTEGER PRIMARY KEY)").await?;
             Ok(())
         })
     }).await
@@ -147,6 +149,37 @@ async fn test_user_table_join_with_system_function_executes_in_sqlite() {
         &[],
     ).await;
     assert!(result.is_ok(), "user table + catalog join should execute in SQLite: {:?}", result.err());
+}
+
+#[tokio::test]
+async fn test_to_regclass_in_join_constraint_is_detected() {
+    let server = setup().await;
+    let result = server.client.query(
+        "SELECT a.attname FROM pg_attribute a JOIN pg_tablespace t \
+         ON to_regclass('customers') IS NOT NULL",
+        &[],
+    ).await;
+    let err = result.expect_err("unbacked join with to_regclass must not fall through");
+    assert!(
+        err.to_string().contains("unsupported catalog JOIN"),
+        "expected explicit unsupported error, got: {err}"
+    );
+}
+
+#[tokio::test]
+async fn test_user_tables_with_catalog_like_prefixes_remain_sqlite_routable() {
+    let server = setup().await;
+    for table in ["pg_myreport", "information_schema_export"] {
+        let result = server.client.query(
+            &format!(
+                "SELECT u.id, format_type(a.atttypid, -1) \
+                 FROM {table} u JOIN pg_attribute a ON a.attrelid = to_regclass('{table}') \
+                 WHERE u.id = 1 AND a.attname = 'id'"
+            ),
+            &[],
+        ).await;
+        assert!(result.is_ok(), "{table} should be treated as SQLite-routable: {:?}", result.err());
+    }
 }
 
 #[tokio::test]
