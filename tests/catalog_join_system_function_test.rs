@@ -76,6 +76,35 @@ async fn test_catalog_join_with_format_type_keeps_join_predicate() {
 }
 
 #[tokio::test]
+async fn test_catalog_comma_join_with_uppercase_format_type() {
+    let server = setup().await;
+    let rows = server.client.query(
+        "SELECT a.attname, FORMAT_TYPE(a.atttypid, -1) \
+         FROM pg_attribute a, pg_attrdef d \
+         WHERE d.adrelid = a.attrelid AND d.adnum = a.attnum \
+           AND a.attname = 'val' AND d.adsrc LIKE '%x%'",
+        &[],
+    ).await.expect("comma join with uppercase FORMAT_TYPE should succeed");
+
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].get::<_, String>(0), "val");
+}
+
+#[tokio::test]
+async fn test_cte_over_handler_only_catalog_does_not_delegate_to_sqlite() {
+    let server = setup().await;
+    let result = server.client.simple_query(
+        "WITH ts AS (SELECT oid FROM pg_tablespace) \
+         SELECT a.attname, format_type(a.atttypid, -1) \
+         FROM pg_attribute a JOIN pg_attrdef d \
+           ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
+         WHERE a.attname = 'val' AND d.adsrc LIKE '%x%' \
+           AND EXISTS (SELECT 1 FROM ts)",
+    ).await;
+    assert!(result.is_ok(), "handler-only CTE relation must not be sent to SQLite: {:?}", result.err());
+}
+
+#[tokio::test]
 async fn test_catalog_join_with_pg_table_is_visible_keeps_join_predicate() {
     let server = setup().await;
     let rows = server.client.query(

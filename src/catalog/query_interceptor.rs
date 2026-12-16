@@ -4,7 +4,7 @@ use crate::session::SessionState;
 use crate::PgSqliteError;
 use crate::translator::{RegexTranslator, SchemaPrefixTranslator, TranslationMetadata};
 use crate::query::projection_resolver::resolve_columns_with_legacy;
-use sqlparser::ast::{Statement, TableFactor, Select, SetExpr, SelectItem, Expr, FunctionArg, FunctionArgExpr};
+use sqlparser::ast::{Statement, TableFactor, Select, SetExpr, SelectItem, Expr, FunctionArg, FunctionArgExpr, Query, ObjectName, Visit, Visitor};
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Location, Span};
@@ -13,7 +13,8 @@ use super::{pg_attribute::PgAttributeHandler, pg_constraint::PgConstraintHandler
 use std::sync::Arc;
 use std::pin::Pin;
 use std::future::Future;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ops::ControlFlow;
 use std::sync::OnceLock;
 
 /// Type alias for the complex Future type returned by process_expression
@@ -2206,22 +2207,34 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
         SQLITE_BACKED.iter().any(|relation| lower.contains(relation))
     }
 
-    fn query_relations_are_sqlite_backed(select: &Select) -> bool {
-        !select.from.is_empty()
-            && select.from.iter().all(|table_ref| {
-                let main_backed = match &table_ref.relation {
-                    TableFactor::Table { name, .. } => {
-                        Self::is_sqlite_backed_relation(&name.to_string())
+    fn query_relations_are_sqlite_backed(query: &Query) -> bool {
+        struct Collector {
+            relations: Vec<String>,
+            ctes: HashSet<String>,
+        }
+        impl Visitor for Collector {
+            type Break = ();
+            fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+                if let Some(with) = &query.with {
+                    for cte in &with.cte_tables {
+                        self.ctes.insert(cte.alias.name.value.to_lowercase());
                     }
-                    _ => false,
-                };
-                main_backed
-                    && table_ref.joins.iter().all(|join| match &join.relation {
-                        TableFactor::Table { name, .. } => {
-                            Self::is_sqlite_backed_relation(&name.to_string())
-                        }
-                        _ => false,
-                    })
+                }
+                ControlFlow::Continue(())
+            }
+            fn pre_visit_relation(&mut self, relation: &ObjectName) -> ControlFlow<()> {
+                self.relations.push(relation.to_string().to_lowercase());
+                ControlFlow::Continue(())
+            }
+        }
+        let mut collector = Collector {
+            relations: Vec::new(),
+            ctes: HashSet::new(),
+        };
+        let _ = query.visit(&mut collector);
+        !collector.relations.is_empty()
+            && collector.relations.iter().all(|relation| {
+                collector.ctes.contains(relation) || Self::is_sqlite_backed_relation(relation)
             })
     }
 
@@ -2236,8 +2249,10 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
             debug!("Is SELECT query, from.len()={}, has_joins={}",
                      select.from.len(),
                      !select.from.is_empty() && !select.from[0].joins.is_empty());
-            // Check if this is a JOIN query involving catalog tables
-            if !select.from.is_empty() && !select.from[0].joins.is_empty() {
+            // Check if this is a JOIN query involving catalog tables (including comma joins)
+            if !select.from.is_empty()
+                && (select.from.len() > 1 || !select.from[0].joins.is_empty())
+            {
                 debug!("Detected as JOIN query");
                 debug!("HANDLE_CATALOG_QUERY: Detected as JOIN query");
 
@@ -2343,10 +2358,12 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
 
                 // Check if the query contains system functions that need special handling
                 let query_str = query.to_string();
-                let contains_system_functions = query_str.contains("pg_table_is_visible") ||
-                                              query_str.contains("pg_get_constraintdef") ||
-                                              query_str.contains("format_type") ||
-                                              query_str.contains("pg_get_expr");
+                let query_str_lower = query_str.to_lowercase();
+                let contains_system_functions = Self::query_contains_system_functions(query)
+                    || query_str_lower.contains("pg_table_is_visible")
+                    || query_str_lower.contains("pg_get_constraintdef")
+                    || query_str_lower.contains("format_type")
+                    || query_str_lower.contains("pg_get_expr");
 
                 if contains_system_functions {
                     // This query contains system functions that need special handling
@@ -2354,7 +2371,7 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
 
                     // SQLite views and UDFs can evaluate the join + system function
                     // directly; routing to a per-table handler would discard the join.
-                    if Self::query_relations_are_sqlite_backed(select) {
+                    if Self::query_relations_are_sqlite_backed(query) {
                         debug!("Passing system-function catalog JOIN to SQLite views");
                         return None;
                     }
@@ -2362,7 +2379,7 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
                     // For SQLAlchemy table existence checks, we can handle this specially
                     // The query pattern is checking if a table exists by joining pg_class and pg_namespace
                     // and using pg_table_is_visible
-                    if query_str.contains("pg_table_is_visible") && query_str.contains("pg_class.relname") {
+                    if query_str_lower.contains("pg_table_is_visible") && query_str_lower.contains("pg_class.relname") {
                         // Extract the table name being checked
                         let table_name_pattern = regex::Regex::new(r"relname\s*=\s*'([^']+)'").unwrap();
                         if let Some(captures) = table_name_pattern.captures(&query_str)
@@ -2407,6 +2424,10 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
                     debug!("Unable to handle this specific system function query pattern");
                 } else {
                     debug!("In JOIN query else block (no system functions)");
+                    if select.from.len() > 1 && Self::query_relations_are_sqlite_backed(query) {
+                        debug!("Passing comma-join catalog query to SQLite views");
+                        return None;
+                    }
                     // Check if this is a pg_attribute JOIN query that we should handle
                     if let TableFactor::Table { name, .. } = &select.from[0].relation {
                         let table_name = name.to_string().to_lowercase();
@@ -5459,5 +5480,49 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
         }
 
         Ok(filtered)
+    }
+}
+
+
+#[cfg(test)]
+mod sqlite_backed_routing_tests {
+    use super::*;
+
+    fn parse_query(sql: &str) -> Query {
+        let mut statements = Parser::parse_sql(&PostgreSqlDialect {}, sql).expect("parse sql");
+        match statements.remove(0) {
+            Statement::Query(query) => *query,
+            _ => panic!("not a query"),
+        }
+    }
+
+    #[test]
+    fn comma_join_over_sqlite_catalogs_is_backed() {
+        let query = parse_query(
+            "SELECT a.attname, FORMAT_TYPE(a.atttypid, -1) \
+             FROM pg_attribute a, pg_attrdef d \
+             WHERE d.adrelid = a.attrelid",
+        );
+        assert!(CatalogInterceptor::query_relations_are_sqlite_backed(&query));
+    }
+
+    #[test]
+    fn cte_over_handler_only_catalog_is_not_backed() {
+        let query = parse_query(
+            "WITH ts AS (SELECT oid FROM pg_tablespace) \
+             SELECT a.attname, format_type(a.atttypid, -1) \
+             FROM pg_attribute a JOIN pg_attrdef d ON d.adrelid = a.attrelid \
+             WHERE EXISTS (SELECT 1 FROM ts)",
+        );
+        assert!(!CatalogInterceptor::query_relations_are_sqlite_backed(&query));
+    }
+
+    #[test]
+    fn cte_over_sqlite_catalog_is_backed() {
+        let query = parse_query(
+            "WITH t AS (SELECT oid FROM pg_class) \
+             SELECT a.attname FROM pg_attribute a JOIN t ON a.attrelid = t.oid",
+        );
+        assert!(CatalogInterceptor::query_relations_are_sqlite_backed(&query));
     }
 }
