@@ -20,6 +20,9 @@ async fn test_colliding_table_names_have_distinct_oids_and_columns() {
             db.execute("CREATE TABLE rename_old (id INTEGER PRIMARY KEY, val TEXT DEFAULT 'x')").await?;
             db.execute("COMMENT ON TABLE rename_old IS 'kept through rename'").await?;
             db.execute("ALTER TABLE rename_old RENAME TO rename_new").await?;
+            db.execute("CREATE TABLE fk_child (id INTEGER PRIMARY KEY, target_id INTEGER REFERENCES future_target(id))").await?;
+            db.execute("CREATE TABLE source_table (id INTEGER PRIMARY KEY)").await?;
+            db.execute("ALTER TABLE source_table RENAME TO future_target").await?;
             Ok(())
         })
     }).await;
@@ -108,6 +111,24 @@ async fn test_colliding_table_names_have_distinct_oids_and_columns() {
     assert_eq!(renamed_rows[0].get::<_, String>(0), "rename_new");
     assert!(renamed_rows.iter().all(|r| r.get::<_, Option<String>>(1).is_some()));
     assert!(renamed_rows.iter().any(|r| r.get::<_, Option<String>>(3).as_deref() == Some("kept through rename")));
+
+    let placeholder_fk_rows = server.client.query(
+        "SELECT p.relname FROM pg_class p JOIN pg_constraint con ON con.confrelid = p.oid \
+         WHERE p.relname = 'future_target'",
+        &[],
+    ).await.unwrap();
+    assert!(!placeholder_fk_rows.is_empty(),
+        "FK confrelid must follow a table renamed onto a previously referenced placeholder");
+
+    server.client.execute("CREATE TABLE proto_renamed (id INTEGER PRIMARY KEY)", &[]).await.unwrap();
+    let before: String = server.client.query(
+        "SELECT CAST(oid AS TEXT) FROM pg_class WHERE relname = 'proto_renamed'", &[],
+    ).await.unwrap()[0].get(0);
+    server.client.execute("ALTER TABLE proto_renamed RENAME TO proto_renamed_2", &[]).await.unwrap();
+    let after: String = server.client.query(
+        "SELECT CAST(oid AS TEXT) FROM pg_class WHERE relname = 'proto_renamed_2'", &[],
+    ).await.unwrap()[0].get(0);
+    assert_eq!(before, after, "prepared DDL rename must keep the registered OID");
 
     let reg = server.client.query(
         "SELECT relname FROM pg_class WHERE oid = to_regclass('orders')",

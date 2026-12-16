@@ -148,6 +148,44 @@ fn parse_table_rename(query: &str) -> Option<(String, String)> {
     }
 }
 
+fn reconcile_relation_oid(conn: &Connection, from_oid: i64, to_oid: i64) -> rusqlite::Result<()> {
+    if from_oid == to_oid {
+        return Ok(());
+    }
+    let from = from_oid.to_string();
+    let to = to_oid.to_string();
+    for (table, sql) in [
+        ("pg_constraint", "UPDATE pg_constraint SET conrelid = ?1 WHERE conrelid = ?2"),
+        ("pg_constraint", "UPDATE pg_constraint SET confrelid = ?1 WHERE confrelid = ?2"),
+        ("pg_index", "UPDATE pg_index SET indrelid = ?1 WHERE indrelid = ?2"),
+        ("pg_attrdef", "UPDATE pg_attrdef SET adrelid = ?1 WHERE adrelid = ?2"),
+        ("pg_depend", "UPDATE OR REPLACE pg_depend SET refobjid = ?1 WHERE refobjid = ?2"),
+        ("pg_depend", "UPDATE OR REPLACE pg_depend SET objid = ?1 WHERE objid = ?2"),
+    ] {
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+            [table],
+            |row| row.get(0),
+        )?;
+        if exists {
+            conn.execute(sql, params![to, from])?;
+        }
+    }
+    let comments_exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '__pgsqlite_comments')",
+        [],
+        |row| row.get(0),
+    )?;
+    if comments_exists {
+        conn.execute(
+            "UPDATE OR REPLACE __pgsqlite_comments SET object_oid = ?1
+             WHERE object_oid = ?2 AND catalog_name = 'pg_class'",
+            params![to_oid, from_oid],
+        )?;
+    }
+    Ok(())
+}
+
 fn rename_relation(conn: &Connection, old: &str, new: &str) -> rusqlite::Result<()> {
     ensure_table(conn)?;
     let old_oid: Option<i64> = conn
@@ -159,8 +197,24 @@ fn rename_relation(conn: &Connection, old: &str, new: &str) -> rusqlite::Result<
         .optional()?;
     if let Some(oid) = old_oid {
         let canonical_new = canonical_relation_name(conn, new)?.unwrap_or_else(|| new.to_string());
+        let existing_new: Option<i64> = conn
+            .query_row(
+                "SELECT oid FROM __pgsqlite_relation_oids WHERE name = ?1 COLLATE NOCASE LIMIT 1",
+                [&canonical_new],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(existing_oid) = existing_new
+            && existing_oid != oid
+        {
+            reconcile_relation_oid(conn, existing_oid, oid)?;
+            conn.execute(
+                "DELETE FROM __pgsqlite_relation_oids WHERE oid = ?1",
+                [existing_oid],
+            )?;
+        }
         conn.execute(
-            "UPDATE OR REPLACE __pgsqlite_relation_oids SET name = ?1 WHERE oid = ?2",
+            "UPDATE __pgsqlite_relation_oids SET name = ?1 WHERE oid = ?2",
             params![canonical_new, oid],
         )?;
     }
@@ -193,6 +247,10 @@ fn is_ddl(query: &str) -> bool {
         first_keyword(query).as_deref(),
         Some("CREATE") | Some("ALTER") | Some("DROP")
     )
+}
+
+pub fn is_ddl_query(query: &str) -> bool {
+    is_ddl(query)
 }
 
 pub fn sync_after_ddl(conn: &Connection, query: &str) -> rusqlite::Result<()> {
