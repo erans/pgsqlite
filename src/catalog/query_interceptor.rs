@@ -2309,8 +2309,7 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
             ctes: HashSet::new(),
         };
         let _ = query.visit(&mut collector);
-        !collector.relations.is_empty()
-            && collector.relations.iter().all(|(relation, quoted)| {
+        collector.relations.iter().all(|(relation, quoted)| {
                 if collector.ctes.contains(relation) {
                     return true;
                 }

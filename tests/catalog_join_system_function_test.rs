@@ -219,6 +219,17 @@ async fn test_set_operation_join_returns_unsupported_error() {
 }
 
 #[tokio::test]
+async fn test_derived_relation_join_with_format_type_is_sqlite_routable() {
+    let server = setup().await;
+    let rows = server.client.query(
+        "SELECT format_type(25, -1) FROM (SELECT 1) a JOIN (SELECT 1) b ON true",
+        &[],
+    ).await.expect("derived-only join with format_type should execute in SQLite");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].get::<_, String>(0), "text");
+}
+
+#[tokio::test]
 async fn test_pg_type_join_with_handler_only_table_is_rejected() {
     let server = setup().await;
     let result = server.client.query(
