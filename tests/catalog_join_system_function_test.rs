@@ -205,6 +205,21 @@ async fn test_cte_only_join_without_outer_from_returns_unsupported_error() {
 }
 
 #[tokio::test]
+async fn test_nested_cte_shadow_does_not_hide_handler_only_relation() {
+    let server = setup().await;
+    let result = server.client.query(
+        "SELECT a.attname FROM pg_attribute a JOIN pg_tablespace t ON 1 = 0 \
+         WHERE EXISTS (WITH pg_tablespace AS (SELECT 1) SELECT 1)",
+        &[],
+    ).await;
+    let err = result.expect_err("nested CTE shadow must not make real pg_tablespace look backed");
+    assert!(
+        err.to_string().contains("unsupported catalog JOIN"),
+        "expected explicit unsupported error, got: {err}"
+    );
+}
+
+#[tokio::test]
 async fn test_set_operation_join_returns_unsupported_error() {
     let server = setup().await;
     let result = server.client.simple_query(

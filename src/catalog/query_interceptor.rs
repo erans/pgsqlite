@@ -2462,17 +2462,27 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
 
     fn query_relations_are_sqlite_backed(query: &Query) -> bool {
         struct Collector {
-            relations: Vec<(String, bool)>,
-            ctes: HashSet<String>,
+            relations: Vec<(String, bool, bool)>,
+            cte_scopes: Vec<HashSet<String>>,
         }
         impl Visitor for Collector {
             type Break = ();
             fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
-                if let Some(with) = &query.with {
-                    for cte in &with.cte_tables {
-                        self.ctes.insert(cte.alias.name.value.to_lowercase());
-                    }
-                }
+                let scope = query
+                    .with
+                    .as_ref()
+                    .map(|with| {
+                        with.cte_tables
+                            .iter()
+                            .map(|cte| cte.alias.name.value.to_lowercase())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                self.cte_scopes.push(scope);
+                ControlFlow::Continue(())
+            }
+            fn post_visit_query(&mut self, _query: &Query) -> ControlFlow<()> {
+                self.cte_scopes.pop();
                 ControlFlow::Continue(())
             }
             fn pre_visit_relation(&mut self, relation: &ObjectName) -> ControlFlow<()> {
@@ -2486,17 +2496,23 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
                     .filter_map(|part| part.as_ident().map(|ident| ident.value.to_lowercase()))
                     .collect::<Vec<_>>()
                     .join(".");
-                self.relations.push((key, quoted));
+                let is_cte = !key.contains('.')
+                    && self
+                        .cte_scopes
+                        .iter()
+                        .rev()
+                        .any(|scope| scope.contains(&key));
+                self.relations.push((key, quoted, is_cte));
                 ControlFlow::Continue(())
             }
         }
         let mut collector = Collector {
             relations: Vec::new(),
-            ctes: HashSet::new(),
+            cte_scopes: Vec::new(),
         };
         let _ = query.visit(&mut collector);
-        collector.relations.iter().all(|(relation, quoted)| {
-                if collector.ctes.contains(relation) {
+        collector.relations.iter().all(|(relation, quoted, is_cte)| {
+                if *is_cte {
                     return true;
                 }
                 if *quoted && relation.contains('.') {
