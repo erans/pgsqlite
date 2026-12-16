@@ -180,6 +180,41 @@ pub fn sync_after_ddl(conn: &Connection, query: &str) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Execute DDL and its registry synchronization in one savepoint so a failed
+/// registry update rolls back the DDL instead of leaving OIDs inconsistent.
+pub fn execute_with_registry_sync(
+    conn: &Connection,
+    original_query: &str,
+    processed_query: &str,
+) -> rusqlite::Result<usize> {
+    let upper = original_query.trim_start().to_ascii_uppercase();
+    let is_ddl = upper.starts_with("CREATE ")
+        || upper.starts_with("ALTER ")
+        || upper.starts_with("DROP ");
+    if !is_ddl {
+        return conn.execute(processed_query, []);
+    }
+
+    conn.execute_batch("SAVEPOINT __pgsqlite_ddl_registry")?;
+    let result = (|| {
+        let rows = conn.execute(processed_query, [])?;
+        sync_after_ddl(conn, original_query)?;
+        Ok(rows)
+    })();
+    match result {
+        Ok(rows) => {
+            conn.execute_batch("RELEASE __pgsqlite_ddl_registry")?;
+            Ok(rows)
+        }
+        Err(error) => {
+            let _ = conn.execute_batch(
+                "ROLLBACK TO __pgsqlite_ddl_registry; RELEASE __pgsqlite_ddl_registry",
+            );
+            Err(error)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

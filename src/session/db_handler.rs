@@ -1835,8 +1835,7 @@ impl DbHandler {
             {
                 return Ok(DbResponse { columns: vec![], rows: vec![], rows_affected });
             }
-            let rows_affected = conn.execute(&processed_query, [])?;
-            let _ = crate::catalog::oid_registry::sync_after_ddl(&conn, query);
+            let rows_affected = crate::catalog::oid_registry::execute_with_registry_sync(&conn, query, &processed_query)?;
 
             // Handle CREATE TABLE metadata storage and constraints
             if store_metadata && let Some(table_name) = extract_table_name_from_create(query) {
@@ -1963,8 +1962,7 @@ impl DbHandler {
                     {
                         return Ok(DbResponse { columns: vec![], rows: vec![], rows_affected });
                     }
-                    let rows_affected = conn.execute(&processed_query, [])?;
-                    let _ = crate::catalog::oid_registry::sync_after_ddl(conn, query);
+                    let rows_affected = crate::catalog::oid_registry::execute_with_registry_sync(&conn, query, &processed_query)?;
 
                     // Handle CREATE TABLE metadata storage
                     if store_metadata && let Some(table_name) = extract_table_name_from_create(query) {
@@ -2060,8 +2058,7 @@ impl DbHandler {
             {
                 return Ok(DbResponse { columns: vec![], rows: vec![], rows_affected });
             }
-            let rows_affected = conn.execute(&processed_query, [])?;
-            let _ = crate::catalog::oid_registry::sync_after_ddl(conn, query);
+            let rows_affected = crate::catalog::oid_registry::execute_with_registry_sync(&conn, query, &processed_query)?;
 
             // Handle CREATE TABLE metadata storage and constraints
             if store_metadata && let Some(table_name) = extract_table_name_from_create(query) {
