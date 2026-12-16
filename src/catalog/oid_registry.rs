@@ -167,15 +167,45 @@ fn rename_relation(conn: &Connection, old: &str, new: &str) -> rusqlite::Result<
     Ok(())
 }
 
-pub fn sync_after_ddl(conn: &Connection, query: &str) -> rusqlite::Result<()> {
-    let upper = query.trim_start().to_ascii_uppercase();
-    if upper.starts_with("ALTER ") {
-        if let Some((old, new)) = parse_table_rename(query) {
-            rename_relation(conn, &old, &new)?;
+fn first_keyword(query: &str) -> Option<String> {
+    let mut rest = query;
+    loop {
+        rest = rest.trim_start();
+        if let Some(after) = rest.strip_prefix("--") {
+            rest = after.split_once('\n').map_or("", |(_, tail)| tail);
+            continue;
         }
-        register_sqlite_relations(conn)?;
-    } else if upper.starts_with("CREATE ") || upper.starts_with("DROP ") {
-        register_sqlite_relations(conn)?;
+        if let Some(after) = rest.strip_prefix("/*") {
+            rest = after.split_once("*/").map_or("", |(_, tail)| tail);
+            continue;
+        }
+        break;
+    }
+    rest.split(|c: char| c.is_whitespace() || c == '(')
+        .next()
+        .filter(|token| !token.is_empty())
+        .map(str::to_ascii_uppercase)
+}
+
+fn is_ddl(query: &str) -> bool {
+    matches!(
+        first_keyword(query).as_deref(),
+        Some("CREATE") | Some("ALTER") | Some("DROP")
+    )
+}
+
+pub fn sync_after_ddl(conn: &Connection, query: &str) -> rusqlite::Result<()> {
+    match first_keyword(query).as_deref() {
+        Some("ALTER") => {
+            if let Some((old, new)) = parse_table_rename(query) {
+                rename_relation(conn, &old, &new)?;
+            }
+            register_sqlite_relations(conn)?;
+        }
+        Some("CREATE") | Some("DROP") => {
+            register_sqlite_relations(conn)?;
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -187,11 +217,7 @@ pub fn execute_with_registry_sync(
     original_query: &str,
     processed_query: &str,
 ) -> rusqlite::Result<usize> {
-    let upper = original_query.trim_start().to_ascii_uppercase();
-    let is_ddl = upper.starts_with("CREATE ")
-        || upper.starts_with("ALTER ")
-        || upper.starts_with("DROP ");
-    if !is_ddl {
+    if !is_ddl(original_query) {
         return conn.execute(processed_query, []);
     }
 
@@ -219,6 +245,14 @@ pub fn execute_with_registry_sync(
 mod tests {
     use super::*;
     use rusqlite::Connection;
+
+    #[test]
+    fn ddl_detection_accepts_non_space_whitespace() {
+        assert!(is_ddl("CREATE\tTABLE x (id INTEGER)"));
+        assert!(is_ddl("  -- comment\nALTER\nTABLE x RENAME TO y"));
+        assert!(is_ddl("/* lead */ DROP TABLE x"));
+        assert!(!is_ddl("SELECT 1"));
+    }
 
     #[test]
     fn collision_probes_to_next_free_oid() {
