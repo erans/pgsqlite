@@ -62,6 +62,8 @@ fn udt_name_for_base(base: &str) -> Option<&'static str> {
         "UUID" => Some("uuid"),
         "JSON" => Some("json"),
         "JSONB" => Some("jsonb"),
+        "BIT" => Some("bit"),
+        "BIT VARYING" | "VARBIT" => Some("varbit"),
         "MONEY" => Some("money"),
         "INTERVAL" => Some("interval"),
         "DATE" => Some("date"),
@@ -194,6 +196,22 @@ pub fn pg_column_info(pg_type: &str) -> PgColumnInfo {
         "UUID" => PgColumnInfo::plain("uuid", "uuid"),
         "JSON" => PgColumnInfo::plain("json", "json"),
         "JSONB" => PgColumnInfo::plain("jsonb", "jsonb"),
+        "BIT" => PgColumnInfo {
+            data_type: "bit".to_string(),
+            character_maximum_length: param(0),
+            character_octet_length: None,
+            numeric_precision: None,
+            numeric_scale: None,
+            udt_name: "bit".to_string(),
+        },
+        "BIT VARYING" | "VARBIT" => PgColumnInfo {
+            data_type: "bit varying".to_string(),
+            character_maximum_length: param(0),
+            character_octet_length: None,
+            numeric_precision: None,
+            numeric_scale: None,
+            udt_name: "varbit".to_string(),
+        },
         "MONEY" => PgColumnInfo::plain("money", "money"),
         "INTERVAL" => PgColumnInfo::plain("interval", "interval"),
 
@@ -293,6 +311,10 @@ mod tests {
         assert_eq!(pg_column_info("BIGINT").udt_name, "int8");
         assert_eq!(pg_column_info("BOOLEAN").udt_name, "bool");
         assert_eq!(pg_column_info("TIMESTAMPTZ").udt_name, "timestamptz");
+        assert_eq!(pg_column_info("BIT(8)").udt_name, "bit");
+        assert_eq!(pg_column_info("BIT VARYING(32)").udt_name, "varbit");
+        assert_eq!(pg_column_info("BIT(8)[]").udt_name, "_bit");
+        assert_eq!(pg_column_info("BIT VARYING(32)[]").udt_name, "_varbit");
     }
 
     #[test]
