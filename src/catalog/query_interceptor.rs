@@ -2477,50 +2477,6 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
                         return None;
                     }
                     
-                    // For SQLAlchemy table existence checks, we can handle this specially
-                    // The query pattern is checking if a table exists by joining pg_class and pg_namespace
-                    // and using pg_table_is_visible
-                    if query_str_lower.contains("pg_table_is_visible") && query_str_lower.contains("pg_class.relname") {
-                        // Extract the table name being checked
-                        let table_name_pattern = regex::Regex::new(r"relname\s*=\s*'([^']+)'").unwrap();
-                        if let Some(captures) = table_name_pattern.captures(&query_str)
-                            && let Some(table_name) = captures.get(1) {
-                                let table_name_str = table_name.as_str();
-                                debug!("Checking existence of table: {}", table_name_str);
-                                
-                                // Check if the table exists in SQLite
-                                let check_query = format!(
-                                    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = '{table_name_str}' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '__pgsqlite_%'"
-                                );
-                                
-                                match db.query(&check_query).await {
-                                    Ok(response) => {
-                                        // If we found the table, return a result with the table name
-                                        if !response.rows.is_empty() {
-                                            debug!("Table {} exists", table_name_str);
-                                            let db_response = DbResponse {
-                                                columns: vec!["relname".to_string()],
-                                                rows: vec![vec![Some(table_name_str.as_bytes().to_vec())]],
-                                                rows_affected: 1,
-                                            };
-                                            return Some(Ok(db_response));
-                                        } else {
-                                            debug!("Table {} does not exist", table_name_str);
-                                            let db_response = DbResponse {
-                                                columns: vec!["relname".to_string()],
-                                                rows: vec![],
-                                                rows_affected: 0,
-                                            };
-                                            return Some(Ok(db_response));
-                                        }
-                                    }
-                                    Err(_) => {
-                                        // Error checking table existence
-                                    }
-                                }
-                            }
-                    }
-                    
                     // The per-table handlers cannot evaluate multi-relation queries,
                     // CTEs, or system-function projections. Surface an explicit error
                     // instead of returning handler results that dropped the JOIN.
@@ -3672,12 +3628,18 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
         if let Some(session) = session {
             let session_id = session.id;
             let sql_owned = sql.to_string();
+            let db_for_query = db.clone();
             db.with_session_connection(&session_id, move |conn| {
-                let mut stmt = conn.prepare(&sql_owned)?;
+                let processed = crate::query::process_query(
+                    &sql_owned,
+                    conn,
+                    db_for_query.get_schema_cache(),
+                )?;
+                let mut stmt = conn.prepare(&processed)?;
                 let column_count = stmt.column_count();
                 let columns: Vec<String> = resolve_columns_with_legacy(
                     &stmt,
-                    &sql_owned,
+                    &processed,
                     &HashMap::new(),
                     &TranslationMetadata::new(),
                     false,

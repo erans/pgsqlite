@@ -162,6 +162,35 @@ async fn test_user_table_join_with_system_function_executes_in_sqlite() {
 }
 
 #[tokio::test]
+async fn test_translated_catalog_join_applies_casts_on_session_connection() {
+    let server = setup().await;
+    let rows = server.client.query(
+        "SELECT c.relname FROM pg_catalog.pg_class c \
+         JOIN pg_catalog.pg_constraint con ON c.oid::text = con.conrelid \
+         WHERE c.relname = 'customers'",
+        &[],
+    ).await.expect("translated routed catalog join should apply casts");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].get::<_, String>(0), "customers");
+}
+
+#[tokio::test]
+async fn test_pg_table_is_visible_join_predicate_is_not_discarded() {
+    let server = setup().await;
+    let result = server.client.query(
+        "SELECT pg_class.relname FROM pg_class JOIN pg_tablespace \
+         ON pg_table_is_visible(pg_class.oid) AND 1 = 0 \
+         WHERE pg_class.relname = 'customers'",
+        &[],
+    ).await;
+    let err = result.expect_err("false join over handler-only catalog must not return customers");
+    assert!(
+        err.to_string().contains("unsupported catalog JOIN"),
+        "expected explicit unsupported error, got: {err}"
+    );
+}
+
+#[tokio::test]
 async fn test_pg_extension_join_returns_explicit_unsupported_error() {
     let server = setup().await;
     let result = server.client.query(
