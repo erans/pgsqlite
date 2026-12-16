@@ -209,6 +209,39 @@ async fn test_information_schema_join_with_format_type_uses_sqlite() {
 }
 
 #[tokio::test]
+async fn test_pg_attrdef_comma_join_with_relname_is_not_shortcut() {
+    let server = setup().await;
+    let joined = server.client.query(
+        "SELECT a.attname, d.adnum, pg_get_expr(d.adbin, d.adrelid) \
+         FROM pg_attribute a, pg_attrdef d, pg_class c \
+         WHERE d.adrelid = a.attrelid AND d.adnum = a.attnum AND c.oid = a.attrelid \
+           AND c.relname = 'defaults_table' AND a.attname = 'val' AND d.adsrc LIKE '%x%'",
+        &[],
+    ).await.expect("comma join over pg_attrdef must reach SQLite");
+    assert_eq!(joined.len(), 1);
+    assert_eq!(joined[0].get::<_, String>(0), "val");
+    let _adnum: String = joined[0].get(1);
+    let _expr: Option<String> = joined[0].get(2);
+}
+
+#[tokio::test]
+async fn test_nested_join_system_function_in_cte_does_not_fall_through() {
+    let server = setup().await;
+    let result = server.client.simple_query(
+        "WITH nested AS ( \
+           SELECT a.attrelid FROM pg_attribute a JOIN pg_tablespace t \
+             ON to_regtype('integer') IS NOT NULL) \
+         SELECT a.attname FROM pg_attribute a \
+         WHERE EXISTS (SELECT 1 FROM nested n WHERE n.attrelid = a.attrelid)",
+    ).await;
+    let err = result.expect_err("nested unbacked join must not fall through to handler");
+    assert!(
+        err.to_string().contains("unsupported catalog JOIN"),
+        "expected explicit unsupported error, got: {err}"
+    );
+}
+
+#[tokio::test]
 async fn test_catalog_join_with_pg_table_is_visible_keeps_join_predicate() {
     let server = setup().await;
     let rows = server.client.query(

@@ -2016,13 +2016,27 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
         }
 
         // === PATCH v42: DBX 列默认值查询 (03_attrdef) 专属短路 ===
-        let has_join_keyword = lower_query
-            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-            .any(|token| token == "join");
+        let has_join = Parser::parse_sql(&PostgreSqlDialect {}, query)
+            .ok()
+            .and_then(|mut statements| {
+                if statements.len() == 1 {
+                    match statements.remove(0) {
+                        Statement::Query(q) => Some(Self::query_has_join_anywhere(&q)),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| {
+                lower_query
+                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .any(|token| token == "join")
+            });
         if lower_query.contains("pg_attrdef")
             && lower_query.contains("pg_get_expr")
             && lower_query.contains("relname")
-            && !has_join_keyword
+            && !has_join
             && !lower_query.contains("as column_name")
         {
             let tbl = Self::v42_extract_attrdef_table(query);
@@ -2305,7 +2319,9 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
                      !select.from.is_empty() && !select.from[0].joins.is_empty());
             // Check if this is a JOIN query involving catalog tables (including comma joins)
             if !select.from.is_empty()
-                && (select.from.len() > 1 || !select.from[0].joins.is_empty())
+                && (select.from.len() > 1
+                    || !select.from[0].joins.is_empty()
+                    || Self::query_has_join_anywhere(query))
             {
                 debug!("Detected as JOIN query");
                 debug!("HANDLE_CATALOG_QUERY: Detected as JOIN query");
@@ -3598,6 +3614,29 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
                 }
         }
         false
+    }
+
+    /// Check whether any query (including CTEs/subqueries) has a join or comma FROM.
+    pub fn query_has_join_anywhere(query: &sqlparser::ast::Query) -> bool {
+        struct JoinVisitor {
+            found: bool,
+        }
+        impl Visitor for JoinVisitor {
+            type Break = ();
+            fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+                if let SetExpr::Select(select) = &*query.body
+                    && (select.from.len() > 1
+                        || select.from.iter().any(|twj| !twj.joins.is_empty()))
+                {
+                    self.found = true;
+                    return ControlFlow::Break(());
+                }
+                ControlFlow::Continue(())
+            }
+        }
+        let mut visitor = JoinVisitor { found: false };
+        let _ = query.visit(&mut visitor);
+        visitor.found
     }
 
     /// Check every expression in the query, including JOIN constraints and nested queries.
