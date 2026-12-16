@@ -256,8 +256,9 @@ async fn add_table_attributes(
     debug!("Getting column info for table: {}", table_name);
     println!("PG_ATTRIBUTE DEBUG: Getting column info for table: {}", table_name);
 
+    let escaped_table = table_name.replace('\'', "''");
     // Get column information from PRAGMA
-    let col_info_query = format!("PRAGMA table_info({table_name})");
+    let col_info_query = format!("SELECT * FROM pragma_table_info('{escaped_table}')");
     println!("PG_ATTRIBUTE DEBUG: Running PRAGMA query: {}", col_info_query);
     let col_info = db.query(&col_info_query).await?;
     println!("PG_ATTRIBUTE DEBUG: PRAGMA query returned {} rows", col_info.rows.len());
@@ -266,7 +267,7 @@ async fn add_table_attributes(
     
     // Also check if we have type info in __pgsqlite_schema
     let schema_query = format!(
-        "SELECT column_name, pg_type FROM __pgsqlite_schema WHERE table_name = '{table_name}'"
+        "SELECT column_name, pg_type FROM __pgsqlite_schema WHERE table_name = '{escaped_table}'"
     );
     let schema_info = db.query(&schema_query).await.ok();
     
@@ -287,7 +288,6 @@ async fn add_table_attributes(
         if let Some(Some(col_name_bytes)) = col_row.get(1) {
             let col_name = String::from_utf8_lossy(col_name_bytes);
             if !type_map.contains_key(col_name.as_ref()) {
-                let escaped_table = table_name.replace('\'', "''");
                 let escaped_column = col_name.replace('\'', "''");
                 let type_query = format!(
                     "SELECT __pgsqlite_relation_column_type('{escaped_table}', '{escaped_column}')"

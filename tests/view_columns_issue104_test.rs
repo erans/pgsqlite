@@ -70,6 +70,17 @@ async fn setup_view_server() -> common::TestServer {
             .await?;
             db.execute("CREATE VIEW IF NOT EXISTS v_if_not_exists AS SELECT ts FROM base")
                 .await?;
+            db.execute(
+                "CREATE VIEW v_cte AS WITH c AS (SELECT ts, uid FROM base) SELECT ts FROM c",
+            )
+            .await?;
+            db.execute("CREATE VIEW v_derived AS SELECT x.ts FROM (SELECT ts FROM base) x")
+                .await?;
+            db.execute(
+                "CREATE VIEW v_using_select AS SELECT id FROM join_left JOIN join_right USING (id)",
+            )
+            .await?;
+            db.execute("CREATE VIEW \"my view\" AS SELECT ts FROM base").await?;
             Ok(())
         })
     })
@@ -332,6 +343,42 @@ async fn information_schema_columns_reports_view_columns_with_pg_types() {
         .expect("CREATE VIEW IF NOT EXISTS metadata should succeed");
     assert_eq!(if_not_exists.len(), 1);
     assert_eq!(if_not_exists[0].get::<_, String>(0), "timestamp with time zone");
+
+    for view_name in ["v_cte", "v_derived"] {
+        let rows = client
+            .query(
+                &format!(
+                    "SELECT data_type FROM information_schema.columns \
+                     WHERE table_name = '{view_name}' AND column_name = 'ts'"
+                ),
+                &[],
+            )
+            .await
+            .expect("CTE/derived view metadata should succeed");
+        assert_eq!(rows.len(), 1, "missing column for {view_name}");
+        assert_eq!(rows[0].get::<_, String>(0), "timestamp with time zone");
+    }
+
+    let using_select = client
+        .query(
+            "SELECT data_type FROM information_schema.columns \
+             WHERE table_name = 'v_using_select' AND column_name = 'id'",
+            &[],
+        )
+        .await
+        .expect("USING join unqualified column should resolve left type");
+    assert_eq!(using_select[0].get::<_, String>(0), "integer");
+
+    let quoted = client
+        .query(
+            "SELECT data_type FROM information_schema.columns \
+             WHERE table_name = 'my view' AND column_name = 'ts'",
+            &[],
+        )
+        .await
+        .expect("quoted view metadata should succeed");
+    assert_eq!(quoted.len(), 1);
+    assert_eq!(quoted[0].get::<_, String>(0), "timestamp with time zone");
 }
 
 #[tokio::test]
@@ -379,6 +426,19 @@ async fn pg_attribute_reports_view_columns() {
     let names: Vec<String> = direct.iter().map(|r| r.get::<_, String>(0)).collect();
     assert_eq!(names, vec!["id", "name", "amount", "ts", "uid", "payload", "active"]);
     assert_eq!(direct[3].get::<_, String>(1), "1184");
+
+    let quoted_view = client
+        .query(
+            "SELECT attname, CAST(atttypid AS TEXT) FROM pg_attribute \
+             WHERE attrelid = (SELECT oid FROM pg_class WHERE relname = 'my view') \
+             ORDER BY attnum",
+            &[],
+        )
+        .await
+        .expect("direct pg_attribute query for quoted view should succeed");
+    assert_eq!(quoted_view.len(), 1);
+    assert_eq!(quoted_view[0].get::<_, String>(0), "ts");
+    assert_eq!(quoted_view[0].get::<_, String>(1), "1184");
 }
 
 #[tokio::test]

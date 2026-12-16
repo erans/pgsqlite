@@ -1,11 +1,19 @@
 use rusqlite::{Connection, OptionalExtension};
 use sqlparser::ast::{
-    DataType, Expr, JoinConstraint, JoinOperator, ObjectName, ObjectNamePart, Select, SelectItem,
-    SelectItemQualifiedWildcardKind, Statement, TableFactor, TableWithJoins,
+    DataType, Expr, JoinConstraint, JoinOperator, ObjectName, ObjectNamePart, Query, Select,
+    SelectItem, SelectItemQualifiedWildcardKind, Statement, TableFactor, TableWithJoins, With,
 };
-use std::collections::HashSet;
 use sqlparser::dialect::{PostgreSqlDialect, SQLiteDialect};
 use sqlparser::parser::Parser;
+use std::collections::{HashMap, HashSet};
+
+type CteMap = HashMap<String, CteDef>;
+
+#[derive(Debug, Clone)]
+struct CteDef {
+    query: Box<Query>,
+    columns: Vec<String>,
+}
 
 /// Resolve the PostgreSQL type of a relation column. Tables use their
 /// `__pgsqlite_schema` declaration; views trace passthrough columns back
@@ -101,54 +109,120 @@ fn resolve_view_column(
         return None;
     };
     let select = query.body.as_select()?;
-    let sources = collect_sources(select);
+    let ctes = merged_ctes(&CteMap::new(), query.with.as_ref());
+    let sources = collect_sources(select, &ctes);
     let explicit_ordinal = columns
         .iter()
         .position(|column| column.name.value.eq_ignore_ascii_case(target_column));
     let target_ordinal = explicit_ordinal.unwrap_or(view_ordinal);
 
-    if let Some(projection_column) = expanded_projection_columns(connection, select, &sources)
-        .into_iter()
-        .nth(target_ordinal)
+    if let Some(projection_column) =
+        expanded_projection_columns(connection, select, &sources, &ctes, depth)
+            .into_iter()
+            .nth(target_ordinal)
     {
-        return Some(match projection_column {
-            ProjectionColumn::Expr(expr) => resolve_expr(connection, expr, &sources, depth)
+        return Some(
+            resolve_projection_column(connection, &projection_column, &sources, &ctes, depth)
                 .unwrap_or_else(|| "text".to_string()),
-            ProjectionColumn::RelationColumn { relation, column } => {
-                resolve_relation_column(connection, &relation, &column, depth)
-                    .unwrap_or_else(|| "text".to_string())
-            }
-        });
+        );
     }
 
-    resolve_select_column(connection, select, target_column, depth)
+    resolve_select_column(
+        connection,
+        select,
+        &sources,
+        &ctes,
+        target_column,
+        depth,
+    )
+    .or_else(|| Some("text".to_string()))
+}
+
+fn resolve_query_column(
+    connection: &Connection,
+    query: &Query,
+    source: &Source,
+    target_column: &str,
+    ctes: &CteMap,
+    depth: usize,
+) -> Option<String> {
+    if depth > 8 {
+        return None;
+    }
+    if let Some(index) = source
+        .column_aliases
+        .iter()
+        .position(|name| name.eq_ignore_ascii_case(target_column))
+    {
+        return resolve_query_ordinal(connection, query, index, ctes, depth + 1);
+    }
+    let select = query.body.as_select()?;
+    let merged = merged_ctes(ctes, query.with.as_ref());
+    let sources = collect_sources(select, &merged);
+    resolve_select_column(connection, select, &sources, &merged, target_column, depth + 1)
+}
+
+fn resolve_query_ordinal(
+    connection: &Connection,
+    query: &Query,
+    ordinal: usize,
+    ctes: &CteMap,
+    depth: usize,
+) -> Option<String> {
+    if depth > 8 {
+        return None;
+    }
+    let select = query.body.as_select()?;
+    let merged = merged_ctes(ctes, query.with.as_ref());
+    let sources = collect_sources(select, &merged);
+    let projection_column =
+        expanded_projection_columns(connection, select, &sources, &merged, depth + 1)
+            .into_iter()
+            .nth(ordinal)?;
+    resolve_projection_column(connection, &projection_column, &sources, &merged, depth + 1)
+}
+
+fn resolve_projection_column(
+    connection: &Connection,
+    projection_column: &ProjectionColumn<'_>,
+    sources: &[Source],
+    ctes: &CteMap,
+    depth: usize,
+) -> Option<String> {
+    match projection_column {
+        ProjectionColumn::Expr(expr) => resolve_expr(connection, expr, sources, ctes, depth),
+        ProjectionColumn::SourceColumn { source, column } => {
+            resolve_source_column(connection, source, column, ctes, depth)
+        }
+    }
 }
 
 enum ProjectionColumn<'a> {
     Expr(&'a Expr),
-    RelationColumn { relation: String, column: String },
+    SourceColumn { source: Source, column: String },
 }
 
 fn expanded_projection_columns<'a>(
     connection: &Connection,
     select: &'a Select,
     sources: &[Source],
+    ctes: &CteMap,
+    depth: usize,
 ) -> Vec<ProjectionColumn<'a>> {
     let mut columns = Vec::new();
     for item in &select.projection {
         match item {
-            SelectItem::UnnamedExpr(expr)
-            | SelectItem::ExprWithAlias { expr, .. } => {
+            SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => {
                 columns.push(ProjectionColumn::Expr(expr));
             }
             SelectItem::Wildcard(_) => {
                 let mut seen = HashSet::new();
-                for entry in collect_wildcard_sources(select) {
-                    for column in relation_columns(connection, &entry.source.relation) {
+                for source in sources {
+                    for column in source_output_columns(connection, source, ctes, depth) {
                         let lower = column.to_lowercase();
-                        let duplicate = matches!(entry.suppress, Suppress::Natural)
+                        let duplicate = matches!(source.suppress, Suppress::Natural)
                             && seen.contains(&lower);
-                        let suppressed = match &entry.suppress {
+                        let suppressed = match &source.suppress {
                             Suppress::Using(names) => names.contains(&lower),
                             _ => false,
                         };
@@ -156,8 +230,8 @@ fn expanded_projection_columns<'a>(
                         if duplicate || suppressed {
                             continue;
                         }
-                        columns.push(ProjectionColumn::RelationColumn {
-                            relation: entry.source.relation.clone(),
+                        columns.push(ProjectionColumn::SourceColumn {
+                            source: source.clone(),
                             column,
                         });
                     }
@@ -170,9 +244,9 @@ fn expanded_projection_columns<'a>(
                         .iter()
                         .find(|source| source.qualifier.eq_ignore_ascii_case(&qualifier))
                 {
-                    for column in relation_columns(connection, &source.relation) {
-                        columns.push(ProjectionColumn::RelationColumn {
-                            relation: source.relation.clone(),
+                    for column in source_output_columns(connection, source, ctes, depth) {
+                        columns.push(ProjectionColumn::SourceColumn {
+                            source: source.clone(),
                             column,
                         });
                     }
@@ -183,10 +257,143 @@ fn expanded_projection_columns<'a>(
     columns
 }
 
+fn query_output_columns(
+    connection: &Connection,
+    query: &Query,
+    ctes: &CteMap,
+    depth: usize,
+) -> Vec<String> {
+    if depth > 8 {
+        return Vec::new();
+    }
+    let Some(select) = query.body.as_select() else {
+        return Vec::new();
+    };
+    let merged = merged_ctes(ctes, query.with.as_ref());
+    let sources = collect_sources(select, &merged);
+    let mut names = Vec::new();
+    for item in &select.projection {
+        match item {
+            SelectItem::ExprWithAlias { alias, .. } => names.push(alias.value.clone()),
+            SelectItem::UnnamedExpr(expr) => {
+                names.push(expr_output_name(expr).unwrap_or_default());
+            }
+            SelectItem::Wildcard(_) => {
+                let mut seen = HashSet::new();
+                for source in &sources {
+                    for column in source_output_columns(connection, source, &merged, depth) {
+                        let lower = column.to_lowercase();
+                        let duplicate = matches!(source.suppress, Suppress::Natural)
+                            && seen.contains(&lower);
+                        let suppressed = match &source.suppress {
+                            Suppress::Using(names) => names.contains(&lower),
+                            _ => false,
+                        };
+                        seen.insert(lower);
+                        if duplicate || suppressed {
+                            continue;
+                        }
+                        names.push(column);
+                    }
+                }
+            }
+            SelectItem::QualifiedWildcard(kind, _) => {
+                if let SelectItemQualifiedWildcardKind::ObjectName(name) = kind
+                    && let Some(qualifier) = object_name_last_part(name)
+                    && let Some(source) = sources
+                        .iter()
+                        .find(|source| source.qualifier.eq_ignore_ascii_case(&qualifier))
+                {
+                    names.extend(source_output_columns(connection, source, &merged, depth));
+                }
+            }
+        }
+    }
+    names
+}
+
+fn source_output_columns(
+    connection: &Connection,
+    source: &Source,
+    ctes: &CteMap,
+    depth: usize,
+) -> Vec<String> {
+    if !source.column_aliases.is_empty() {
+        return source.column_aliases.clone();
+    }
+    match &source.origin {
+        SourceOrigin::Relation(relation) => relation_columns(connection, relation),
+        SourceOrigin::Query(query) => query_output_columns(connection, query, ctes, depth),
+    }
+}
+
+fn source_has_column(
+    connection: &Connection,
+    source: &Source,
+    column: &str,
+    ctes: &CteMap,
+    depth: usize,
+) -> bool {
+    match &source.origin {
+        SourceOrigin::Relation(relation) => relation_column_exists(connection, relation, column),
+        SourceOrigin::Query(_) => source_output_columns(connection, source, ctes, depth)
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(column)),
+    }
+}
+
+fn resolve_source_column(
+    connection: &Connection,
+    source: &Source,
+    column: &str,
+    ctes: &CteMap,
+    depth: usize,
+) -> Option<String> {
+    match &source.origin {
+        SourceOrigin::Relation(relation) => {
+            resolve_relation_column(connection, relation, column, depth)
+        }
+        SourceOrigin::Query(query) => {
+            resolve_query_column(connection, query, source, column, ctes, depth)
+        }
+    }
+}
+
+fn merged_ctes(base: &CteMap, with: Option<&With>) -> CteMap {
+    let mut merged = base.clone();
+    if let Some(with) = with {
+        for cte in &with.cte_tables {
+            let name = cte.alias.name.value.to_lowercase();
+            let columns = cte
+                .alias
+                .columns
+                .iter()
+                .map(|column| column.name.value.clone())
+                .collect();
+            merged.insert(
+                name,
+                CteDef {
+                    query: cte.query.clone(),
+                    columns,
+                },
+            );
+        }
+    }
+    merged
+}
+
+#[derive(Debug, Clone)]
+enum SourceOrigin {
+    Relation(String),
+    Query(Box<Query>),
+}
+
 #[derive(Debug, Clone)]
 struct Source {
     qualifier: String,
-    relation: String,
+    origin: SourceOrigin,
+    column_aliases: Vec<String>,
+    suppress: Suppress,
 }
 
 #[derive(Debug, Clone)]
@@ -196,20 +403,15 @@ enum Suppress {
     Natural,
 }
 
-#[derive(Debug, Clone)]
-struct WildcardSource {
-    source: Source,
-    suppress: Suppress,
-}
-
-fn collect_wildcard_sources(select: &Select) -> Vec<WildcardSource> {
+fn collect_sources(select: &Select, ctes: &CteMap) -> Vec<Source> {
     let mut sources = Vec::new();
     for table in &select.from {
-        collect_wildcard_table(&table.relation, Suppress::None, &mut sources);
+        collect_table_factor(&table.relation, Suppress::None, ctes, &mut sources);
         for join in &table.joins {
-            collect_wildcard_table(
+            collect_table_factor(
                 &join.relation,
                 suppress_for_join(&join.join_operator),
+                ctes,
                 &mut sources,
             );
         }
@@ -217,10 +419,11 @@ fn collect_wildcard_sources(select: &Select) -> Vec<WildcardSource> {
     sources
 }
 
-fn collect_wildcard_table(
+fn collect_table_factor(
     factor: &TableFactor,
     suppress: Suppress,
-    sources: &mut Vec<WildcardSource>,
+    ctes: &CteMap,
+    sources: &mut Vec<Source>,
 ) {
     match factor {
         TableFactor::Table { name, alias, .. } => {
@@ -229,23 +432,79 @@ fn collect_wildcard_table(
                     .as_ref()
                     .map(|alias| alias.name.value.clone())
                     .unwrap_or_else(|| relation.clone());
-                sources.push(WildcardSource {
-                    source: Source { qualifier, relation },
-                    suppress,
-                });
+                if let Some(cte) = ctes.get(&relation.to_lowercase()) {
+                    let column_aliases = if let Some(alias) = alias
+                        && !alias.columns.is_empty()
+                    {
+                        alias
+                            .columns
+                            .iter()
+                            .map(|column| column.name.value.clone())
+                            .collect()
+                    } else {
+                        cte.columns.clone()
+                    };
+                    sources.push(Source {
+                        qualifier,
+                        origin: SourceOrigin::Query(cte.query.clone()),
+                        column_aliases,
+                        suppress,
+                    });
+                } else {
+                    sources.push(Source {
+                        qualifier,
+                        origin: SourceOrigin::Relation(relation),
+                        column_aliases: Vec::new(),
+                        suppress,
+                    });
+                }
             }
+        }
+        TableFactor::Derived {
+            subquery, alias, ..
+        } => {
+            let qualifier = alias
+                .as_ref()
+                .map(|alias| alias.name.value.clone())
+                .unwrap_or_default();
+            let column_aliases = alias
+                .as_ref()
+                .map(|alias| {
+                    alias
+                        .columns
+                        .iter()
+                        .map(|column| column.name.value.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            sources.push(Source {
+                qualifier,
+                origin: SourceOrigin::Query(subquery.clone()),
+                column_aliases,
+                suppress,
+            });
         }
         TableFactor::NestedJoin { table_with_joins, .. } => {
-            collect_wildcard_table(&table_with_joins.relation, suppress, sources);
-            for join in &table_with_joins.joins {
-                collect_wildcard_table(
-                    &join.relation,
-                    suppress_for_join(&join.join_operator),
-                    sources,
-                );
-            }
+            collect_table_with_joins(table_with_joins, suppress, ctes, sources);
         }
         _ => {}
+    }
+}
+
+fn collect_table_with_joins(
+    table: &TableWithJoins,
+    suppress: Suppress,
+    ctes: &CteMap,
+    sources: &mut Vec<Source>,
+) {
+    collect_table_factor(&table.relation, suppress, ctes, sources);
+    for join in &table.joins {
+        collect_table_factor(
+            &join.relation,
+            suppress_for_join(&join.join_operator),
+            ctes,
+            sources,
+        );
     }
 }
 
@@ -283,26 +542,34 @@ fn suppress_for_join(operator: &JoinOperator) -> Suppress {
 fn resolve_select_column(
     connection: &Connection,
     select: &Select,
+    sources: &[Source],
+    ctes: &CteMap,
     target_column: &str,
     depth: usize,
 ) -> Option<String> {
-    let sources = collect_sources(select);
-
     for item in &select.projection {
         match item {
             SelectItem::ExprWithAlias { expr, alias } => {
                 if alias.value.eq_ignore_ascii_case(target_column) {
-                    return Some(resolve_expr(connection, expr, &sources, depth).unwrap_or_else(|| "text".to_string()));
+                    return Some(
+                        resolve_expr(connection, expr, sources, ctes, depth)
+                            .unwrap_or_else(|| "text".to_string()),
+                    );
                 }
             }
             SelectItem::UnnamedExpr(expr) => {
-                if expr_output_name(expr).is_some_and(|name| name.eq_ignore_ascii_case(target_column)) {
-                    return Some(resolve_expr(connection, expr, &sources, depth).unwrap_or_else(|| "text".to_string()));
+                if expr_output_name(expr)
+                    .is_some_and(|name| name.eq_ignore_ascii_case(target_column))
+                {
+                    return Some(
+                        resolve_expr(connection, expr, sources, ctes, depth)
+                            .unwrap_or_else(|| "text".to_string()),
+                    );
                 }
             }
             SelectItem::Wildcard(_) => {
                 if let Some(resolved) =
-                    resolve_among_sources(connection, &sources, None, target_column, depth)
+                    resolve_among_sources(connection, sources, ctes, None, target_column, depth)
                 {
                     return Some(resolved);
                 }
@@ -312,7 +579,8 @@ fn resolve_select_column(
                     && let Some(qualifier) = object_name_last_part(name)
                     && let Some(resolved) = resolve_among_sources(
                         connection,
-                        &sources,
+                        sources,
+                        ctes,
                         Some(&qualifier),
                         target_column,
                         depth,
@@ -323,7 +591,6 @@ fn resolve_select_column(
             }
         }
     }
-
     None
 }
 
@@ -331,19 +598,27 @@ fn resolve_expr(
     connection: &Connection,
     expr: &Expr,
     sources: &[Source],
+    ctes: &CteMap,
     depth: usize,
 ) -> Option<String> {
     match expr {
         Expr::Identifier(ident) => {
-            resolve_among_sources(connection, sources, None, &ident.value, depth)
+            resolve_among_sources(connection, sources, ctes, None, &ident.value, depth)
         }
         Expr::CompoundIdentifier(parts) if !parts.is_empty() => {
             let column = &parts[parts.len() - 1].value;
             let qualifier = (parts.len() >= 2).then(|| parts[parts.len() - 2].value.clone());
-            resolve_among_sources(connection, sources, qualifier.as_deref(), column, depth)
+            resolve_among_sources(
+                connection,
+                sources,
+                ctes,
+                qualifier.as_deref(),
+                column,
+                depth,
+            )
         }
         Expr::Cast { data_type, .. } => Some(cast_data_type(data_type)),
-        Expr::Nested(inner) => resolve_expr(connection, inner, sources, depth),
+        Expr::Nested(inner) => resolve_expr(connection, inner, sources, ctes, depth),
         _ => None,
     }
 }
@@ -351,6 +626,7 @@ fn resolve_expr(
 fn resolve_among_sources(
     connection: &Connection,
     sources: &[Source],
+    ctes: &CteMap,
     qualifier: Option<&str>,
     column: &str,
     depth: usize,
@@ -359,14 +635,35 @@ fn resolve_among_sources(
         let source = sources
             .iter()
             .find(|source| source.qualifier.eq_ignore_ascii_case(qualifier))?;
-        return resolve_relation_column(connection, &source.relation, column, depth);
+        return resolve_source_column(connection, source, column, ctes, depth);
     }
 
-    let mut matches = sources
+    let lower = column.to_lowercase();
+    let mut seen_column = false;
+    let mut matches = Vec::new();
+    for source in sources {
+        if !source_has_column(connection, source, column, ctes, depth) {
+            continue;
+        }
+        let suppressed = match &source.suppress {
+            Suppress::Using(names) => names.iter().any(|name| name.eq_ignore_ascii_case(&lower)),
+            Suppress::Natural => seen_column,
+            Suppress::None => false,
+        };
+        seen_column = true;
+        if suppressed {
+            continue;
+        }
+        if let Some(value) = resolve_source_column(connection, source, column, ctes, depth) {
+            matches.push(value);
+        }
+    }
+
+    let first = matches.first()?.clone();
+    if matches
         .iter()
-        .filter_map(|source| resolve_relation_column(connection, &source.relation, column, depth));
-    let first = matches.next()?;
-    if matches.any(|value| !value.eq_ignore_ascii_case(&first)) {
+        .any(|value| !value.eq_ignore_ascii_case(&first))
+    {
         return None;
     }
     Some(first)
@@ -386,42 +683,6 @@ fn expr_output_name(expr: &Expr) -> Option<String> {
         Expr::Identifier(ident) => Some(ident.value.clone()),
         Expr::CompoundIdentifier(parts) => parts.last().map(|part| part.value.clone()),
         _ => None,
-    }
-}
-
-fn collect_sources(select: &Select) -> Vec<Source> {
-    let mut sources = Vec::new();
-    for table in &select.from {
-        collect_table_factor(&table.relation, &mut sources);
-        for join in &table.joins {
-            collect_table_factor(&join.relation, &mut sources);
-        }
-    }
-    sources
-}
-
-fn collect_table_factor(factor: &TableFactor, sources: &mut Vec<Source>) {
-    match factor {
-        TableFactor::Table { name, alias, .. } => {
-            if let Some(relation) = object_name_last_part(name) {
-                let qualifier = alias
-                    .as_ref()
-                    .map(|alias| alias.name.value.clone())
-                    .unwrap_or_else(|| relation.clone());
-                sources.push(Source { qualifier, relation });
-            }
-        }
-        TableFactor::NestedJoin { table_with_joins, .. } => {
-            collect_table_with_joins(table_with_joins, sources);
-        }
-        _ => {}
-    }
-}
-
-fn collect_table_with_joins(table: &TableWithJoins, sources: &mut Vec<Source>) {
-    collect_table_factor(&table.relation, sources);
-    for join in &table.joins {
-        collect_table_factor(&join.relation, sources);
     }
 }
 
