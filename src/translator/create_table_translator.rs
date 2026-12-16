@@ -870,8 +870,17 @@ impl CreateTableTranslator {
             // 2. INSERT translator converts PostgreSQL syntax to JSON format
             // 3. The conversion happens after constraint validation
             // 4. Array parsing provides sufficient validation
-            
-            (sqlite_type, pg_type.clone())
+
+            let array_pg_type = if pg_type.trim_end().ends_with(']') {
+                pg_type.clone()
+            } else {
+                format!(
+                    "{}{}",
+                    pg_type.trim_end(),
+                    "[]".repeat(dimensions.max(1) as usize)
+                )
+            };
+            (sqlite_type, array_pg_type)
         } else if let Some(conn) = conn {
             // Check if the type is an ENUM
             match EnumMetadata::get_enum_type(conn, &pg_type.to_lowercase()) {
