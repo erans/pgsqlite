@@ -3750,15 +3750,19 @@ fn migrate_v32_comment_oids(conn: &rusqlite::Connection) -> anyhow::Result<()> {
         exact_to_new.remove(&old_oid);
     }
 
-    let rows: Vec<(i64, i64)> = {
+    let rows: Vec<(i64, i64, Option<String>)> = {
         let mut stmt = conn.prepare(
-            "SELECT object_oid, subobject_id FROM __pgsqlite_comments WHERE catalog_name = 'pg_class'",
+            "SELECT object_oid, subobject_id, comment_text FROM __pgsqlite_comments WHERE catalog_name = 'pg_class'",
         )?;
-        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
             .collect::<std::result::Result<Vec<_>, rusqlite::Error>>()?
     };
+    // Remove all pg_class rows before reinserting remapped keys. Otherwise a
+    // replacement for relation A can delete relation B's not-yet-processed row.
+    conn.execute("DELETE FROM __pgsqlite_comments WHERE catalog_name = 'pg_class'", [])?;
+
     let mut case_resolution: HashMap<i64, Option<i64>> = HashMap::new();
-    for (old_oid, subobject_id) in rows {
+    for (old_oid, subobject_id, comment_text) in rows {
         let new_oid = if let Some(&new_oid) = exact_to_new.get(&old_oid) {
             Some(new_oid)
         } else {
@@ -3783,23 +3787,22 @@ fn migrate_v32_comment_oids(conn: &rusqlite::Connection) -> anyhow::Result<()> {
                 }
             })
         };
-        match new_oid {
-            Some(new_oid) if new_oid != old_oid => {
-                conn.execute(
-                    "UPDATE OR REPLACE __pgsqlite_comments SET object_oid = ?1
-                     WHERE object_oid = ?2 AND catalog_name = 'pg_class' AND subobject_id = ?3",
-                    rusqlite::params![new_oid, old_oid, subobject_id],
-                )?;
-            }
-            Some(_) => {}
+        let final_oid = match new_oid {
+            Some(new_oid) => new_oid,
             None => {
                 tracing::warn!(
-                    "v32: could not resolve legacy pg_class comment OID {} (subobject {}); leaving it unchanged",
+                    "v32: could not resolve legacy pg_class comment OID {} (subobject {}); keeping it unchanged",
                     old_oid,
                     subobject_id
                 );
+                old_oid
             }
-        }
+        };
+        conn.execute(
+            "INSERT OR REPLACE INTO __pgsqlite_comments (object_oid, catalog_name, subobject_id, comment_text)
+             VALUES (?1, 'pg_class', ?2, ?3)",
+            rusqlite::params![final_oid, subobject_id, comment_text],
+        )?;
     }
 
     Ok(())

@@ -181,10 +181,11 @@ fn first_keyword(query: &str) -> Option<String> {
         }
         break;
     }
-    rest.split(|c: char| c.is_whitespace() || c == '(')
-        .next()
-        .filter(|token| !token.is_empty())
-        .map(str::to_ascii_uppercase)
+    let keyword: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphabetic())
+        .collect();
+    (!keyword.is_empty()).then(|| keyword.to_ascii_uppercase())
 }
 
 fn is_ddl(query: &str) -> bool {
@@ -251,6 +252,8 @@ mod tests {
         assert!(is_ddl("CREATE\tTABLE x (id INTEGER)"));
         assert!(is_ddl("  -- comment\nALTER\nTABLE x RENAME TO y"));
         assert!(is_ddl("/* lead */ DROP TABLE x"));
+        assert!(is_ddl("ALTER/*x*/TABLE x RENAME TO y"));
+        assert!(is_ddl("CREATE--x\nTABLE x (id INTEGER)"));
         assert!(!is_ddl("SELECT 1"));
     }
 
