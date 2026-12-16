@@ -101,6 +101,34 @@ fn catalog_references(lower_query: &str) -> (bool, bool) {
     (has_catalog_tables, has_system_functions)
 }
 
+const ISCHEMA_SQLITE_RESOLVABLE: &[&str] = &[
+    // v14
+    "tables",
+    "columns",
+    "schemata",
+    "key_column_usage",
+    "table_constraints",
+    "referential_constraints",
+    // v33
+    "applicable_roles",
+    "character_sets",
+    "collations",
+    "column_privileges",
+    "column_udt_usage",
+    "constraint_column_usage",
+    "domain_constraints",
+    "domains",
+    "element_types",
+    "enabled_roles",
+    "information_schema_catalog_name",
+    "parameters",
+    "role_table_grants",
+    "sequences",
+    "table_privileges",
+    "view_column_usage",
+    "view_table_usage",
+];
+
 /// Intercepts and handles queries to pg_catalog tables
 pub struct CatalogInterceptor;
 
@@ -1647,33 +1675,6 @@ impl CatalogInterceptor {
         // views, check_constraints, triggers, ...) exist only as Rust handlers
         // and must stay on the handler path — delegating them would raise
         // `no such table` and abort the whole GUI metadata transaction.
-        const ISCHEMA_SQLITE_RESOLVABLE: &[&str] = &[
-            // v14
-            "tables",
-            "columns",
-            "schemata",
-            "key_column_usage",
-            "table_constraints",
-            "referential_constraints",
-            // v33
-            "applicable_roles",
-            "character_sets",
-            "collations",
-            "column_privileges",
-            "column_udt_usage",
-            "constraint_column_usage",
-            "domain_constraints",
-            "domains",
-            "element_types",
-            "enabled_roles",
-            "information_schema_catalog_name",
-            "parameters",
-            "role_table_grants",
-            "sequences",
-            "table_privileges",
-            "view_column_usage",
-            "view_table_usage",
-        ];
 
         fn factor_ok(factor: &TableFactor) -> bool {
             match factor {
@@ -2204,7 +2205,17 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
             "pg_stat_activity", "pg_stat_all_indexes", "pg_stat_all_tables",
             "pg_stat_database", "pg_stat_user_indexes", "pg_stat_user_tables",
         ];
-        SQLITE_BACKED.iter().any(|relation| lower.contains(relation))
+        if SQLITE_BACKED.iter().any(|relation| lower.contains(relation)) {
+            return true;
+        }
+        let info_schema = lower
+            .strip_prefix("information_schema_")
+            .or_else(|| lower.strip_prefix("information_schema."));
+        info_schema.is_some_and(|object| {
+            ISCHEMA_SQLITE_RESOLVABLE
+                .iter()
+                .any(|allowed| object == *allowed)
+        })
     }
 
     fn query_relations_are_sqlite_backed(query: &Query) -> bool {
@@ -2364,7 +2375,7 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
 
                 // Check if the query contains system functions that need special handling
                 let query_str = query.to_string();
-                let query_str_lower = query_str.to_lowercase();
+                let query_str_lower = mask_string_literals(&query_str).to_lowercase();
                 let contains_system_functions = Self::query_contains_system_functions(query)
                     || query_str_lower.contains("pg_table_is_visible")
                     || query_str_lower.contains("pg_get_constraintdef")

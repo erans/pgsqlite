@@ -8,6 +8,7 @@ async fn setup() -> common::TestServer {
             db.execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INTEGER)").await?;
             db.execute("CREATE TABLE empty_table (id INTEGER)").await?;
             db.execute("CREATE TABLE defaults_table (id INTEGER PRIMARY KEY, val TEXT DEFAULT 'x')").await?;
+            db.execute("CREATE TABLE format_type (id INTEGER)").await?;
             Ok(())
         })
     }).await
@@ -106,6 +107,35 @@ async fn test_cte_over_handler_only_catalog_does_not_delegate_to_sqlite() {
         err.to_string().contains("unsupported catalog JOIN"),
         "expected explicit unsupported error, got: {err}"
     );
+}
+
+#[tokio::test]
+async fn test_literal_named_like_system_function_is_not_treated_as_function() {
+    let server = setup().await;
+    let result = server.client.query(
+        "SELECT c.relname FROM pg_class c JOIN pg_tablespace t ON 1 = 1 \
+         WHERE c.relname = 'format_type'",
+        &[],
+    ).await;
+    if let Err(err) = result {
+        assert!(
+            !err.to_string().contains("unsupported catalog JOIN with system function"),
+            "string literal must not trigger system-function routing: {err}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_information_schema_join_with_format_type_uses_sqlite() {
+    let server = setup().await;
+    let result = server.client.query(
+        "SELECT c.table_name, format_type(a.atttypid, -1) \
+         FROM information_schema.columns c \
+         JOIN pg_attribute a ON a.attrelid = to_regclass(c.table_name) AND a.attname = c.column_name \
+         WHERE c.table_name = 'customers' ORDER BY c.ordinal_position",
+        &[],
+    ).await;
+    assert!(result.is_ok(), "information_schema + pg_attribute SQLite join should succeed: {:?}", result.err());
 }
 
 #[tokio::test]
