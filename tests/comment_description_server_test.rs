@@ -91,4 +91,37 @@ async fn test_obj_and_col_description_use_canonical_comment_oids() {
         funcs[0].get::<_, Option<String>>(1).as_deref(),
         Some("length function comment")
     );
+
+    server.client
+        .execute("COMMENT ON FUNCTION LENGTH(text) IS 'uppercase function comment'", &[])
+        .await
+        .unwrap();
+    let upper = server.client.query(
+        "SELECT obj_description(p.oid, 'pg_proc') FROM pg_proc p WHERE p.proname = 'length'",
+        &[],
+    ).await.unwrap();
+    assert_eq!(
+        upper[0].get::<_, Option<String>>(0).as_deref(),
+        Some("uppercase function comment")
+    );
+
+    server.client.simple_query("COMMENT ON TABLE users IS 'first; second'").await.unwrap();
+    let with_semicolon = server.client.query(
+        "SELECT obj_description(c.oid, 'pg_class') FROM pg_class c WHERE c.relname = 'users'",
+        &[],
+    ).await.unwrap();
+    assert_eq!(
+        with_semicolon[0].get::<_, Option<String>>(0).as_deref(),
+        Some("first; second")
+    );
+
+    server.client.execute("COMMENT ON TABLE users IS 'date(foo)'", &[]).await.unwrap();
+    let date_literal = server.client.query(
+        "SELECT obj_description(c.oid, 'pg_class') FROM pg_class c WHERE c.relname = 'users'",
+        &[],
+    ).await.unwrap();
+    assert_eq!(
+        date_literal[0].get::<_, Option<String>>(0).as_deref(),
+        Some("date(foo)")
+    );
 }

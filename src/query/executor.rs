@@ -195,6 +195,14 @@ impl QueryExecutor {
             return Ok(());
         }
         
+        if crate::ddl::CommentDdlHandler::is_comment_ddl(query_to_execute) {
+            let _ = db.execute_with_session(query_to_execute, &session.id).await?;
+            framed.send(BackendMessage::CommandComplete {
+                tag: "COMMENT".to_string(),
+            }).await.map_err(PgSqliteError::Io)?;
+            return Ok(());
+        }
+
         // debug!("Executing query: {}", query_to_execute);
         
         // Check for Python-style parameters and provide helpful error

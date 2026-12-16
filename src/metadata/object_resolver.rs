@@ -28,7 +28,7 @@ impl ObjectResolver {
         use std::collections::hash_map::DefaultHasher;
         use std::hash::{Hash, Hasher};
         let mut hasher = DefaultHasher::new();
-        format!("function_{function_name}").hash(&mut hasher);
+        format!("function_{}", function_name.to_ascii_lowercase()).hash(&mut hasher);
         ((hasher.finish() & 0x7FFFFFFF) % 1_000_000 + 16_384) as i32
     }
 
