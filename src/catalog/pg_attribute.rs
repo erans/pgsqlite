@@ -108,7 +108,7 @@ impl PgAttributeHandler {
         if let Some(table_name) = filter_table {
             // Query specific table
             debug!("PG_ATTRIBUTE: Filtering for specific table: {}", table_name);
-            add_table_attributes(&table_name, db, &mut rows, select, &column_mapping, &selected_indices, true).await?;
+            add_table_attributes(&table_name, db, &mut rows, select, &column_mapping, &selected_indices).await?;
         } else {
             // Query all tables
             debug!("PG_ATTRIBUTE: No table filter found, querying all tables");
@@ -119,7 +119,7 @@ impl PgAttributeHandler {
                 if let Some(Some(table_name_bytes)) = table_row.first() {
                     let table_name = String::from_utf8_lossy(table_name_bytes);
                     debug!("Found table in sqlite_master: {}", table_name);
-                    add_table_attributes(&table_name, db, &mut rows, select, &column_mapping, &selected_indices, false).await?;
+                    add_table_attributes(&table_name, db, &mut rows, select, &column_mapping, &selected_indices).await?;
                 }
             }
             
@@ -152,6 +152,57 @@ impl PgAttributeHandler {
             rows_affected,
         })
     }
+
+    /// Whether this handler can faithfully evaluate the SELECT. Grouped,
+    /// windowed, FILTERed, or non-COUNT aggregate queries fall back to the
+    /// SQLite-backed pg_attribute view.
+    pub fn supports_query(select: &Select) -> bool {
+        let has_group_by = match &select.group_by {
+            sqlparser::ast::GroupByExpr::Expressions(exprs, modifiers) => {
+                !exprs.is_empty() || !modifiers.is_empty()
+            }
+            sqlparser::ast::GroupByExpr::All(_) => true,
+        };
+        if has_group_by || select.having.is_some() {
+            return false;
+        }
+        if count_star_output_name(&select.projection).is_some() {
+            return true;
+        }
+        const AGGREGATES: &[&str] = &[
+            "count", "sum", "avg", "min", "max", "array_agg", "string_agg",
+            "json_agg", "jsonb_agg", "bool_and", "bool_or", "every",
+            "bit_and", "bit_or",
+        ];
+        fn expr_is_unsupported_aggregate(expr: &Expr) -> bool {
+            match expr {
+                Expr::Function(function) => {
+                    if function.filter.is_some()
+                        || function.over.is_some()
+                        || !function.within_group.is_empty()
+                    {
+                        return true;
+                    }
+                    let name = function.name.to_string().to_lowercase();
+                    let base = name.rsplit('.').next().unwrap_or(&name);
+                    AGGREGATES.contains(&base)
+                }
+                Expr::BinaryOp { left, right, .. } => {
+                    expr_is_unsupported_aggregate(left)
+                        || expr_is_unsupported_aggregate(right)
+                }
+                Expr::UnaryOp { expr, .. }
+                | Expr::Cast { expr, .. }
+                | Expr::Nested(expr) => expr_is_unsupported_aggregate(expr),
+                _ => false,
+            }
+        }
+        !select.projection.iter().any(|item| match item {
+            SelectItem::UnnamedExpr(expr)
+            | SelectItem::ExprWithAlias { expr, .. } => expr_is_unsupported_aggregate(expr),
+            _ => false,
+        })
+    }
 }
 
 async fn add_table_attributes(
@@ -161,7 +212,6 @@ async fn add_table_attributes(
     select: &Select,
     column_mapping: &HashMap<String, usize>,
     selected_indices: &[usize],
-    already_filtered_by_table: bool,
 ) -> Result<(), PgSqliteError> {
     let table_oid = crate::catalog::oid_registry::relation_oid_for_db(db, table_name).await;
 
@@ -326,20 +376,9 @@ async fn add_table_attributes(
             // Add the default expression if available (non-standard pg_attribute extension)
             row_data.insert("adsrc".to_string(), default_expr.unwrap_or_else(|| "".to_string()));
             
-            // Evaluate WHERE clause if present, but skip if we already filtered by table
-            // Since we extracted the table filter, we don't need to evaluate the complex WHERE clause again
             let include_row = if let Some(selection) = &select.selection {
-                if already_filtered_by_table {
-                    // We already filtered by table, so include all rows from this table
-                    println!("PG_ATTRIBUTE DEBUG: Skipping WHERE evaluation (already filtered by table)");
-                    true
-                } else {
-                    println!("PG_ATTRIBUTE DEBUG: Evaluating WHERE clause: {}", selection);
-                    println!("PG_ATTRIBUTE DEBUG: Row data keys: {:?}", row_data.keys().collect::<Vec<_>>());
-                    let result = WhereEvaluator::evaluate(selection, &row_data, column_mapping);
-                    println!("PG_ATTRIBUTE DEBUG: WHERE evaluation result: {}", result);
-                    result
-                }
+                evaluate_attribute_where(selection, &row_data, column_mapping, table_name)
+                    .unwrap_or(true)
             } else {
                 true
             };
@@ -400,6 +439,12 @@ fn count_star_output_name(projection: &[SelectItem]) -> Option<String> {
     let Expr::Function(function) = expr else {
         return None;
     };
+    if function.filter.is_some()
+        || function.over.is_some()
+        || !function.within_group.is_empty()
+    {
+        return None;
+    }
     let name = function.name.to_string().to_lowercase();
     let base = name.rsplit('.').next().unwrap_or(&name);
     if base != "count" {
@@ -422,6 +467,87 @@ fn count_star_output_name(projection: &[SelectItem]) -> Option<String> {
         Some(alias) => alias.value.to_lowercase(),
         None => "count".to_string(),
     })
+}
+
+fn is_attrelid_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Identifier(ident) => ident.value.eq_ignore_ascii_case("attrelid"),
+        Expr::CompoundIdentifier(parts) => parts
+            .last()
+            .is_some_and(|p| p.value.eq_ignore_ascii_case("attrelid")),
+        Expr::Cast { expr, .. } | Expr::Nested(expr) => is_attrelid_expr(expr),
+        _ => false,
+    }
+}
+
+fn table_name_from_attrelid_rhs(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Nested(expr) => table_name_from_attrelid_rhs(expr),
+        Expr::Cast { expr, .. } => table_name_from_attrelid_rhs(expr),
+        Expr::Value(sqlparser::ast::ValueWithSpan {
+            value: SqlValue::SingleQuotedString(s), ..
+        }) => {
+            let name = s.split('.').next_back().unwrap_or(s);
+            (!name.is_empty()).then(|| name.to_string())
+        }
+        Expr::Subquery(query) => query
+            .body
+            .as_select()
+            .and_then(|select| select.selection.as_ref())
+            .and_then(extract_table_from_expr),
+        _ => None,
+    }
+}
+
+fn evaluate_attribute_where(
+    expr: &Expr,
+    row_data: &HashMap<String, String>,
+    column_mapping: &HashMap<String, usize>,
+    table_name: &str,
+) -> Option<bool> {
+    use sqlparser::ast::BinaryOperator;
+    match expr {
+        Expr::Nested(inner) => {
+            evaluate_attribute_where(inner, row_data, column_mapping, table_name)
+        }
+        Expr::UnaryOp {
+            op: sqlparser::ast::UnaryOperator::Not,
+            expr: inner,
+        } => evaluate_attribute_where(inner, row_data, column_mapping, table_name).map(|v| !v),
+        Expr::BinaryOp { left, op, right }
+            if matches!(op, BinaryOperator::And | BinaryOperator::Or) =>
+        {
+            let l = evaluate_attribute_where(left, row_data, column_mapping, table_name);
+            let r = evaluate_attribute_where(right, row_data, column_mapping, table_name);
+            if matches!(op, BinaryOperator::And) {
+                match (l, r) {
+                    (Some(false), _) | (_, Some(false)) => Some(false),
+                    (Some(true), Some(true)) => Some(true),
+                    _ => None,
+                }
+            } else {
+                match (l, r) {
+                    (Some(true), _) | (_, Some(true)) => Some(true),
+                    (Some(false), Some(false)) => Some(false),
+                    _ => None,
+                }
+            }
+        }
+        Expr::BinaryOp { left, op: BinaryOperator::Eq, right } => {
+            let target = if is_attrelid_expr(left) {
+                table_name_from_attrelid_rhs(right)
+            } else if is_attrelid_expr(right) {
+                table_name_from_attrelid_rhs(left)
+            } else {
+                None
+            };
+            if let Some(target) = target {
+                return Some(table_name.eq_ignore_ascii_case(&target));
+            }
+            WhereEvaluator::evaluate_opt(expr, row_data, column_mapping)
+        }
+        _ => WhereEvaluator::evaluate_opt(expr, row_data, column_mapping),
+    }
 }
 
 fn extract_table_filter(select: &Select) -> Option<String> {
@@ -523,15 +649,6 @@ fn extract_table_from_expr(expr: &Expr) -> Option<String> {
                 }
             }
 
-            // Check AND/OR clauses
-            if matches!(op, sqlparser::ast::BinaryOperator::And | sqlparser::ast::BinaryOperator::Or) {
-                if let Some(table) = extract_table_from_expr(left) {
-                    return Some(table);
-                }
-                if let Some(table) = extract_table_from_expr(right) {
-                    return Some(table);
-                }
-            }
         }
         Expr::Identifier(ident) if ident.value.to_lowercase() == "relname" => {
             debug!("extract_table_from_expr: found relname identifier (should be in = clause)");

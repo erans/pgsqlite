@@ -26,6 +26,28 @@ async fn test_pg_attribute_count_star() {
     assert_eq!(all[0].len(), 1);
     assert!(all[0].get::<_, i64>(0) > 0);
 
+    let and_count = server.client.query(
+        "SELECT COUNT(*) FROM pg_attribute \
+         WHERE attrelid = (SELECT oid FROM pg_class WHERE relname = 't1') AND attname = 'a'",
+        &[],
+    ).await.expect("AND count query should succeed");
+    assert_eq!(and_count[0].get::<_, i64>(0), 1);
+
+    let or_count = server.client.query(
+        "SELECT COUNT(*) FROM pg_attribute \
+         WHERE attrelid = (SELECT oid FROM pg_class WHERE relname = 't1') \
+            OR attrelid = (SELECT oid FROM pg_class WHERE relname = 't2')",
+        &[],
+    ).await.expect("OR count query should succeed");
+    assert_eq!(or_count[0].get::<_, i64>(0), 3);
+
+    let grouped = server.client.query(
+        "SELECT COUNT(*) FROM pg_attribute GROUP BY attrelid",
+        &[],
+    ).await.expect("GROUP BY COUNT query should fall back to SQLite view");
+    assert!(grouped.len() > 1);
+    assert_eq!(grouped[0].len(), 1);
+
     let aliased_stmt = server.client
         .prepare("SELECT COUNT(*) AS total FROM pg_attribute")
         .await.expect("aliased count prepare should succeed");

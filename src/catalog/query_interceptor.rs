@@ -2881,6 +2881,9 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
 
             // Handle pg_attribute queries
             if table_name.contains("pg_attribute") || table_name.contains("pg_catalog.pg_attribute") {
+                if !PgAttributeHandler::supports_query(select) {
+                    return None;
+                }
                 info!("Routing to PgAttributeHandler for table: {}", table_name);
                 return match PgAttributeHandler::handle_query(select, &db).await {
                     Ok(response) => {
