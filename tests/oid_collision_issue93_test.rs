@@ -93,6 +93,13 @@ fn test_v32_migration_rewrites_colliding_persisted_oids() {
     ).unwrap();
 
     // Simulate the pre-v32 persisted catalog: both colliding names share 166426.
+    let legacy_orders_comment_oid = {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        "orders".hash(&mut h);
+        ((h.finish() & 0x7FFFFFFF) % 1_000_000 + 16_384) as i64
+    };
     conn.execute_batch(
         "INSERT INTO pg_constraint (oid, conname, contype, conrelid, consrc) VALUES \
            ('9191', 'orders_pkey', 'p', '166426', 'PRIMARY KEY'), \
@@ -102,6 +109,11 @@ fn test_v32_migration_rewrites_colliding_persisted_oids() {
          INSERT INTO pg_index (indexrelid, indrelid, indnatts, indnkeyatts) VALUES ('7777', '166426', 1, 1); \
          INSERT INTO pg_depend (classid, objid, objsubid, refclassid, refobjid, refobjsubid, deptype) \
            VALUES ('1259', '6666', 0, '1259', '166426', 1, 'a');",
+    ).unwrap();
+    conn.execute(
+        "INSERT INTO __pgsqlite_comments (object_oid, catalog_name, subobject_id, comment_text) \
+         VALUES (?1, 'pg_class', 0, 'orders table'), (?1, 'pg_class', 2, 'only_orders column')",
+        [legacy_orders_comment_oid],
     ).unwrap();
 
     let migration = MIGRATIONS.get(&32).expect("v32 migration must exist");
@@ -173,4 +185,17 @@ fn test_v32_migration_rewrites_colliding_persisted_oids() {
         "SELECT relid FROM pg_stat_user_tables WHERE relname = 'orders'", [], |r| r.get(0),
     ).unwrap();
     assert_eq!(relid, orders_oid);
+
+    let table_comment: String = conn.query_row(
+        "SELECT comment_text FROM __pgsqlite_comments \
+         WHERE object_oid = ?1 AND catalog_name = 'pg_class' AND subobject_id = 0",
+        [&orders_oid], |r| r.get(0),
+    ).unwrap();
+    let column_comment: String = conn.query_row(
+        "SELECT comment_text FROM __pgsqlite_comments \
+         WHERE object_oid = ?1 AND catalog_name = 'pg_class' AND subobject_id = 2",
+        [&orders_oid], |r| r.get(0),
+    ).unwrap();
+    assert_eq!(table_comment, "orders table");
+    assert_eq!(column_comment, "only_orders column");
 }
