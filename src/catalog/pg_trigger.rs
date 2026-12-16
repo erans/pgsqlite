@@ -130,7 +130,7 @@ impl PgTriggerHandler {
             let (timing, event, _orientation) = Self::parse_trigger_sql(&trigger_sql);
 
             let trigger_oid = Self::generate_trigger_oid(&trigger_name);
-            let table_oid = Self::generate_table_oid(&table_name);
+            let table_oid = crate::catalog::oid_registry::relation_oid_or_base(&conn, &table_name);
             let tgtype = Self::calculate_tgtype(&timing, &event);
 
             let mut trigger = HashMap::new();
@@ -224,12 +224,6 @@ impl PgTriggerHandler {
 
     fn generate_trigger_oid(trigger_name: &str) -> u32 {
         crate::utils::generate_table_oid(trigger_name)
-    }
-
-    fn generate_table_oid(table_name: &str) -> u32 {
-        // Must match the formula used by the pg_class view (migration v28) and
-        // constraint_populator::generate_table_oid, so that tgrelid joins to pg_class.oid.
-        crate::utils::generate_table_oid(table_name)
     }
 
     fn apply_where_filter(

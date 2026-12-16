@@ -54,8 +54,8 @@ pub fn populate_constraints_for_table(conn: &Connection, table_name: &str) -> Re
     let create_sql = get_create_table_sql(conn, table_name)?;
     debug!("CREATE TABLE SQL: {}", create_sql);
     
-    // Generate table OID (consistent with pg_class view)
-    let table_oid = generate_table_oid(table_name);
+    // Generate table OID (persisted registry, collision-probed)
+    let table_oid = crate::catalog::oid_registry::ensure_relation_oid(conn, table_name)?.to_string();
 
     // Parse and populate constraints
     populate_table_constraints(conn, table_name, &create_sql, &table_oid)?;
@@ -80,12 +80,9 @@ fn get_create_table_sql(conn: &Connection, table_name: &str) -> Result<String> {
     Ok(sql)
 }
 
-/// Generate table OID using the same algorithm as the pg_class view
-fn generate_table_oid(name: &str) -> String {
-    // Must match the formula in pg_class view for JOIN compatibility. Delegates to the
-    // shared canonical implementation in crate::utils so every OID producer in the tree
-    // (views, catalog handlers, and this populator) agrees.
-    crate::utils::generate_table_oid(name).to_string()
+/// Generate table OID using the persisted relation registry.
+fn generate_table_oid_for_conn(conn: &Connection, name: &str) -> Result<String> {
+    Ok(crate::catalog::oid_registry::ensure_relation_oid(conn, name)?.to_string())
 }
 
 /// Generate constraint OID with better collision avoidance
@@ -102,12 +99,12 @@ fn generate_constraint_oid(name: &str, contype: &str) -> String {
 }
 
 /// Extract referenced table name from foreign key definition and return its OID
-fn get_referenced_table_oid(_conn: &Connection, definition: &str) -> Result<String> {
+fn get_referenced_table_oid(conn: &Connection, definition: &str) -> Result<String> {
     // Extract table name from "FOREIGN KEY REFERENCES table_name(column)"
     if let Some(cap) = Regex::new(r"(?i)REFERENCES\s+(\w+)").unwrap().captures(definition)
         && let Some(table_name) = cap.get(1) {
             // Use the same formula as pg_class view for consistency
-            return Ok(generate_table_oid(table_name.as_str()));
+            return generate_table_oid_for_conn(conn, table_name.as_str());
         }
 
     // Fallback to a default OID if parsing fails
@@ -232,9 +229,10 @@ fn populate_column_defaults(conn: &Connection, table_name: &str, create_sql: &st
 fn populate_table_indexes(conn: &Connection, table_name: &str, table_oid: &str) -> Result<()> {
     // First, get table columns to map column names to numbers (1-based like PostgreSQL)
     let mut column_map = std::collections::HashMap::new();
-    let query = format!("PRAGMA table_info({})", table_name);
-    let mut column_stmt = conn.prepare(&query)?;
-    let column_rows = column_stmt.query_map([], |row| {
+    let mut column_stmt = conn.prepare(
+        "SELECT cid, name, type, \"notnull\", dflt_value, pk FROM pragma_table_info(?1)",
+    )?;
+    let column_rows = column_stmt.query_map([table_name], |row| {
         let cid: i32 = row.get(0)?;
         let name: String = row.get(1)?;
         Ok((name, cid + 1)) // Convert to 1-based like PostgreSQL attnum
@@ -245,10 +243,11 @@ fn populate_table_indexes(conn: &Connection, table_name: &str, table_oid: &str) 
         column_map.insert(name, attnum);
     }
 
-    // Get indexes using PRAGMA index_list
-    let query = format!("PRAGMA index_list({})", table_name);
-    let mut index_stmt = conn.prepare(&query)?;
-    let index_rows = index_stmt.query_map([], |row| {
+    // Get indexes using pragma_index_list(?1)
+    let mut index_stmt = conn.prepare(
+        "SELECT seq, name, \"unique\", origin, partial FROM pragma_index_list(?1)",
+    )?;
+    let index_rows = index_stmt.query_map([table_name], |row| {
         let seq: i32 = row.get(0)?;
         let name: String = row.get(1)?;
         let is_unique: bool = row.get(2)?;
@@ -259,17 +258,20 @@ fn populate_table_indexes(conn: &Connection, table_name: &str, table_oid: &str) 
 
     for index_result in index_rows {
         let (_seq, index_name, is_unique, origin, _partial) = index_result?;
-        let index_oid = generate_constraint_oid(&index_name, "i");
 
         // Skip auto-indexes created by SQLite for unique constraints
         if index_name.starts_with("sqlite_") {
             continue;
         }
 
-        // Get column information for this index using PRAGMA index_info
-        let query = format!("PRAGMA index_info({})", index_name);
-        let mut info_stmt = conn.prepare(&query)?;
-        let info_rows = info_stmt.query_map([], |row| {
+        // pg_class includes indexes, so indexrelid must use a relation OID.
+        let index_oid = crate::catalog::oid_registry::ensure_relation_oid(conn, &index_name)?.to_string();
+
+        // Get column information for this index using pragma_index_info(?1)
+        let mut info_stmt = conn.prepare(
+            "SELECT seqno, cid, name FROM pragma_index_info(?1)",
+        )?;
+        let info_rows = info_stmt.query_map([&index_name], |row| {
             let seqno: i32 = row.get(0)?;
             let cid: i32 = row.get(1)?;
             let name: Option<String> = row.get(2)?;
@@ -598,9 +600,10 @@ fn populate_table_dependencies(conn: &Connection, table_name: &str, table_oid: &
     debug!("Populating dependencies for table: {}", table_name);
 
     // Get table columns to find INTEGER PRIMARY KEY (acts like SERIAL in SQLite)
-    let query = format!("PRAGMA table_info({})", table_name);
-    let mut column_stmt = conn.prepare(&query)?;
-    let column_rows = column_stmt.query_map([], |row| {
+    let mut column_stmt = conn.prepare(
+        "SELECT cid, name, type, \"notnull\", dflt_value, pk FROM pragma_table_info(?1)",
+    )?;
+    let column_rows = column_stmt.query_map([table_name], |row| {
         let cid: i32 = row.get(0)?;
         let name: String = row.get(1)?;
         let column_type: String = row.get(2)?;

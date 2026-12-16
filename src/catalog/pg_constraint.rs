@@ -157,6 +157,8 @@ impl PgConstraintHandler {
                         }
                 }
 
+                let table_oid = crate::catalog::oid_registry::relation_oid_for_db(db, &table_name).await;
+
                 // Create primary key constraint if any columns found
                 if !pk_columns.is_empty() {
                     pk_columns.sort_by_key(|&(cid, _)| cid);
@@ -168,7 +170,7 @@ impl PgConstraintHandler {
                         condeferrable: false,
                         condeferred: false,
                         convalidated: true,
-                        conrelid: Self::generate_table_oid(&table_name),
+                        conrelid: table_oid,
                         contypid: 0,
                         conindid: constraint_id + 1000, // Arbitrary index OID
                         conparentid: 0,
@@ -204,6 +206,7 @@ impl PgConstraintHandler {
                             let from_col_pos = Self::find_column_position(db, &table_name, &from_column).await.unwrap_or(1);
                             let to_col_pos = Self::find_column_position(db, &ref_table, &to_column).await.unwrap_or(1);
 
+                            let ref_oid = crate::catalog::oid_registry::relation_oid_for_db(db, &ref_table).await;
                             let constraint = ConstraintInfo {
                                 oid: constraint_id,
                                 conname: format!("{}_{}_{}_fkey", table_name, from_column, fk_id),
@@ -212,11 +215,11 @@ impl PgConstraintHandler {
                                 condeferrable: false,
                                 condeferred: false,
                                 convalidated: true,
-                                conrelid: Self::generate_table_oid(&table_name),
+                                conrelid: table_oid,
                                 contypid: 0,
                                 conindid: 0,
                                 conparentid: 0,
-                                confrelid: Self::generate_table_oid(&ref_table),
+                                confrelid: ref_oid,
                                 confupdtype: 'a', // NO ACTION (default)
                                 confdeltype: 'a', // NO ACTION (default)
                                 confmatchtype: 's', // SIMPLE (default)
@@ -251,10 +254,6 @@ impl PgConstraintHandler {
         }
 
         Ok(1) // Default fallback
-    }
-
-    fn generate_table_oid(table_name: &str) -> u32 {
-        crate::utils::generate_table_oid(table_name)
     }
 
     fn constraint_to_row(constraint: &ConstraintInfo) -> Vec<Option<Vec<u8>>> {

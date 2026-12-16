@@ -38,14 +38,43 @@ pub fn register_catalog_functions(conn: &Connection) -> Result<()> {
         FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
         |ctx| {
             let table_name: String = ctx.get(0)?;
-            
-            // Look up table OID from pg_class view
-            // For now, just generate a consistent OID
-            let oid = generate_table_oid(&table_name);
-            Ok(oid)
+            let oid = unsafe {
+                ctx.get_connection()
+                    .ok()
+                    .and_then(|conn| {
+                        crate::catalog::oid_registry::lookup_relation_oid(&conn, &table_name)
+                            .ok()
+                            .flatten()
+                    })
+            }
+            .unwrap_or_else(|| crate::utils::generate_table_oid(&table_name));
+            Ok(oid as i32)
         },
     )?;
     
+    // __pgsqlite_table_oid(name) - canonical relation OID used by catalog views.
+    conn.create_scalar_function(
+        "__pgsqlite_table_oid",
+        1,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            let name: Option<String> = ctx.get(0)?;
+            Ok(name.map(|n| {
+                let oid = unsafe {
+                    ctx.get_connection()
+                        .ok()
+                        .and_then(|conn| {
+                            crate::catalog::oid_registry::lookup_relation_oid(&conn, &n)
+                                .ok()
+                                .flatten()
+                        })
+                }
+                .unwrap_or_else(|| crate::utils::generate_table_oid(&n));
+                i64::from(oid)
+            }))
+        },
+    )?;
+
     // __pgsqlite_relnamespace(name) - namespace OID for a relation.
     // Lets catalog views ask "is this relation ours?" by exact name rather than
     // by prefix. Returns NULL for NULL input so a view row degrades rather than
@@ -95,16 +124,6 @@ pub fn register_catalog_functions(conn: &Connection) -> Result<()> {
 
     debug!("Catalog functions registered successfully");
     Ok(())
-}
-
-// Generate a stable OID from table name
-fn generate_table_oid(name: &str) -> i32 {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    
-    let mut hasher = DefaultHasher::new();
-    name.hash(&mut hasher);
-    ((hasher.finish() & 0x7FFFFFFF) % 1000000 + 16384) as i32
 }
 
 #[cfg(test)]

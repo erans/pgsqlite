@@ -38,6 +38,7 @@ lazy_static! {
         register_v29_information_schema_namespace(&mut registry);
         register_v30_multi_database_registry(&mut registry);
         register_v31_pg_class_exact_namespace(&mut registry);
+        register_v32_canonical_relation_oids(&mut registry);
 
         registry
     };
@@ -617,8 +618,7 @@ fn populate_catalog_tables(conn: &rusqlite::Connection) -> anyhow::Result<()> {
 
 // Helper functions for parsing and OID generation
 fn generate_table_oid(name: &str) -> i32 {
-    use crate::utils::generate_oid_i32;
-    generate_oid_i32(name)
+    crate::utils::generate_table_oid(name) as i32
 }
 
 struct ConstraintInfo {
@@ -3489,6 +3489,381 @@ fn register_v31_pg_class_exact_namespace(registry: &mut BTreeMap<u32, Migration>
         ])),
         dependencies: vec![30],
     });
+}
+
+/// Version 32: One stable, low-collision OID formula for relations and persisted catalogs.
+fn register_v32_canonical_relation_oids(registry: &mut BTreeMap<u32, Migration>) {
+    registry.insert(32, Migration {
+        version: 32,
+        name: "canonical_relation_oids",
+        description: "Use one stable low-collision relation OID formula in views and persisted catalogs",
+        up: MigrationAction::Function(migrate_v32_canonical_relation_oids),
+        down: None,
+        dependencies: vec![31],
+    });
+}
+
+fn migrate_v32_canonical_relation_oids(conn: &rusqlite::Connection) -> anyhow::Result<()> {
+    crate::catalog::oid_registry::register_sqlite_relations(conn)?;
+    let catalog_tables: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'
+         AND name IN ('pg_constraint', 'pg_attrdef', 'pg_index', 'pg_depend')",
+        [],
+        |row| row.get(0),
+    )?;
+
+    // These catalogs are derived from sqlite_master DDL. Rebuilding them resolves
+    // rows whose old OIDs collided (the old value alone cannot identify the table).
+    if catalog_tables == 4 {
+        conn.execute("DELETE FROM pg_constraint", [])?;
+        conn.execute("DELETE FROM pg_attrdef", [])?;
+        conn.execute("DELETE FROM pg_index", [])?;
+        conn.execute("DELETE FROM pg_depend", [])?;
+
+        let tables: Vec<String> = {
+            let mut stmt = conn.prepare(
+                "SELECT name FROM sqlite_master
+                 WHERE type = 'table' AND sql IS NOT NULL
+                   AND name NOT LIKE 'sqlite_%'
+                   AND name NOT LIKE '__pgsqlite_%'
+                 ORDER BY name",
+            )?;
+            let rows = stmt.query_map([], |row| row.get(0))?;
+            rows.collect::<std::result::Result<Vec<String>, rusqlite::Error>>()?
+        };
+        for table in tables {
+            crate::catalog::constraint_populator::populate_constraints_for_table(conn, &table)?;
+        }
+
+        // Explicit indexes on internal __pgsqlite_* tables were also written by the old
+        // migration v5 populator. Rebuild those rows too, keeping its minimal shape.
+        let internal_indexes: Vec<(String, String, String)> = {
+            let mut stmt = conn.prepare(
+                "SELECT name, tbl_name, sql FROM sqlite_master
+                 WHERE type = 'index' AND sql IS NOT NULL
+                   AND tbl_name LIKE '__pgsqlite_%'",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?;
+            rows.collect::<std::result::Result<Vec<_>, rusqlite::Error>>()?
+        };
+        for (index_name, table_name, create_sql) in internal_indexes {
+            let index_oid = crate::catalog::oid_registry::ensure_relation_oid(conn, &index_name)?.to_string();
+            let table_oid = crate::catalog::oid_registry::ensure_relation_oid(conn, &table_name)?.to_string();
+            let is_unique = create_sql.to_uppercase().contains("UNIQUE") as i32;
+            conn.execute(
+                "INSERT OR IGNORE INTO pg_index (
+                    indexrelid, indrelid, indnatts, indnkeyatts, indisunique, indisprimary
+                 ) VALUES (?1, ?2, 1, 1, ?3, 0)",
+                rusqlite::params![index_oid, table_oid, is_unique],
+            )?;
+        }
+    }
+
+    migrate_v32_comment_oids(conn)?;
+
+    conn.execute_batch(r#"
+        DROP VIEW IF EXISTS pg_class;
+        CREATE VIEW pg_class AS
+        WITH base AS (
+            SELECT name, type, __pgsqlite_table_oid(name) AS oid_num
+            FROM sqlite_master
+            WHERE type IN ('table', 'view', 'index')
+              AND name NOT LIKE 'sqlite_%'
+              AND name NOT LIKE '__pgsqlite_%'
+        )
+        SELECT
+            CAST(oid_num AS TEXT) as oid,
+            name as relname,
+            __pgsqlite_relnamespace(name) as relnamespace,
+            CAST(oid_num + 1 AS TEXT) as reltype,
+            0 as reloftype,
+            10 as relowner,
+            CASE WHEN type = 'index' THEN 403 ELSE 0 END as relam,
+            0 as relfilenode,
+            0 as reltablespace,
+            0 as relpages,
+            -1 as reltuples,
+            0 as relallvisible,
+            0 as reltoastrelid,
+            CASE WHEN type = 'table' THEN 't' ELSE 'f' END as relhasindex,
+            'f' as relisshared,
+            'p' as relpersistence,
+            CASE type
+                WHEN 'table' THEN 'r'
+                WHEN 'view' THEN 'v'
+                WHEN 'index' THEN 'i'
+            END as relkind,
+            (SELECT COUNT(*) FROM pragma_table_info(base.name)) as relnatts,
+            0 as relchecks,
+            'f' as relhasrules,
+            CASE WHEN EXISTS(
+                SELECT 1 FROM sqlite_master t
+                WHERE t.type = 'trigger' AND t.tbl_name = base.name
+            ) THEN 't' ELSE 'f' END as relhastriggers,
+            'f' as relhassubclass,
+            'f' as relrowsecurity,
+            'f' as relforcerowsecurity,
+            't' as relispopulated,
+            'd' as relreplident,
+            'f' as relispartition,
+            0 as relrewrite,
+            0 as relfrozenxid,
+            0 as relminmxid,
+            NULL as relacl,
+            NULL as reloptions,
+            NULL as relpartbound
+        FROM base;
+
+        DROP VIEW IF EXISTS pg_attribute;
+        CREATE VIEW pg_attribute AS
+        SELECT
+            CAST(__pgsqlite_table_oid(m.name) AS TEXT) as attrelid,
+            p.cid + 1 as attnum,
+            p.name as attname,
+            CASE
+                WHEN p.type LIKE '%INT%' THEN 23
+                WHEN p.type = 'TEXT' THEN 25
+                WHEN p.type = 'REAL' THEN 700
+                WHEN p.type = 'BLOB' THEN 17
+                WHEN p.type LIKE '%CHAR%' THEN 1043
+                WHEN p.type = 'BOOLEAN' THEN 16
+                WHEN p.type = 'DATE' THEN 1082
+                WHEN p.type LIKE 'TIME%' THEN 1083
+                WHEN p.type LIKE 'TIMESTAMP%' THEN 1114
+                ELSE 25
+            END as atttypid,
+            -1 as attstattarget,
+            0 as attlen,
+            0 as attndims,
+            -1 as attcacheoff,
+            CASE WHEN p."notnull" = 1 THEN 't' ELSE 'f' END as attnotnull,
+            CASE
+                WHEN EXISTS (
+                    SELECT 1 FROM pg_attrdef def
+                    WHERE def.adrelid = CAST(__pgsqlite_table_oid(m.name) AS TEXT)
+                    AND def.adnum = CAST(p.cid + 1 AS TEXT)
+                ) THEN 't'
+                ELSE 'f'
+            END as atthasdef,
+            'f' as atthasmissing,
+            CASE
+                WHEN p.type LIKE '%INT%' AND p.pk = 1 THEN 'd'
+                ELSE ''
+            END as attidentity,
+            '' as attgenerated,
+            'f' as attisdropped,
+            't' as attislocal,
+            0 as attinhcount,
+            0 as attcollation,
+            '' as attacl,
+            '' as attoptions,
+            '' as attfdwoptions,
+            '' as attmissingval
+        FROM pragma_table_info(m.name) p
+        JOIN sqlite_master m ON m.type = 'table'
+        WHERE m.type = 'table'
+          AND m.name NOT LIKE 'sqlite_%'
+          AND m.name NOT LIKE '__pgsqlite_%';
+
+        DROP VIEW IF EXISTS pg_stat_user_tables;
+        CREATE VIEW pg_stat_user_tables AS
+        SELECT
+            CAST(__pgsqlite_table_oid(name) AS TEXT) as relid,
+            'public' as schemaname,
+            name as relname,
+            0 as seq_scan,
+            NULL as last_seq_scan,
+            0 as seq_tup_read,
+            0 as idx_scan,
+            NULL as last_idx_scan,
+            0 as idx_tup_fetch,
+            0 as n_tup_ins,
+            0 as n_tup_upd,
+            0 as n_tup_del,
+            0 as n_tup_hot_upd,
+            0 as n_tup_newpage_upd,
+            0 as n_live_tup,
+            0 as n_dead_tup,
+            0 as n_mod_since_analyze,
+            0 as n_ins_since_vacuum,
+            NULL as last_vacuum,
+            NULL as last_autovacuum,
+            NULL as last_analyze,
+            NULL as last_autoanalyze,
+            0 as vacuum_count,
+            0 as autovacuum_count,
+            0 as analyze_count,
+            0 as autoanalyze_count
+        FROM sqlite_master
+        WHERE type = 'table'
+        AND name NOT LIKE '__pgsqlite_%'
+        AND name NOT LIKE 'sqlite_%';
+    "#)?;
+    Ok(())
+}
+
+/// Rewrite old comment OIDs to the canonical relation OID. The old ObjectResolver
+/// used DefaultHasher, so that legacy calculation is kept only for this migration.
+fn migrate_v32_comment_oids(conn: &rusqlite::Connection) -> anyhow::Result<()> {
+    let has_comments: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '__pgsqlite_comments')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_comments {
+        return Ok(());
+    }
+
+    let mut stmt = conn.prepare(
+        "SELECT name FROM sqlite_master
+         WHERE type = 'table'
+           AND name NOT LIKE 'sqlite_%'
+           AND name NOT LIKE '__pgsqlite_%'",
+    )?;
+    let names: Vec<String> = stmt
+        .query_map([], |row| row.get(0))?
+        .collect::<std::result::Result<Vec<String>, rusqlite::Error>>()?;
+    drop(stmt);
+
+    use std::collections::{HashMap, HashSet};
+    let mut exact_to_new: HashMap<i64, i64> = HashMap::new();
+    let mut ambiguous: HashSet<i64> = HashSet::new();
+    for name in &names {
+        let new_oid = i64::from(
+            crate::catalog::oid_registry::lookup_relation_oid(conn, name)?
+                .unwrap_or_else(|| crate::utils::generate_table_oid(name)),
+        );
+        let old_oid = i64::from(legacy_default_hash_oid(name));
+        match exact_to_new.get(&old_oid) {
+            Some(existing) if *existing != new_oid => {
+                ambiguous.insert(old_oid);
+            }
+            None => {
+                exact_to_new.insert(old_oid, new_oid);
+            }
+            _ => {}
+        }
+    }
+    for old_oid in ambiguous {
+        exact_to_new.remove(&old_oid);
+    }
+
+    let rows: Vec<(i64, i64, Option<String>)> = {
+        let mut stmt = conn.prepare(
+            "SELECT object_oid, subobject_id, comment_text FROM __pgsqlite_comments WHERE catalog_name = 'pg_class'",
+        )?;
+        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<std::result::Result<Vec<_>, rusqlite::Error>>()?
+    };
+    // Remove all pg_class rows before reinserting remapped keys. Otherwise a
+    // replacement for relation A can delete relation B's not-yet-processed row.
+    conn.execute("DELETE FROM __pgsqlite_comments WHERE catalog_name = 'pg_class'", [])?;
+
+    let mut case_resolution: HashMap<i64, Option<i64>> = HashMap::new();
+    for (old_oid, subobject_id, comment_text) in rows {
+        let new_oid = if let Some(&new_oid) = exact_to_new.get(&old_oid) {
+            Some(new_oid)
+        } else {
+            *case_resolution.entry(old_oid).or_insert_with(|| {
+                let matches: Vec<i64> = names
+                    .iter()
+                    .filter_map(|name| {
+                        legacy_case_variant_matches(name, old_oid).map(|_| {
+                            i64::from(
+                                crate::catalog::oid_registry::lookup_relation_oid(conn, name)
+                                    .ok()
+                                    .flatten()
+                                    .unwrap_or_else(|| crate::utils::generate_table_oid(name)),
+                            )
+                        })
+                    })
+                    .collect();
+                if matches.len() == 1 {
+                    Some(matches[0])
+                } else {
+                    None
+                }
+            })
+        };
+        let final_oid = match new_oid {
+            Some(new_oid) => new_oid,
+            None => {
+                tracing::warn!(
+                    "v32: could not resolve legacy pg_class comment OID {} (subobject {}); keeping it unchanged",
+                    old_oid,
+                    subobject_id
+                );
+                old_oid
+            }
+        };
+        conn.execute(
+            "INSERT OR REPLACE INTO __pgsqlite_comments (object_oid, catalog_name, subobject_id, comment_text)
+             VALUES (?1, 'pg_class', ?2, ?3)",
+            rusqlite::params![final_oid, subobject_id, comment_text],
+        )?;
+    }
+
+    Ok(())
+}
+
+/// Find a case variant of `name` that reproduces a legacy DefaultHasher comment key.
+/// Case-insensitive COMMENT could store any ASCII-case spelling of a relation name.
+fn legacy_case_variant_matches(name: &str, target_oid: i64) -> Option<String> {
+    let base = name.as_bytes();
+    let alpha_positions: Vec<usize> = base
+        .iter()
+        .enumerate()
+        .filter_map(|(i, b)| b.is_ascii_alphabetic().then_some(i))
+        .collect();
+    if alpha_positions.is_empty() {
+        return (legacy_default_hash_oid(name) as i64 == target_oid).then(|| name.to_string());
+    }
+
+    let mut bytes = base.to_vec();
+    for &pos in &alpha_positions {
+        bytes[pos] = bytes[pos].to_ascii_lowercase();
+    }
+    let check = |bytes: &[u8]| legacy_default_hash_bytes(bytes) as i64 == target_oid;
+    if check(&bytes) {
+        return Some(String::from_utf8_lossy(&bytes).into_owned());
+    }
+
+    // The legacy target is only a 20-bit hash space, so long names have many
+    // matching case variants. Exhaustive up to 24 letters; beyond that scan a
+    // 25-bit Gray-code slice and report unresolved rows if none matches.
+    let bits = alpha_positions.len().min(25);
+    let total = 1u64 << bits;
+    for i in 1..total {
+        let bit = i.trailing_zeros() as usize;
+        let pos = alpha_positions[bit];
+        let c = bytes[pos];
+        bytes[pos] = if c.is_ascii_lowercase() {
+            c.to_ascii_uppercase()
+        } else {
+            c.to_ascii_lowercase()
+        };
+        if check(&bytes) {
+            return Some(String::from_utf8_lossy(&bytes).into_owned());
+        }
+    }
+    None
+}
+
+/// Legacy DefaultHasher key for a UTF-8 string, matching `str::hash`.
+fn legacy_default_hash_bytes(bytes: &[u8]) -> u32 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::Hasher;
+    let mut hasher = DefaultHasher::new();
+    hasher.write(bytes);
+    hasher.write_u8(0xff);
+    ((hasher.finish() & 0x7FFFFFFF) % 1_000_000 + 16_384) as u32
+}
+
+/// Legacy ObjectResolver comment OID, retained only to migrate old comments.
+fn legacy_default_hash_oid(name: &str) -> u32 {
+    legacy_default_hash_bytes(name.as_bytes())
 }
 
 #[cfg(test)]

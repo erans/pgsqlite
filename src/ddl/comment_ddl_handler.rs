@@ -18,6 +18,17 @@ static COMMENT_ON_FUNCTION_REGEX: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?i)COMMENT\s+ON\s+FUNCTION\s+(\w+)\s*\([^)]*\)\s+IS\s+(?:'((?:''|[^'])*)'|NULL)").unwrap()
 });
 
+/// Function comments predate canonical relation OIDs and are keyed by the legacy
+/// name hash. Keep that key scheme for pg_proc rows so existing comments remain
+/// findable and removable after the relation-OID migration.
+fn function_comment_oid(function_name: &str) -> i32 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    format!("function_{function_name}").hash(&mut hasher);
+    ((hasher.finish() & 0x7FFFFFFF) % 1_000_000 + 16_384) as i32
+}
+
 pub struct CommentDdlHandler;
 
 impl CommentDdlHandler {
@@ -63,15 +74,7 @@ impl CommentDdlHandler {
         
         info!("Setting comment on table '{}': {:?}", table_name, comment_text);
         
-        // Validate table exists
-        if !ObjectResolver::table_exists(conn, table_name)? {
-            return Err(PgSqliteError::Protocol(format!(
-                "Table '{}' does not exist", 
-                table_name
-            )));
-        }
-        
-        let table_oid = ObjectResolver::resolve_table_oid(table_name);
+        let table_oid = ObjectResolver::resolve_table_oid_for_connection(conn, table_name)?;
         
         if let Some(comment) = comment_text {
             // Set or update comment
@@ -131,8 +134,7 @@ impl CommentDdlHandler {
         
         info!("Setting comment on function '{}': {:?}", function_name, comment_text);
         
-        // Generate function OID (simplified - just hash the name)
-        let function_oid = ObjectResolver::resolve_table_oid(&format!("function_{}", function_name));
+        let function_oid = function_comment_oid(function_name);
         
         if let Some(comment) = comment_text {
             // Set or update comment
@@ -281,6 +283,21 @@ mod tests {
     }
     
     #[test]
+    fn test_comment_on_table_case_insensitive_uses_sqlite_name() {
+        let mut conn = setup_test_db();
+        conn.execute("CREATE TABLE MixedCase (id INTEGER PRIMARY KEY)", []).unwrap();
+
+        CommentDdlHandler::handle_comment_ddl(
+            &mut conn,
+            "COMMENT ON TABLE mixedcase IS 'Mixed case table'",
+        ).unwrap();
+
+        let canonical_oid = ObjectResolver::resolve_table_oid("MixedCase");
+        let comment = CommentDdlHandler::get_comment(&conn, canonical_oid, "pg_class", 0).unwrap();
+        assert_eq!(comment, Some("Mixed case table".to_string()));
+    }
+
+    #[test]
     fn test_comment_on_function() {
         let mut conn = setup_test_db();
         
@@ -291,9 +308,17 @@ mod tests {
         ).unwrap();
         
         // Verify comment was stored
-        let function_oid = ObjectResolver::resolve_table_oid("function_calculate_age");
+        let function_oid = function_comment_oid("calculate_age");
         let comment = CommentDdlHandler::get_comment(&conn, function_oid, "pg_proc", 0).unwrap();
         assert_eq!(comment, Some("Calculates age from birth date".to_string()));
+
+        // Removing it uses the same legacy key so old comments stay removable.
+        CommentDdlHandler::handle_comment_ddl(
+            &mut conn,
+            "COMMENT ON FUNCTION calculate_age(date) IS NULL"
+        ).unwrap();
+        let comment = CommentDdlHandler::get_comment(&conn, function_oid, "pg_proc", 0).unwrap();
+        assert_eq!(comment, None);
     }
     
     #[test]

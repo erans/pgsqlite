@@ -42,13 +42,11 @@ async fn test_pg_class_oid_matches_persisted_formula() {
     }).await;
 
     let rows = server.client.query(
-        "SELECT relname FROM pg_catalog.pg_class WHERE relname = 'customers' AND oid = '197947'",
+        "SELECT relname FROM pg_catalog.pg_class WHERE relname = 'customers' AND oid = '1345810366'",
         &[]
     ).await.expect("query should succeed");
 
-    // unicode formula for 'customers':
-    // c=99, u=117, s=115, len=9
-    // (99*1000000 + 117*10000 + 115*100 + 63) % 1000000 + 16384 = 197947
+    // Stable FNV-1a relation OID for 'customers', shared with constraint_populator.
     assert_eq!(rows.len(), 1,
-        "pg_class must use the canonical unicode OID formula that constraint_populator persists");
+        "pg_class must use the canonical relation OID formula that constraint_populator persists");
 }

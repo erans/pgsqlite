@@ -155,7 +155,7 @@ async fn add_table_attributes(
     selected_indices: &[usize],
     already_filtered_by_table: bool,
 ) -> Result<(), PgSqliteError> {
-    let table_oid = generate_oid_from_name(table_name);
+    let table_oid = crate::catalog::oid_registry::relation_oid_for_db(db, table_name).await;
 
     debug!("Getting column info for table: {}", table_name);
     println!("PG_ATTRIBUTE DEBUG: Getting column info for table: {}", table_name);
@@ -623,8 +623,3 @@ fn map_sqlite_to_pg_type(sqlite_type: &str) -> (i32, i16, i32) {
     (oid, attlen, -1) // atttypmod = -1 for no modifier
 }
 
-fn generate_oid_from_name(name: &str) -> u32 {
-    // Must match the formula used by the pg_class view (migration v28) and
-    // constraint_populator::generate_table_oid, so that attrelid joins to pg_class.oid.
-    crate::utils::generate_table_oid(name)
-}

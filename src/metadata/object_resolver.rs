@@ -1,19 +1,36 @@
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use crate::PgSqliteError;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
 use tracing::debug;
 
 /// Resolves database object names to their corresponding OIDs for comment storage
 pub struct ObjectResolver;
 
 impl ObjectResolver {
-    /// Resolve table name to OID for comment storage (`__pgsqlite_comments.object_oid`).
-    /// NOTE: this uses a `DefaultHasher`-based formula, not the pg_class view's unicode
-    /// formula (see `crate::utils::generate_table_oid`), so these OIDs do not match
-    /// `pg_class.oid`. Changing this requires a data migration for already-persisted rows.
+    /// Resolve a table name to the canonical OID used by pg_class and catalog joins.
+    /// Callers that have a connection should resolve the sqlite_master spelling first.
     pub fn resolve_table_oid(table_name: &str) -> i32 {
-        generate_table_oid(table_name)
+        crate::utils::generate_table_oid(table_name) as i32
+    }
+
+    fn canonical_table_name(conn: &Connection, table_name: &str) -> Result<String, PgSqliteError> {
+        conn.query_row(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?1 COLLATE NOCASE LIMIT 1",
+            [table_name],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| PgSqliteError::Protocol(format!("Table '{}' does not exist", table_name)))
+    }
+
+    /// Resolve a possibly differently-cased table name to the OID of its sqlite_master name.
+    pub fn resolve_table_oid_for_connection(
+        conn: &Connection,
+        table_name: &str,
+    ) -> Result<i32, PgSqliteError> {
+        let canonical = Self::canonical_table_name(conn, table_name)?;
+        let oid = crate::catalog::oid_registry::lookup_relation_oid(conn, &canonical)?
+            .unwrap_or_else(|| crate::utils::generate_table_oid(&canonical));
+        Ok(oid as i32)
     }
     
     /// Resolve column to (table_oid, column_number)
@@ -22,8 +39,10 @@ impl ObjectResolver {
         table_name: &str, 
         column_name: &str
     ) -> Result<(i32, i32), PgSqliteError> {
-        let table_oid = Self::resolve_table_oid(table_name);
-        let column_number = Self::get_column_number(conn, table_name, column_name)?;
+        let canonical = Self::canonical_table_name(conn, table_name)?;
+        let table_oid = crate::catalog::oid_registry::lookup_relation_oid(conn, &canonical)?
+            .unwrap_or_else(|| crate::utils::generate_table_oid(&canonical)) as i32;
+        let column_number = Self::get_column_number(conn, &canonical, column_name)?;
         Ok((table_oid, column_number))
     }
     
@@ -35,14 +54,11 @@ impl ObjectResolver {
     ) -> Result<i32, PgSqliteError> {
         debug!("Resolving column number for {}.{}", table_name, column_name);
         
-        // Query PRAGMA table_info to get column info
-        // Note: PRAGMA statements don't support parameters, so we need to format the query
-        let pragma_query = format!("PRAGMA table_info('{}')", table_name);
-        let mut stmt = conn.prepare(&pragma_query)?;
-        let column_info: Vec<(i32, String)> = stmt.query_map([], |row| {
+        let mut stmt = conn.prepare("SELECT cid, name FROM pragma_table_info(?1)")?;
+        let column_info: Vec<(i32, String)> = stmt.query_map([table_name], |row| {
             Ok((
-                row.get::<_, i32>("cid")? + 1, // Convert to 1-based indexing
-                row.get::<_, String>("name")?,
+                row.get::<_, i32>(0)? + 1, // Convert to 1-based indexing
+                row.get::<_, String>(1)?,
             ))
         })?.collect::<Result<Vec<_>, _>>()?;
         
@@ -83,18 +99,6 @@ impl ObjectResolver {
     }
 }
 
-/// Generate a stable OID from a table name using a `DefaultHasher`. This is NOT the same
-/// formula as the pg_class view (`crate::utils::generate_table_oid`); these OIDs do not
-/// join against `pg_class.oid`. Kept as-is because `__pgsqlite_comments.object_oid` rows
-/// already persist values from this formula (see issue #87 follow-up for a data migration).
-fn generate_table_oid(name: &str) -> i32 {
-    let mut hasher = DefaultHasher::new();
-    name.hash(&mut hasher);
-    // Keep it positive and in a reasonable range for OIDs
-    // Use same algorithm as existing catalog system
-    ((hasher.finish() & 0x7FFFFFFF) % 1000000 + 16384) as i32
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -111,9 +115,9 @@ mod tests {
         let oid3 = ObjectResolver::resolve_table_oid("posts");
         assert_ne!(oid1, oid3);
         
-        // OIDs should be in expected range
+        assert_eq!(oid1, crate::utils::generate_table_oid("users") as i32);
         assert!(oid1 >= 16384);
-        assert!(oid1 < 1016384);
+        assert!(oid1 < i32::MAX);
     }
     
     #[test]

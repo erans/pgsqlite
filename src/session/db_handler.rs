@@ -569,6 +569,7 @@ impl DbHandler {
                 .collect();
             
             let query_type = QueryTypeDetector::detect_query_type(query);
+            let ddl_query = crate::catalog::oid_registry::is_ddl_query(query);
             
             let result = match query_type {
                 QueryType::Select => {
@@ -602,7 +603,35 @@ impl DbHandler {
                     }
                 }
                 _ => {
-                    let rows_affected = stmt.execute(rusqlite::params_from_iter(values.iter()))?;
+                    let rows_affected = if ddl_query {
+                        conn.execute_batch("SAVEPOINT __pgsqlite_ddl_registry")?;
+                        let rows = stmt.execute(rusqlite::params_from_iter(values.iter()));
+                        let synced = match rows {
+                            Ok(rows_affected) => {
+                                drop(stmt);
+                                match crate::catalog::oid_registry::sync_after_ddl(conn, query) {
+                                    Ok(()) => conn
+                                        .execute_batch("RELEASE __pgsqlite_ddl_registry")
+                                        .map(|()| rows_affected),
+                                    Err(e) => {
+                                        let _ = conn.execute_batch(
+                                            "ROLLBACK TO __pgsqlite_ddl_registry; RELEASE __pgsqlite_ddl_registry",
+                                        );
+                                        Err(e)
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                let _ = conn.execute_batch(
+                                    "ROLLBACK TO __pgsqlite_ddl_registry; RELEASE __pgsqlite_ddl_registry",
+                                );
+                                Err(e)
+                            }
+                        };
+                        synced?
+                    } else {
+                        stmt.execute(rusqlite::params_from_iter(values.iter()))?
+                    };
                     DbResponse {
                         columns: vec![],
                         rows: vec![],
@@ -1835,7 +1864,7 @@ impl DbHandler {
             {
                 return Ok(DbResponse { columns: vec![], rows: vec![], rows_affected });
             }
-            let rows_affected = conn.execute(&processed_query, [])?;
+            let rows_affected = crate::catalog::oid_registry::execute_with_registry_sync(&conn, query, &processed_query)?;
 
             // Handle CREATE TABLE metadata storage and constraints
             if store_metadata && let Some(table_name) = extract_table_name_from_create(query) {
@@ -1962,7 +1991,7 @@ impl DbHandler {
                     {
                         return Ok(DbResponse { columns: vec![], rows: vec![], rows_affected });
                     }
-                    let rows_affected = conn.execute(&processed_query, [])?;
+                    let rows_affected = crate::catalog::oid_registry::execute_with_registry_sync(&conn, query, &processed_query)?;
 
                     // Handle CREATE TABLE metadata storage
                     if store_metadata && let Some(table_name) = extract_table_name_from_create(query) {
@@ -2058,7 +2087,7 @@ impl DbHandler {
             {
                 return Ok(DbResponse { columns: vec![], rows: vec![], rows_affected });
             }
-            let rows_affected = conn.execute(&processed_query, [])?;
+            let rows_affected = crate::catalog::oid_registry::execute_with_registry_sync(&conn, query, &processed_query)?;
 
             // Handle CREATE TABLE metadata storage and constraints
             if store_metadata && let Some(table_name) = extract_table_name_from_create(query) {
