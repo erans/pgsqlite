@@ -103,8 +103,8 @@ pub fn array_element_type(pg_type: &str) -> String {
         .to_lowercase()
 }
 
-/// Split `NUMERIC(10,2)` into `("NUMERIC", ["10", "2"])`.
-fn split_modifier(upper: &str) -> (&str, Vec<&str>) {
+/// Split `NUMERIC(10,2)` into `("NUMERIC", ["10", "2"], "")`.
+fn split_modifier(upper: &str) -> (&str, Vec<&str>, &str) {
     match (upper.find('('), upper.rfind(')')) {
         (Some(open), Some(close)) if close > open => {
             let base = upper[..open].trim();
@@ -112,9 +112,10 @@ fn split_modifier(upper: &str) -> (&str, Vec<&str>) {
                 .split(',')
                 .map(|p| p.trim())
                 .collect();
-            (base, params)
+            let suffix = upper[close + 1..].trim();
+            (base, params, suffix)
         }
-        _ => (upper.trim(), Vec::new()),
+        _ => (upper.trim(), Vec::new(), ""),
     }
 }
 
@@ -124,14 +125,19 @@ pub fn pg_column_info(pg_type: &str) -> PgColumnInfo {
     // Array types report `ARRAY`, with the element type in udt_name in real
     // PostgreSQL. Checked before modifiers so `NUMERIC(10,2)[]` is an array.
     if let Some(element) = strip_array_suffixes(&upper) {
-        let (element_base, _) = split_modifier(element);
-        let udt_name = udt_name_for_base(element_base)
+        let (element_base, _, suffix) = split_modifier(element);
+        let element_type = if suffix.is_empty() {
+            element_base.to_string()
+        } else {
+            format!("{element_base} {suffix}")
+        };
+        let udt_name = udt_name_for_base(&element_type)
             .map(|name| format!("_{name}"))
             .unwrap_or_else(|| {
-                if element_base.is_empty() {
+                if element_type.is_empty() {
                     "_text".to_string()
                 } else {
-                    format!("_{}", element_base.to_lowercase())
+                    format!("_{}", element_type.to_lowercase())
                 }
             });
         return PgColumnInfo {
@@ -144,10 +150,15 @@ pub fn pg_column_info(pg_type: &str) -> PgColumnInfo {
         };
     }
 
-    let (base, params) = split_modifier(&upper);
+    let (base, params, suffix) = split_modifier(&upper);
+    let base = if suffix.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base} {suffix}")
+    };
     let param = |i: usize| params.get(i).and_then(|p| p.parse::<i32>().ok());
 
-    match base {
+    match base.as_str() {
         "VARCHAR" | "CHARACTER VARYING" => PgColumnInfo {
             data_type: "character varying".to_string(),
             character_maximum_length: param(0),
@@ -337,6 +348,22 @@ mod tests {
         assert_eq!(pg_column_info("BIGINT").udt_name, "int8");
         assert_eq!(pg_column_info("BOOLEAN").udt_name, "bool");
         assert_eq!(pg_column_info("TIMESTAMPTZ").udt_name, "timestamptz");
+        assert_eq!(
+            pg_column_info("TIMESTAMP(6) WITH TIME ZONE").data_type,
+            "timestamp with time zone"
+        );
+        assert_eq!(
+            pg_column_info("TIMESTAMP(6) WITH TIME ZONE").udt_name,
+            "timestamptz"
+        );
+        assert_eq!(
+            pg_column_info("TIME(6) WITH TIME ZONE").udt_name,
+            "timetz"
+        );
+        assert_eq!(
+            pg_column_info("TIMESTAMP(6) WITH TIME ZONE[]").udt_name,
+            "_timestamptz"
+        );
         assert_eq!(pg_column_info("BIT(8)").udt_name, "bit");
         assert_eq!(pg_column_info("BIT(8)").character_maximum_length, None);
         assert_eq!(pg_column_info("BIT VARYING(32)").udt_name, "varbit");

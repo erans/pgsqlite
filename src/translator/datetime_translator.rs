@@ -120,6 +120,10 @@ impl DateTimeTranslator {
         // Wrap SQLite time() function to convert to microseconds since midnight (INTEGER)
         result = TIME_FUNCTION_PATTERN.replace_all(&result, |caps: &regex::Captures| {
             let args = &caps[1];
+            // TIME(6) in a column type declaration is a precision modifier, not a function call.
+            if args.trim().chars().all(|c| c.is_ascii_digit()) {
+                return caps[0].to_string();
+            }
             format!("CAST((strftime('%s', '2000-01-01 ' || time({args})) - strftime('%s', '2000-01-01')) * 1000000 AS INTEGER)")
         }).to_string();
         
@@ -128,6 +132,9 @@ impl DateTimeTranslator {
         let is_create_table = query_upper.contains("CREATE TABLE");
         result = DATETIME_FUNCTION_PATTERN.replace_all(&result, |caps: &regex::Captures| {
             let args = &caps[1];
+            if args.trim().chars().all(|c| c.is_ascii_digit()) {
+                return caps[0].to_string();
+            }
             // Don't process datetime('now') - leave it as-is for CREATE TABLE DEFAULT
             if args.trim() == "'now'" && is_create_table {
                 format!("datetime({args})")

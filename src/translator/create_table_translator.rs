@@ -997,21 +997,37 @@ impl CreateTableTranslator {
         Ok(result)
     }
     
+    fn strip_type_params_for_match(type_str: &str) -> String {
+        let mut out = String::with_capacity(type_str.len());
+        let mut depth = 0usize;
+        for ch in type_str.chars() {
+            match ch {
+                '(' => depth += 1,
+                ')' if depth > 0 => depth -= 1,
+                _ if depth == 0 => out.push(ch),
+                _ => {}
+            }
+        }
+        out.trim().to_string()
+    }
+
     fn is_multiword_type_start(type_str: &str) -> bool {
+        let normalized = Self::strip_type_params_for_match(type_str);
         let start_patterns = [
             "TIMESTAMP WITH", "TIMESTAMP WITHOUT", "TIME WITH", "TIME WITHOUT",
             "DOUBLE PRECISION", "CHARACTER VARYING", "BIT VARYING"
         ];
-        start_patterns.iter().any(|pattern| type_str.starts_with(pattern))
+        start_patterns.iter().any(|pattern| normalized.starts_with(pattern))
     }
     
     fn is_complete_multiword_type(type_str: &str) -> bool {
+        let normalized = Self::strip_type_params_for_match(type_str);
         let complete_types = [
             "TIMESTAMP WITH TIME ZONE", "TIMESTAMP WITHOUT TIME ZONE",
             "TIME WITH TIME ZONE", "TIME WITHOUT TIME ZONE",
             "DOUBLE PRECISION", "CHARACTER VARYING", "BIT VARYING"
         ];
-        complete_types.contains(&type_str)
+        complete_types.contains(&normalized.as_str())
     }
     
     fn is_constraint_keyword(word: &str) -> bool {

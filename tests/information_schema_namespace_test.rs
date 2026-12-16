@@ -592,7 +592,9 @@ async fn character_octet_length_and_udt_name_match_postgresql() {
                 bitflags BIT VARYING(32),
                 bitarr BIT VARYING(4)[],
                 bounded INTEGER[3],
-                bounded2 INTEGER[3][4]
+                bounded2 INTEGER[3][4],
+                ts6 TIMESTAMP(6) WITH TIME ZONE,
+                time6 TIME(6) WITH TIME ZONE
             )",
         )
         .await
@@ -637,6 +639,8 @@ async fn character_octet_length_and_udt_name_match_postgresql() {
             ("bitarr".to_string(), None, None, "_varbit".to_string()),
             ("bounded".to_string(), None, None, "_int4".to_string()),
             ("bounded2".to_string(), None, None, "_int4".to_string()),
+            ("ts6".to_string(), None, None, "timestamptz".to_string()),
+            ("time6".to_string(), None, None, "timetz".to_string()),
         ]
     );
 }

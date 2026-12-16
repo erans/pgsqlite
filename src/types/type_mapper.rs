@@ -514,6 +514,20 @@ impl TypeMapper {
         }
         
         let normalized = pg_type.to_uppercase();
+
+        // Remove parenthesized precision/length modifiers for base-type matching,
+        // so TIMESTAMP(6) WITH TIME ZONE still matches the timestamp spelling.
+        let mut compact = String::with_capacity(normalized.len());
+        let mut depth = 0usize;
+        for ch in normalized.chars() {
+            match ch {
+                '(' => depth += 1,
+                ')' if depth > 0 => depth -= 1,
+                _ if depth == 0 => compact.push(ch),
+                _ => {}
+            }
+        }
+        let compact = compact.trim().to_string();
         
         // Handle parametric types
         if normalized.contains('(')
@@ -530,25 +544,25 @@ impl TypeMapper {
             }
         
         // Handle multi-word types
-        if normalized.starts_with("DOUBLE PRECISION") {
+        if compact.starts_with("DOUBLE PRECISION") {
             return Some("double precision".to_string());
         }
-        if normalized.starts_with("TIME WITH TIME ZONE") {
+        if compact.starts_with("TIME WITH TIME ZONE") {
             return Some("time with time zone".to_string());
         }
-        if normalized.starts_with("TIME WITHOUT TIME ZONE") {
+        if compact.starts_with("TIME WITHOUT TIME ZONE") {
             return Some("time without time zone".to_string());
         }
-        if normalized.starts_with("TIMESTAMP WITH TIME ZONE") {
+        if compact.starts_with("TIMESTAMP WITH TIME ZONE") {
             return Some("timestamp with time zone".to_string());
         }
-        if normalized.starts_with("TIMESTAMP WITHOUT TIME ZONE") {
+        if compact.starts_with("TIMESTAMP WITHOUT TIME ZONE") {
             return Some("timestamp without time zone".to_string());
         }
-        if normalized.starts_with("CHARACTER VARYING") {
+        if compact.starts_with("CHARACTER VARYING") {
             return Some("character varying".to_string());
         }
-        if normalized.starts_with("BIT VARYING") {
+        if compact.starts_with("BIT VARYING") {
             return Some("bit varying".to_string());
         }
         

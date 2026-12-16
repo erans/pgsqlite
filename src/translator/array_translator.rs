@@ -134,7 +134,8 @@ impl ArrayTranslator {
             .collect::<String>()
             .to_ascii_lowercase();
         prefix.starts_with("create table")
-            || prefix.starts_with("create temp")
+            || prefix.starts_with("create temp table")
+            || prefix.starts_with("create temporary table")
             || prefix.starts_with("alter table")
     }
 
@@ -1092,5 +1093,9 @@ mod issue107_tests {
             ArrayTranslator::translate_array_operators(insert).unwrap(),
             insert
         );
+
+        let view = "CREATE TEMP VIEW v AS SELECT tags[1] FROM t";
+        let translated = ArrayTranslator::translate_array_operators(view).unwrap();
+        assert!(translated.contains("json_extract(tags, '$[0]')"));
     }
 }
