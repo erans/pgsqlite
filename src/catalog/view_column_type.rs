@@ -546,7 +546,7 @@ fn suppress_for_join(operator: &JoinOperator) -> Suppress {
         JoinConstraint::Using(columns) => Suppress::Using(
             columns
                 .iter()
-                .filter_map(|name| object_name_last_part(name))
+                .filter_map(object_name_last_part)
                 .map(|name| name.to_lowercase())
                 .collect(),
         ),
