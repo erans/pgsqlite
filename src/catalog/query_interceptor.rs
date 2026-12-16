@@ -2192,12 +2192,11 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
                     }
                 
                 // If we translated the query but it's not a special catalog query,
-                // execute the translated query directly
+                // execute the translated query on the session connection.
                 if query_to_parse != query {
-                    match db.query(&query_to_parse).await {
-                        Ok(response) => return Some(Ok(response)),
-                        Err(e) => return Some(Err(PgSqliteError::Sqlite(e))),
-                    }
+                    return Some(
+                        Self::execute_routed_sql(&db, session.as_ref(), &query_to_parse).await,
+                    );
                 }
             }
             Err(_) => return None,
@@ -2260,6 +2259,9 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
                 | "pg_sequence"
                 | "pg_trigger"
                 | "pg_settings"
+                | "pg_extension"
+                | "pg_inherits"
+                | "pg_authid"
         ) {
             return true;
         }
@@ -3660,6 +3662,61 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
                 }
         }
         false
+    }
+
+    async fn execute_routed_sql(
+        db: &Arc<DbHandler>,
+        session: Option<&Arc<SessionState>>,
+        sql: &str,
+    ) -> Result<DbResponse, PgSqliteError> {
+        if let Some(session) = session {
+            let session_id = session.id;
+            let sql_owned = sql.to_string();
+            db.with_session_connection(&session_id, move |conn| {
+                let mut stmt = conn.prepare(&sql_owned)?;
+                let column_count = stmt.column_count();
+                let columns: Vec<String> = resolve_columns_with_legacy(
+                    &stmt,
+                    &sql_owned,
+                    &HashMap::new(),
+                    &TranslationMetadata::new(),
+                    false,
+                )?
+                .into_iter()
+                .map(|m| m.wire_name)
+                .collect();
+                let rows_result: rusqlite::Result<Vec<Vec<Option<Vec<u8>>>>> = stmt
+                    .query_map([], |row| {
+                        let mut values = Vec::with_capacity(column_count);
+                        for i in 0..column_count {
+                            let value: rusqlite::types::Value = row.get(i)?;
+                            values.push(match value {
+                                rusqlite::types::Value::Null => None,
+                                rusqlite::types::Value::Integer(v) => {
+                                    Some(v.to_string().into_bytes())
+                                }
+                                rusqlite::types::Value::Real(v) => {
+                                    Some(v.to_string().into_bytes())
+                                }
+                                rusqlite::types::Value::Text(v) => Some(v.into_bytes()),
+                                rusqlite::types::Value::Blob(v) => Some(v),
+                            });
+                        }
+                        Ok(values)
+                    })?
+                    .collect();
+                let rows = rows_result?;
+                let rows_affected = rows.len();
+                Ok(DbResponse {
+                    columns,
+                    rows,
+                    rows_affected,
+                })
+            })
+            .await
+        } else {
+            db.query(sql).await.map_err(PgSqliteError::Sqlite)
+        }
     }
 
     /// Check whether any query (including CTEs/subqueries) has a join or comma FROM.

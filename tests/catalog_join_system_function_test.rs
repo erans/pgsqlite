@@ -162,6 +162,36 @@ async fn test_user_table_join_with_system_function_executes_in_sqlite() {
 }
 
 #[tokio::test]
+async fn test_pg_extension_join_returns_explicit_unsupported_error() {
+    let server = setup().await;
+    let result = server.client.query(
+        "SELECT format_type(a.atttypid, -1) FROM pg_extension e \
+         JOIN pg_attribute a ON 1 = 0",
+        &[],
+    ).await;
+    let err = result.expect_err("virtual-only catalog join must return explicit unsupported error");
+    assert!(
+        err.to_string().contains("unsupported catalog JOIN"),
+        "expected explicit unsupported error, got: {err}"
+    );
+}
+
+#[tokio::test]
+async fn test_pg_catalog_join_uses_session_connection_for_temp_tables() {
+    let server = setup().await;
+    server.client.execute("CREATE TEMP TABLE temp_session_tbl (id INTEGER)", &[]).await.unwrap();
+    server.client.execute("INSERT INTO temp_session_tbl VALUES (1)", &[]).await.unwrap();
+    let rows = server.client.query(
+        "SELECT t.id, format_type(25, -1) \
+         FROM temp_session_tbl t JOIN pg_catalog.pg_class c ON c.relname = 'customers' \
+         WHERE t.id = 1",
+        &[],
+    ).await.expect("translated catalog join should execute on session connection");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].get::<_, String>(0), "1");
+}
+
+#[tokio::test]
 async fn test_alias_named_like_system_function_does_not_trigger_shortcut() {
     let server = setup().await;
     let result = server.client.query(
