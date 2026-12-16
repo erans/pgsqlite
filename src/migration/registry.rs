@@ -4113,7 +4113,13 @@ CREATE VIEW information_schema_columns AS
                 NULL as domain_schema,
                 NULL as domain_name,
                 'main' as udt_catalog,
-                'pg_catalog' as udt_schema,
+                CASE WHEN e.type_oid IS NOT NULL THEN
+                    CASE e.namespace_oid
+                        WHEN 11 THEN 'pg_catalog'
+                        WHEN 13000 THEN 'information_schema'
+                        ELSE 'public'
+                    END
+                ELSE 'pg_catalog' END as udt_schema,
                 __pgsqlite_udt_name(COALESCE(s.pg_type, p.type)) as udt_name,
                 NULL as scope_catalog,
                 NULL as scope_schema,
@@ -4135,6 +4141,12 @@ CREATE VIEW information_schema_columns AS
             JOIN pragma_table_info(m.name) p
             LEFT JOIN __pgsqlite_schema s
                 ON s.table_name = m.name AND s.column_name = p.name
+            LEFT JOIN __pgsqlite_enum_types e
+                ON lower(e.type_name) = lower(
+                    CASE WHEN COALESCE(s.pg_type, p.type) LIKE '%[]'
+                         THEN substr(COALESCE(s.pg_type, p.type), 1, length(COALESCE(s.pg_type, p.type)) - 2)
+                         ELSE COALESCE(s.pg_type, p.type) END
+                )
             JOIN pg_namespace n ON n.oid = __pgsqlite_relnamespace(m.name)
             WHERE m.type = 'table'
               AND m.name NOT LIKE 'sqlite_%'

@@ -630,11 +630,28 @@ async fn character_octet_length_and_udt_name_match_postgresql() {
             ("flag".to_string(), None, None, "bool".to_string()),
             ("code".to_string(), Some(1), Some(4), "bpchar".to_string()),
             ("matrix".to_string(), None, None, "_int4".to_string()),
-            ("bits".to_string(), Some(8), None, "bit".to_string()),
-            ("bitflags".to_string(), Some(32), None, "varbit".to_string()),
+            ("bits".to_string(), None, None, "bit".to_string()),
+            ("bitflags".to_string(), None, None, "varbit".to_string()),
             ("bitarr".to_string(), None, None, "_varbit".to_string()),
         ]
     );
+}
+
+#[tokio::test]
+async fn enum_udt_schema_and_name_use_enum_namespace() {
+    let server = setup_test_server().await;
+    let client = &server.client;
+
+    client.simple_query("CREATE TYPE mood AS ENUM ('happy', 'sad')").await.unwrap();
+    client.simple_query("CREATE TABLE enum_udt_probe (m mood)").await.unwrap();
+
+    let row = client.query_one(
+        "SELECT udt_schema, udt_name FROM information_schema.columns \
+         WHERE table_name = 'enum_udt_probe' AND column_name = 'm'",
+        &[],
+    ).await.unwrap();
+    assert_eq!(row.get::<_, String>(0), "public");
+    assert_eq!(row.get::<_, String>(1), "mood");
 }
 
 /// PostgreSQL reports radix 2 for the binary-precision numeric types and 10

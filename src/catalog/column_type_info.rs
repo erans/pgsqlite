@@ -95,29 +95,44 @@ pub fn pg_column_info(pg_type: &str) -> PgColumnInfo {
 
     // Array types report `ARRAY`, with the element type in udt_name in real
     // PostgreSQL. Checked before modifiers so `NUMERIC(10,2)[]` is an array.
-    if upper.ends_with("[]") {
+    if upper.ends_with(']') {
         let mut element = upper.trim();
-        while let Some(stripped) = element.strip_suffix("[]") {
-            element = stripped.trim();
+        let mut saw_array = false;
+        loop {
+            let trimmed = element.trim_end();
+            if !trimmed.ends_with(']') {
+                break;
+            }
+            let Some(open) = trimmed.rfind('[') else {
+                break;
+            };
+            let inside = &trimmed[open + 1..trimmed.len() - 1];
+            if !inside.is_empty() && !inside.chars().all(|c| c.is_ascii_digit()) {
+                break;
+            }
+            saw_array = true;
+            element = trimmed[..open].trim_end();
         }
-        let (element_base, _) = split_modifier(element);
-        let udt_name = udt_name_for_base(element_base)
-            .map(|name| format!("_{name}"))
-            .unwrap_or_else(|| {
-                if element_base.is_empty() {
-                    "_text".to_string()
-                } else {
-                    format!("_{}", element_base.to_lowercase())
-                }
-            });
-        return PgColumnInfo {
-            data_type: "ARRAY".to_string(),
-            character_maximum_length: None,
-            character_octet_length: None,
-            numeric_precision: None,
-            numeric_scale: None,
-            udt_name,
-        };
+        if saw_array {
+            let (element_base, _) = split_modifier(element);
+            let udt_name = udt_name_for_base(element_base)
+                .map(|name| format!("_{name}"))
+                .unwrap_or_else(|| {
+                    if element_base.is_empty() {
+                        "_text".to_string()
+                    } else {
+                        format!("_{}", element_base.to_lowercase())
+                    }
+                });
+            return PgColumnInfo {
+                data_type: "ARRAY".to_string(),
+                character_maximum_length: None,
+                character_octet_length: None,
+                numeric_precision: None,
+                numeric_scale: None,
+                udt_name,
+            };
+        }
     }
 
     let (base, params) = split_modifier(&upper);
@@ -198,7 +213,7 @@ pub fn pg_column_info(pg_type: &str) -> PgColumnInfo {
         "JSONB" => PgColumnInfo::plain("jsonb", "jsonb"),
         "BIT" => PgColumnInfo {
             data_type: "bit".to_string(),
-            character_maximum_length: param(0),
+            character_maximum_length: None,
             character_octet_length: None,
             numeric_precision: None,
             numeric_scale: None,
@@ -206,7 +221,7 @@ pub fn pg_column_info(pg_type: &str) -> PgColumnInfo {
         },
         "BIT VARYING" | "VARBIT" => PgColumnInfo {
             data_type: "bit varying".to_string(),
-            character_maximum_length: param(0),
+            character_maximum_length: None,
             character_octet_length: None,
             numeric_precision: None,
             numeric_scale: None,
@@ -289,6 +304,8 @@ mod tests {
         assert_eq!(pg_column_info("TEXT[]").udt_name, "_text");
         assert_eq!(pg_column_info("INTEGER[]").udt_name, "_int4");
         assert_eq!(pg_column_info("INTEGER[][]").udt_name, "_int4");
+        assert_eq!(pg_column_info("INTEGER[3]").udt_name, "_int4");
+        assert_eq!(pg_column_info("INTEGER[3][4]").udt_name, "_int4");
         assert_eq!(pg_column_info("NUMERIC(10,2)[]").udt_name, "_numeric");
     }
 
@@ -312,7 +329,9 @@ mod tests {
         assert_eq!(pg_column_info("BOOLEAN").udt_name, "bool");
         assert_eq!(pg_column_info("TIMESTAMPTZ").udt_name, "timestamptz");
         assert_eq!(pg_column_info("BIT(8)").udt_name, "bit");
+        assert_eq!(pg_column_info("BIT(8)").character_maximum_length, None);
         assert_eq!(pg_column_info("BIT VARYING(32)").udt_name, "varbit");
+        assert_eq!(pg_column_info("BIT VARYING(32)").character_maximum_length, None);
         assert_eq!(pg_column_info("BIT(8)[]").udt_name, "_bit");
         assert_eq!(pg_column_info("BIT VARYING(32)[]").udt_name, "_varbit");
     }

@@ -1420,6 +1420,27 @@ impl CatalogInterceptor {
                             let numeric_precision = column_info.numeric_precision;
                             let numeric_scale = column_info.numeric_scale;
                             let udt_name = column_info.udt_name;
+                            let enum_type = pg_type.trim().trim_end_matches("[]").to_string();
+                            let enum_namespace: Option<i32> = db.connection_manager()
+                                .execute_with_session(session_id, |conn| {
+                                    let exists: i32 = conn.query_row(
+                                        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='__pgsqlite_enum_types'",
+                                        [], |row| row.get(0)).unwrap_or(0);
+                                    if exists == 0 {
+                                        return Ok(None);
+                                    }
+                                    let mut stmt = conn.prepare(
+                                        "SELECT namespace_oid FROM __pgsqlite_enum_types WHERE type_name = ? COLLATE NOCASE LIMIT 1"
+                                    )?;
+                                    let ns = stmt.query_row([&enum_type], |row| row.get::<_, i32>(0)).ok();
+                                    Ok(ns)
+                                }).unwrap_or(None);
+                            let udt_schema = match enum_namespace {
+                                Some(11) => "pg_catalog",
+                                Some(13000) => "information_schema",
+                                Some(_) => "public",
+                                None => "pg_catalog",
+                            };
 
                             // Determine nullability
                             let is_nullable = if not_null || is_primary_key { "NO" } else { "YES" };
@@ -1463,7 +1484,7 @@ impl CatalogInterceptor {
                                 None,                                                    // domain_schema
                                 None,                                                    // domain_name
                                 Some("main".to_string().into_bytes()),                  // udt_catalog
-                                Some("pg_catalog".to_string().into_bytes()),            // udt_schema
+                                Some(udt_schema.to_string().into_bytes()),              // udt_schema
                                 Some(udt_name.clone().into_bytes()),                    // udt_name
                                 None,                                                    // scope_catalog
                                 None,                                                    // scope_schema
