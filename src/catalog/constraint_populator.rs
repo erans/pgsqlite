@@ -232,9 +232,10 @@ fn populate_column_defaults(conn: &Connection, table_name: &str, create_sql: &st
 fn populate_table_indexes(conn: &Connection, table_name: &str, table_oid: &str) -> Result<()> {
     // First, get table columns to map column names to numbers (1-based like PostgreSQL)
     let mut column_map = std::collections::HashMap::new();
-    let query = format!("PRAGMA table_info({})", table_name);
-    let mut column_stmt = conn.prepare(&query)?;
-    let column_rows = column_stmt.query_map([], |row| {
+    let mut column_stmt = conn.prepare(
+        "SELECT cid, name, type, \"notnull\", dflt_value, pk FROM pragma_table_info(?1)",
+    )?;
+    let column_rows = column_stmt.query_map([table_name], |row| {
         let cid: i32 = row.get(0)?;
         let name: String = row.get(1)?;
         Ok((name, cid + 1)) // Convert to 1-based like PostgreSQL attnum
@@ -245,10 +246,11 @@ fn populate_table_indexes(conn: &Connection, table_name: &str, table_oid: &str) 
         column_map.insert(name, attnum);
     }
 
-    // Get indexes using PRAGMA index_list
-    let query = format!("PRAGMA index_list({})", table_name);
-    let mut index_stmt = conn.prepare(&query)?;
-    let index_rows = index_stmt.query_map([], |row| {
+    // Get indexes using pragma_index_list(?1)
+    let mut index_stmt = conn.prepare(
+        "SELECT seq, name, \"unique\", origin, partial FROM pragma_index_list(?1)",
+    )?;
+    let index_rows = index_stmt.query_map([table_name], |row| {
         let seq: i32 = row.get(0)?;
         let name: String = row.get(1)?;
         let is_unique: bool = row.get(2)?;
@@ -268,10 +270,11 @@ fn populate_table_indexes(conn: &Connection, table_name: &str, table_oid: &str) 
         // pg_class includes indexes, so indexrelid must use the relation OID formula.
         let index_oid = generate_table_oid(&index_name);
 
-        // Get column information for this index using PRAGMA index_info
-        let query = format!("PRAGMA index_info({})", index_name);
-        let mut info_stmt = conn.prepare(&query)?;
-        let info_rows = info_stmt.query_map([], |row| {
+        // Get column information for this index using pragma_index_info(?1)
+        let mut info_stmt = conn.prepare(
+            "SELECT seqno, cid, name FROM pragma_index_info(?1)",
+        )?;
+        let info_rows = info_stmt.query_map([&index_name], |row| {
             let seqno: i32 = row.get(0)?;
             let cid: i32 = row.get(1)?;
             let name: Option<String> = row.get(2)?;
@@ -600,9 +603,10 @@ fn populate_table_dependencies(conn: &Connection, table_name: &str, table_oid: &
     debug!("Populating dependencies for table: {}", table_name);
 
     // Get table columns to find INTEGER PRIMARY KEY (acts like SERIAL in SQLite)
-    let query = format!("PRAGMA table_info({})", table_name);
-    let mut column_stmt = conn.prepare(&query)?;
-    let column_rows = column_stmt.query_map([], |row| {
+    let mut column_stmt = conn.prepare(
+        "SELECT cid, name, type, \"notnull\", dflt_value, pk FROM pragma_table_info(?1)",
+    )?;
+    let column_rows = column_stmt.query_map([table_name], |row| {
         let cid: i32 = row.get(0)?;
         let name: String = row.get(1)?;
         let column_type: String = row.get(2)?;

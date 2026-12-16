@@ -87,7 +87,9 @@ fn test_v32_migration_rewrites_colliding_persisted_oids() {
         "CREATE TABLE orders (id INTEGER PRIMARY KEY, only_orders TEXT DEFAULT 'x');\
          CREATE TABLE orderz (id INTEGER PRIMARY KEY, only_orderz TEXT);\
          CREATE TABLE items (id INTEGER PRIMARY KEY, order_id INTEGER REFERENCES orders(id));\
-         CREATE INDEX idx_orders_only ON orders(only_orders);",
+         CREATE INDEX idx_orders_only ON orders(only_orders);\
+         CREATE TABLE \"weird table\" (id INTEGER PRIMARY KEY, val TEXT);\
+         CREATE INDEX \"idx order\" ON \"weird table\"(val);",
     ).unwrap();
 
     // Simulate the pre-v32 persisted catalog: both colliding names share 166426.
@@ -144,6 +146,13 @@ fn test_v32_migration_rewrites_colliding_persisted_oids() {
     ).unwrap();
     assert_eq!(indexrelid, expected_index_oid);
     assert_eq!(indrelid, orders_oid);
+
+    let weird_index_oid = generate_table_oid("idx order").to_string();
+    let weird_index_count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pg_index WHERE indexrelid = ?1",
+        [&weird_index_oid], |r| r.get(0),
+    ).unwrap();
+    assert_eq!(weird_index_count, 1, "quoted index names must survive catalog rebuild");
 
     let (objid, refobjid): (String, String) = conn.query_row(
         "SELECT objid, refobjid FROM pg_depend WHERE refobjid = ?1",

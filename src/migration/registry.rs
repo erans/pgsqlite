@@ -3531,9 +3531,7 @@ fn migrate_v32_canonical_relation_oids(conn: &rusqlite::Connection) -> anyhow::R
             rows.collect::<std::result::Result<Vec<String>, rusqlite::Error>>()?
         };
         for table in tables {
-            if let Err(e) = crate::catalog::constraint_populator::populate_constraints_for_table(conn, &table) {
-                tracing::warn!("v32: failed to rebuild catalog metadata for {}: {}", table, e);
-            }
+            crate::catalog::constraint_populator::populate_constraints_for_table(conn, &table)?;
         }
 
         // Explicit indexes on internal __pgsqlite_* tables were also written by the old
