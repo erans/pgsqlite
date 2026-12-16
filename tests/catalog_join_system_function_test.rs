@@ -230,6 +230,32 @@ async fn test_derived_relation_join_with_format_type_is_sqlite_routable() {
 }
 
 #[tokio::test]
+async fn test_pg_type_namespace_join_qualifier_aware_where_is_correct() {
+    let server = setup().await;
+    let rows = server.client.query(
+        "SELECT t.typname FROM pg_type t JOIN pg_namespace n \
+         ON t.typnamespace = n.oid WHERE n.oid = 11 ORDER BY t.typname LIMIT 1",
+        &[],
+    ).await.expect("namespace-qualified filter should be evaluated in SQLite");
+    assert_eq!(rows.len(), 1);
+    let name: String = rows[0].get(0);
+    assert!(!name.is_empty());
+}
+
+#[tokio::test]
+async fn test_pg_type_namespace_join_projection_uses_sqlite_when_needed() {
+    let server = setup().await;
+    let rows = server.client.query(
+        "SELECT CAST(n.oid AS TEXT) FROM pg_type t JOIN pg_namespace n \
+         ON t.typnamespace = n.oid WHERE t.oid = 25",
+        &[],
+    ).await.expect("namespace projection should execute in SQLite");
+    assert_eq!(rows.len(), 1);
+    let ns_oid: String = rows[0].get(0);
+    assert_eq!(ns_oid, "11");
+}
+
+#[tokio::test]
 async fn test_pg_type_namespace_join_evaluates_namespace_predicate() {
     let server = setup().await;
     let rows = server.client.query(

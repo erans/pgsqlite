@@ -2226,78 +2226,188 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
     }
 
     fn is_supported_pg_type_join(query: &Query) -> bool {
-        let value = if let SetExpr::Select(select) = &*query.body
-            && select.from.len() == 1
-            && !select.from[0].joins.is_empty()
-            && matches!(
-                &select.from[0].relation,
-                TableFactor::Table { name, .. }
-                    if name.to_string().to_lowercase().contains("pg_type")
-            )
-            && (select.selection.is_none()
-                || matches!(
-                    &select.selection,
-                    Some(Expr::BinaryOp { left, op: sqlparser::ast::BinaryOperator::Eq, right, .. })
-                        if matches!(
-                            left.as_ref(),
-                            Expr::Identifier(ident) if ident.value.eq_ignore_ascii_case("oid")
-                        ) || matches!(
-                            left.as_ref(),
-                            Expr::CompoundIdentifier(parts) if parts.last().is_some_and(|p| p.value.eq_ignore_ascii_case("oid"))
-                        )
-                        && matches!(
-                            right.as_ref(),
-                            Expr::Value(v)
-                                if matches!(
-                                    v.value,
-                                    sqlparser::ast::Value::Number(_, _)
-                                        | sqlparser::ast::Value::Placeholder(_)
-                                        | sqlparser::ast::Value::Null
-                                        | sqlparser::ast::Value::SingleQuotedString(_)
-                                )
-                        )
-                ))
-        {
-            fn is_column(expr: &Expr) -> bool {
-                matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_))
+        use sqlparser::ast::{JoinConstraint, JoinOperator};
+        let SetExpr::Select(select) = &*query.body else {
+            return false;
+        };
+        if select.from.len() != 1 || select.from[0].joins.is_empty() {
+            return false;
+        }
+        let TableFactor::Table { name: main_name, alias: main_alias_opt, .. } =
+            &select.from[0].relation
+        else {
+            return false;
+        };
+        let base_name = |name: &ObjectName| -> String {
+            name.0
+                .last()
+                .and_then(|part| part.as_ident())
+                .map(|ident| ident.value.to_lowercase())
+                .unwrap_or_default()
+        };
+        let main_base = base_name(main_name);
+        if !main_base.contains("pg_type") {
+            return false;
+        }
+        let main_alias = main_alias_opt
+            .as_ref()
+            .map(|alias| alias.name.value.to_lowercase())
+            .unwrap_or_else(|| main_base.clone());
+
+        fn col_ref(expr: &Expr, main_alias: &str) -> Option<(String, String)> {
+            match expr {
+                Expr::Identifier(ident) => {
+                    Some((main_alias.to_string(), ident.value.to_lowercase()))
+                }
+                Expr::CompoundIdentifier(parts) if parts.len() >= 2 => Some((
+                    parts[parts.len() - 2].value.to_lowercase(),
+                    parts.last()?.value.to_lowercase(),
+                )),
+                _ => None,
             }
-            fn constraint_ok(operator: &sqlparser::ast::JoinOperator) -> bool {
-                use sqlparser::ast::{JoinConstraint, JoinOperator};
-                let constraint = match operator {
-                    JoinOperator::Join(c)
-                    | JoinOperator::Inner(c)
-                    | JoinOperator::Left(c)
-                    | JoinOperator::LeftOuter(c) => c,
-                    _ => return false,
-                };
-                matches!(
-                    constraint,
-                    JoinConstraint::On(Expr::BinaryOp { left, op: sqlparser::ast::BinaryOperator::Eq, right, .. })
-                        if is_column(left) && is_column(right)
-                )
+        }
+
+        let mut ns_aliases = Vec::new();
+        let mut range_aliases = Vec::new();
+        for join in &select.from[0].joins {
+            let TableFactor::Table { name, alias, .. } = &join.relation else {
+                return false;
+            };
+            let join_base = base_name(name);
+            let join_alias = alias
+                .as_ref()
+                .map(|a| a.name.value.to_lowercase())
+                .unwrap_or_else(|| join_base.clone());
+            let is_range = join_base.contains("pg_range");
+            let is_ns = join_base.contains("pg_namespace");
+            if !is_range && !is_ns {
+                return false;
             }
-            select.from[0].joins.iter().all(|join| match &join.relation {
-                TableFactor::Table { name, .. } => {
-                    let name = name.to_string().to_lowercase();
-                    if !constraint_ok(&join.join_operator) {
+
+            let constraint = match &join.join_operator {
+                JoinOperator::Join(c)
+                | JoinOperator::Inner(c)
+                | JoinOperator::Left(c)
+                | JoinOperator::LeftOuter(c) => c,
+                _ => return false,
+            };
+            let JoinConstraint::On(Expr::BinaryOp {
+                left,
+                op: sqlparser::ast::BinaryOperator::Eq,
+                right,
+                ..
+            }) = constraint
+            else {
+                return false;
+            };
+            let (Some(a), Some(b)) = (
+                col_ref(left, &main_alias),
+                col_ref(right, &main_alias),
+            ) else {
+                return false;
+            };
+            if is_ns {
+                let ok = (a == (main_alias.clone(), "typnamespace".to_string())
+                    && b == (join_alias.clone(), "oid".to_string()))
+                    || (b == (main_alias.clone(), "typnamespace".to_string())
+                        && a == (join_alias.clone(), "oid".to_string()));
+                if !ok {
+                    return false;
+                }
+                ns_aliases.push(join_alias);
+            } else {
+                if !matches!(
+                    join.join_operator,
+                    JoinOperator::Left(_) | JoinOperator::LeftOuter(_)
+                ) {
+                    return false;
+                }
+                let ok = (a == (main_alias.clone(), "oid".to_string())
+                    && b == (join_alias.clone(), "rngtypid".to_string()))
+                    || (b == (main_alias.clone(), "oid".to_string())
+                        && a == (join_alias.clone(), "rngtypid".to_string()));
+                if !ok {
+                    return false;
+                }
+                range_aliases.push(join_alias);
+            }
+        }
+
+        let main_cols = [
+            "oid",
+            "typname",
+            "typtype",
+            "typelem",
+            "typbasetype",
+            "typrelid",
+            "typarray",
+        ];
+        for item in &select.projection {
+            let expr = match item {
+                SelectItem::UnnamedExpr(expr)
+                | SelectItem::ExprWithAlias { expr, .. } => expr,
+                _ => return false,
+            };
+            match expr {
+                Expr::Identifier(ident) => {
+                    if !main_cols.contains(&ident.value.to_lowercase().as_str()) {
                         return false;
                     }
-                    if name.contains("pg_range") {
-                        matches!(
-                            join.join_operator,
-                            sqlparser::ast::JoinOperator::Left(_)
-                                | sqlparser::ast::JoinOperator::LeftOuter(_)
-                        )
+                }
+                Expr::CompoundIdentifier(parts) if parts.len() >= 2 => {
+                    let qualifier = parts[parts.len() - 2].value.to_lowercase();
+                    let column = parts.last().unwrap().value.to_lowercase();
+                    if qualifier == main_alias {
+                        if !main_cols.contains(&column.as_str()) {
+                            return false;
+                        }
+                    } else if ns_aliases.contains(&qualifier) {
+                        if column != "nspname" {
+                            return false;
+                        }
+                    } else if range_aliases.contains(&qualifier) {
+                        if column != "rngsubtype" {
+                            return false;
+                        }
                     } else {
-                        name.contains("pg_namespace")
+                        return false;
                     }
                 }
-                _ => false,
-            })
-        } else {
-            false
-        };
-        value
+                _ => return false,
+            }
+        }
+
+        if let Some(selection) = &select.selection {
+            let Expr::BinaryOp {
+                left,
+                op: sqlparser::ast::BinaryOperator::Eq,
+                right,
+                ..
+            } = selection
+            else {
+                return false;
+            };
+            let Some((qualifier, column)) = col_ref(left, &main_alias) else {
+                return false;
+            };
+            if qualifier != main_alias || column != "oid" {
+                return false;
+            }
+            let value_ok = matches!(
+                right.as_ref(),
+                Expr::Value(v)
+                    if matches!(
+                        v.value,
+                        sqlparser::ast::Value::Number(_, _)
+                            | sqlparser::ast::Value::Placeholder(_)
+                            | sqlparser::ast::Value::Null
+                    )
+            );
+            if !value_ok {
+                return false;
+            }
+        }
+        true
     }
 
     fn is_handler_only_catalog_relation(name: &str) -> bool {
