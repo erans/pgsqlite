@@ -4143,9 +4143,7 @@ CREATE VIEW information_schema_columns AS
                 ON s.table_name = m.name AND s.column_name = p.name
             LEFT JOIN __pgsqlite_enum_types e
                 ON lower(e.type_name) = lower(
-                    CASE WHEN COALESCE(s.pg_type, p.type) LIKE '%[]'
-                         THEN substr(COALESCE(s.pg_type, p.type), 1, length(COALESCE(s.pg_type, p.type)) - 2)
-                         ELSE COALESCE(s.pg_type, p.type) END
+                    __pgsqlite_array_element_type(COALESCE(s.pg_type, p.type))
                 )
             JOIN pg_namespace n ON n.oid = __pgsqlite_relnamespace(m.name)
             WHERE m.type = 'table'

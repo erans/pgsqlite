@@ -1420,7 +1420,7 @@ impl CatalogInterceptor {
                             let numeric_precision = column_info.numeric_precision;
                             let numeric_scale = column_info.numeric_scale;
                             let udt_name = column_info.udt_name;
-                            let enum_type = pg_type.trim().trim_end_matches("[]").to_string();
+                            let enum_type = crate::catalog::column_type_info::array_element_type(&pg_type);
                             let enum_namespace: Option<i32> = db.connection_manager()
                                 .execute_with_session(session_id, |conn| {
                                     let exists: i32 = conn.query_row(

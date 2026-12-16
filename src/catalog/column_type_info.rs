@@ -75,6 +75,34 @@ fn udt_name_for_base(base: &str) -> Option<&'static str> {
     }
 }
 
+fn strip_array_suffixes(input: &str) -> Option<&str> {
+    let mut element = input.trim();
+    let mut saw_array = false;
+    loop {
+        let trimmed = element.trim_end();
+        if !trimmed.ends_with(']') {
+            break;
+        }
+        let Some(open) = trimmed.rfind('[') else {
+            break;
+        };
+        let inside = &trimmed[open + 1..trimmed.len() - 1];
+        if !inside.is_empty() && !inside.chars().all(|c| c.is_ascii_digit()) {
+            break;
+        }
+        saw_array = true;
+        element = trimmed[..open].trim_end();
+    }
+    saw_array.then_some(element)
+}
+
+/// Strip all trailing array dimensions from a declared type string.
+pub fn array_element_type(pg_type: &str) -> String {
+    strip_array_suffixes(pg_type)
+        .unwrap_or(pg_type.trim())
+        .to_lowercase()
+}
+
 /// Split `NUMERIC(10,2)` into `("NUMERIC", ["10", "2"])`.
 fn split_modifier(upper: &str) -> (&str, Vec<&str>) {
     match (upper.find('('), upper.rfind(')')) {
@@ -95,44 +123,25 @@ pub fn pg_column_info(pg_type: &str) -> PgColumnInfo {
 
     // Array types report `ARRAY`, with the element type in udt_name in real
     // PostgreSQL. Checked before modifiers so `NUMERIC(10,2)[]` is an array.
-    if upper.ends_with(']') {
-        let mut element = upper.trim();
-        let mut saw_array = false;
-        loop {
-            let trimmed = element.trim_end();
-            if !trimmed.ends_with(']') {
-                break;
-            }
-            let Some(open) = trimmed.rfind('[') else {
-                break;
-            };
-            let inside = &trimmed[open + 1..trimmed.len() - 1];
-            if !inside.is_empty() && !inside.chars().all(|c| c.is_ascii_digit()) {
-                break;
-            }
-            saw_array = true;
-            element = trimmed[..open].trim_end();
-        }
-        if saw_array {
-            let (element_base, _) = split_modifier(element);
-            let udt_name = udt_name_for_base(element_base)
-                .map(|name| format!("_{name}"))
-                .unwrap_or_else(|| {
-                    if element_base.is_empty() {
-                        "_text".to_string()
-                    } else {
-                        format!("_{}", element_base.to_lowercase())
-                    }
-                });
-            return PgColumnInfo {
-                data_type: "ARRAY".to_string(),
-                character_maximum_length: None,
-                character_octet_length: None,
-                numeric_precision: None,
-                numeric_scale: None,
-                udt_name,
-            };
-        }
+    if let Some(element) = strip_array_suffixes(&upper) {
+        let (element_base, _) = split_modifier(element);
+        let udt_name = udt_name_for_base(element_base)
+            .map(|name| format!("_{name}"))
+            .unwrap_or_else(|| {
+                if element_base.is_empty() {
+                    "_text".to_string()
+                } else {
+                    format!("_{}", element_base.to_lowercase())
+                }
+            });
+        return PgColumnInfo {
+            data_type: "ARRAY".to_string(),
+            character_maximum_length: None,
+            character_octet_length: None,
+            numeric_precision: None,
+            numeric_scale: None,
+            udt_name,
+        };
     }
 
     let (base, params) = split_modifier(&upper);

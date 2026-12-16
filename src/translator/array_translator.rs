@@ -126,6 +126,18 @@ impl ArrayTranslator {
         false
     }
     
+    fn is_table_ddl(sql: &str) -> bool {
+        let prefix = sql
+            .trim_start()
+            .chars()
+            .take(32)
+            .collect::<String>()
+            .to_ascii_lowercase();
+        prefix.starts_with("create table")
+            || prefix.starts_with("create temp")
+            || prefix.starts_with("alter table")
+    }
+
     /// Translate array operators in SQL statement
     pub fn translate_array_operators(sql: &str) -> Result<String, PgSqliteError> {
         // Early exit: if no array functions/operators detected, return unchanged
@@ -134,13 +146,16 @@ impl ArrayTranslator {
         }
         
         let mut result = sql.to_string();
+        let is_ddl = Self::is_table_ddl(&result);
         
         // Translate ARRAY[...] literals first (most specific)
         result = Self::translate_array_literals(&result)?;
         
-        // Translate array subscript access
-        result = Self::translate_array_subscript(&result)?;
-        result = Self::translate_array_slice(&result)?;
+        // Translate array subscript access (skip column type dimensions in DDL)
+        if !is_ddl {
+            result = Self::translate_array_subscript(&result)?;
+            result = Self::translate_array_slice(&result)?;
+        }
         
         // Translate ANY/ALL operators
         result = Self::translate_any_operator(&result)?;
@@ -164,13 +179,16 @@ impl ArrayTranslator {
         
         let mut result = sql.to_string();
         let mut metadata = TranslationMetadata::new();
+        let is_ddl = Self::is_table_ddl(&result);
         
         // Translate ARRAY[...] literals first (most specific)
         result = Self::translate_array_literals(&result)?;
         
-        // Translate array subscript access
-        result = Self::translate_array_subscript(&result)?;
-        result = Self::translate_array_slice(&result)?;
+        // Translate array subscript access (skip column type dimensions in DDL)
+        if !is_ddl {
+            result = Self::translate_array_subscript(&result)?;
+            result = Self::translate_array_slice(&result)?;
+        }
         
         // Translate ANY/ALL operators
         result = Self::translate_any_operator(&result)?;
@@ -251,35 +269,81 @@ impl ArrayTranslator {
     }
     
     /// Translate array subscript access: array[1] -> json_extract(array, '$[0]')
+    fn is_in_quoted_literal(sql: &str, position: usize) -> bool {
+        let bytes = sql.as_bytes();
+        let mut in_single = false;
+        let mut in_double = false;
+        let mut i = 0;
+        while i < position && i < bytes.len() {
+            match bytes[i] {
+                b'\'' if in_single => {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                        i += 1;
+                    } else {
+                        in_single = false;
+                    }
+                }
+                b'\'' if !in_double => in_single = true,
+                b'"' if in_double => {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                        i += 1;
+                    } else {
+                        in_double = false;
+                    }
+                }
+                b'"' if !in_single => in_double = true,
+                _ => {}
+            }
+            i += 1;
+        }
+        in_single || in_double
+    }
+
     fn translate_array_subscript(sql: &str) -> Result<String, PgSqliteError> {
-        let mut result = sql.to_string();
-        
-        while let Some(captures) = ARRAY_SUBSCRIPT_REGEX.captures(&result) {
+        let mut replacements = Vec::new();
+        for captures in ARRAY_SUBSCRIPT_REGEX.captures_iter(sql) {
+            let Some(full) = captures.get(0) else { continue };
+            if Self::is_in_quoted_literal(sql, full.start()) {
+                continue;
+            }
             let array_col = &captures[1];
             let index: usize = captures[2].parse().unwrap_or(1);
             // PostgreSQL arrays are 1-based, JSON arrays are 0-based
             let json_index = if index > 0 { index - 1 } else { 0 };
-            
-            let replacement = format!("json_extract({array_col}, '$[{json_index}]')");
-            result = result.replace(&captures[0], &replacement);
+            replacements.push((
+                full.start(),
+                full.end(),
+                format!("json_extract({array_col}, '$[{json_index}]')"),
+            ));
         }
-        
+        let mut result = sql.to_string();
+        for (start, end, replacement) in replacements.into_iter().rev() {
+            result.replace_range(start..end, &replacement);
+        }
         Ok(result)
     }
     
     /// Translate array slice access: array[1:3] -> array_slice(array, 1, 3)
     fn translate_array_slice(sql: &str) -> Result<String, PgSqliteError> {
-        let mut result = sql.to_string();
-        
-        while let Some(captures) = ARRAY_SLICE_REGEX.captures(&result) {
+        let mut replacements = Vec::new();
+        for captures in ARRAY_SLICE_REGEX.captures_iter(sql) {
+            let Some(full) = captures.get(0) else { continue };
+            if Self::is_in_quoted_literal(sql, full.start()) {
+                continue;
+            }
             let array_col = &captures[1];
             let start = &captures[2];
             let end = &captures[3];
-            
-            let replacement = format!("array_slice({array_col}, {start}, {end})");
-            result = result.replace(&captures[0], &replacement);
+            replacements.push((
+                full.start(),
+                full.end(),
+                format!("array_slice({array_col}, {start}, {end})"),
+            ));
         }
-        
+        let mut result = sql.to_string();
+        for (start, end, replacement) in replacements.into_iter().rev() {
+            result.replace_range(start..end, &replacement);
+        }
         Ok(result)
     }
     
@@ -1009,5 +1073,24 @@ mod tests {
         let sql = "SELECT ARRAY['new'] || tags AS extended";
         let result = ArrayTranslator::translate_array_operators(sql).unwrap();
         assert!(result.contains("[\"new\"]"));
+    }
+}
+#[cfg(test)]
+mod issue107_tests {
+    use super::*;
+
+    #[test]
+    fn bounded_array_types_are_not_subscripts() {
+        let ddl = "CREATE TABLE t (a INTEGER[3], b TEXT[2][4])";
+        assert_eq!(
+            ArrayTranslator::translate_array_operators(ddl).unwrap(),
+            ddl
+        );
+
+        let insert = "INSERT INTO __pgsqlite_schema VALUES ('t', 'a', 'INTEGER[3]', 'TEXT')";
+        assert_eq!(
+            ArrayTranslator::translate_array_operators(insert).unwrap(),
+            insert
+        );
     }
 }

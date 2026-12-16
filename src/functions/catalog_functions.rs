@@ -135,6 +135,16 @@ pub fn register_catalog_functions(conn: &Connection) -> Result<()> {
     register_column_info_fn!("__pgsqlite_numeric_scale", numeric_scale);
 
     conn.create_scalar_function(
+        "__pgsqlite_array_element_type",
+        1,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            let pg_type: Option<String> = ctx.get(0)?;
+            Ok(pg_type.map(|t| crate::catalog::column_type_info::array_element_type(&t)))
+        },
+    )?;
+
+    conn.create_scalar_function(
         "__pgsqlite_udt_name",
         1,
         FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,

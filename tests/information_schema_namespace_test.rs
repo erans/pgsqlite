@@ -590,7 +590,9 @@ async fn character_octet_length_and_udt_name_match_postgresql() {
                 matrix INTEGER[][],
                 bits BIT(8),
                 bitflags BIT VARYING(32),
-                bitarr BIT VARYING(4)[]
+                bitarr BIT VARYING(4)[],
+                bounded INTEGER[3],
+                bounded2 INTEGER[3][4]
             )",
         )
         .await
@@ -633,6 +635,8 @@ async fn character_octet_length_and_udt_name_match_postgresql() {
             ("bits".to_string(), None, None, "bit".to_string()),
             ("bitflags".to_string(), None, None, "varbit".to_string()),
             ("bitarr".to_string(), None, None, "_varbit".to_string()),
+            ("bounded".to_string(), None, None, "_int4".to_string()),
+            ("bounded2".to_string(), None, None, "_int4".to_string()),
         ]
     );
 }
@@ -643,15 +647,21 @@ async fn enum_udt_schema_and_name_use_enum_namespace() {
     let client = &server.client;
 
     client.simple_query("CREATE TYPE mood AS ENUM ('happy', 'sad')").await.unwrap();
-    client.simple_query("CREATE TABLE enum_udt_probe (m mood)").await.unwrap();
+    client.simple_query("CREATE TABLE enum_udt_probe (m mood, m2 mood[][], m3 mood[2])").await.unwrap();
 
-    let row = client.query_one(
-        "SELECT udt_schema, udt_name FROM information_schema.columns \
-         WHERE table_name = 'enum_udt_probe' AND column_name = 'm'",
+    let rows = client.query(
+        "SELECT column_name, udt_schema, udt_name FROM information_schema.columns \
+         WHERE table_name = 'enum_udt_probe' ORDER BY ordinal_position",
         &[],
     ).await.unwrap();
-    assert_eq!(row.get::<_, String>(0), "public");
-    assert_eq!(row.get::<_, String>(1), "mood");
+    let got: Vec<(String, String, String)> = rows.iter().map(|row| {
+        (row.get::<_, String>(0), row.get::<_, String>(1), row.get::<_, String>(2))
+    }).collect();
+    assert_eq!(got, vec![
+        ("m".to_string(), "public".to_string(), "mood".to_string()),
+        ("m2".to_string(), "public".to_string(), "_mood".to_string()),
+        ("m3".to_string(), "public".to_string(), "_mood".to_string()),
+    ]);
 }
 
 /// PostgreSQL reports radix 2 for the binary-precision numeric types and 10
