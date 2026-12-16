@@ -123,34 +123,24 @@ fn resolve_view_column(
     let Statement::CreateView { query, columns, .. } = statements.first()? else {
         return None;
     };
-    let select = query.body.as_select()?;
-    let ctes = merged_ctes(&CteMap::new(), query.with.as_ref());
-    let sources = collect_sources(select, &ctes);
     let explicit_ordinal = columns
         .iter()
         .position(|column| column.name.value.eq_ignore_ascii_case(target_column));
     let target_ordinal = explicit_ordinal.unwrap_or(view_ordinal);
 
-    if let Some(projection_column) =
-        expanded_projection_columns(connection, select, &sources, &ctes, depth)
-            .into_iter()
-            .nth(target_ordinal)
+    if let Some(resolved) =
+        resolve_query_ordinal(connection, query, target_ordinal, &CteMap::new(), depth)
     {
-        return Some(
-            resolve_projection_column(connection, &projection_column, &sources, &ctes, depth)
-                .unwrap_or_else(|| "text".to_string()),
-        );
+        return Some(resolved);
     }
 
-    resolve_select_column(
-        connection,
-        select,
-        &sources,
-        &ctes,
-        target_column,
-        depth,
-    )
-    .or_else(|| Some("text".to_string()))
+    let Some(select) = query.body.as_select() else {
+        return Some("text".to_string());
+    };
+    let ctes = merged_ctes(&CteMap::new(), query.with.as_ref());
+    let sources = collect_sources(select, &ctes);
+    resolve_select_column(connection, select, &sources, &ctes, target_column, depth)
+        .or_else(|| Some("text".to_string()))
 }
 
 fn resolve_query_column(
@@ -171,10 +161,23 @@ fn resolve_query_column(
     {
         return resolve_query_ordinal(connection, query, index, ctes, depth + 1);
     }
-    let select = query.body.as_select()?;
-    let merged = merged_ctes(ctes, query.with.as_ref());
-    let sources = collect_sources(select, &merged);
-    resolve_select_column(connection, select, &sources, &merged, target_column, depth + 1)
+    if let Some(select) = query.body.as_select() {
+        let merged = merged_ctes(ctes, query.with.as_ref());
+        let sources = collect_sources(select, &merged);
+        return resolve_select_column(
+            connection,
+            select,
+            &sources,
+            &merged,
+            target_column,
+            depth + 1,
+        );
+    }
+    let names = query_output_columns(connection, query, ctes, depth + 1);
+    let ordinal = names
+        .iter()
+        .position(|name| name.eq_ignore_ascii_case(target_column))?;
+    resolve_query_ordinal(connection, query, ordinal, ctes, depth + 1)
 }
 
 fn resolve_query_ordinal(
@@ -187,14 +190,44 @@ fn resolve_query_ordinal(
     if depth > 8 {
         return None;
     }
-    let select = query.body.as_select()?;
     let merged = merged_ctes(ctes, query.with.as_ref());
-    let sources = collect_sources(select, &merged);
-    let projection_column =
-        expanded_projection_columns(connection, select, &sources, &merged, depth + 1)
-            .into_iter()
-            .nth(ordinal)?;
-    resolve_projection_column(connection, &projection_column, &sources, &merged, depth + 1)
+    resolve_set_expr_ordinal(connection, &query.body, ordinal, &merged, depth + 1)
+}
+
+fn resolve_set_expr_ordinal(
+    connection: &Connection,
+    body: &sqlparser::ast::SetExpr,
+    ordinal: usize,
+    ctes: &CteMap,
+    depth: usize,
+) -> Option<String> {
+    if depth > 8 {
+        return None;
+    }
+    match body {
+        sqlparser::ast::SetExpr::Select(select) => {
+            let sources = collect_sources(select, ctes);
+            let projection_column =
+                expanded_projection_columns(connection, select, &sources, ctes, depth)
+                    .into_iter()
+                    .nth(ordinal)?;
+            resolve_projection_column(connection, &projection_column, &sources, ctes, depth)
+        }
+        sqlparser::ast::SetExpr::Query(query) => {
+            resolve_query_ordinal(connection, query, ordinal, ctes, depth + 1)
+        }
+        sqlparser::ast::SetExpr::SetOperation { left, right, .. } => {
+            let left_type = resolve_set_expr_ordinal(connection, left, ordinal, ctes, depth + 1);
+            let right_type = resolve_set_expr_ordinal(connection, right, ordinal, ctes, depth + 1);
+            match (left_type, right_type) {
+                (Some(left), Some(right)) if left.eq_ignore_ascii_case(&right) => Some(left),
+                (Some(left), None) => Some(left),
+                (None, Some(right)) => Some(right),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 fn resolve_projection_column(
@@ -255,15 +288,26 @@ fn expanded_projection_columns<'a>(
             SelectItem::QualifiedWildcard(kind, _) => {
                 if let SelectItemQualifiedWildcardKind::ObjectName(name) = kind
                     && let Some(qualifier) = object_name_last_part(name)
-                    && let Some(source) = sources
-                        .iter()
-                        .find(|source| source.qualifier.eq_ignore_ascii_case(&qualifier))
                 {
-                    for column in source_output_columns(connection, source, ctes, depth) {
-                        columns.push(ProjectionColumn::SourceColumn {
-                            source: source.clone(),
-                            column,
-                        });
+                    let mut seen = HashSet::new();
+                    for source in matching_sources(sources, &qualifier) {
+                        for column in source_output_columns(connection, source, ctes, depth) {
+                            let lower = column.to_lowercase();
+                            let duplicate = matches!(source.suppress, Suppress::Natural)
+                                && seen.contains(&lower);
+                            let suppressed = match &source.suppress {
+                                Suppress::Using(names) => names.contains(&lower),
+                                _ => false,
+                            };
+                            seen.insert(lower);
+                            if duplicate || suppressed {
+                                continue;
+                            }
+                            columns.push(ProjectionColumn::SourceColumn {
+                                source: source.clone(),
+                                column,
+                            });
+                        }
                     }
                 }
             }
@@ -281,11 +325,30 @@ fn query_output_columns(
     if depth > 8 {
         return Vec::new();
     }
-    let Some(select) = query.body.as_select() else {
-        return Vec::new();
-    };
     let merged = merged_ctes(ctes, query.with.as_ref());
-    let sources = collect_sources(select, &merged);
+    set_expr_output_columns(connection, &query.body, &merged, depth)
+}
+
+fn set_expr_output_columns(
+    connection: &Connection,
+    body: &sqlparser::ast::SetExpr,
+    ctes: &CteMap,
+    depth: usize,
+) -> Vec<String> {
+    if depth > 8 {
+        return Vec::new();
+    }
+    let select = match body {
+        sqlparser::ast::SetExpr::Select(select) => select,
+        sqlparser::ast::SetExpr::Query(query) => {
+            return query_output_columns(connection, query, ctes, depth + 1);
+        }
+        sqlparser::ast::SetExpr::SetOperation { left, .. } => {
+            return set_expr_output_columns(connection, left, ctes, depth + 1);
+        }
+        _ => return Vec::new(),
+    };
+    let sources = collect_sources(select, ctes);
     let mut names = Vec::new();
     for item in &select.projection {
         match item {
@@ -296,7 +359,7 @@ fn query_output_columns(
             SelectItem::Wildcard(_) => {
                 let mut seen = HashSet::new();
                 for source in &sources {
-                    for column in source_output_columns(connection, source, &merged, depth) {
+                    for column in source_output_columns(connection, source, ctes, depth) {
                         let lower = column.to_lowercase();
                         let duplicate = matches!(source.suppress, Suppress::Natural)
                             && seen.contains(&lower);
@@ -315,11 +378,24 @@ fn query_output_columns(
             SelectItem::QualifiedWildcard(kind, _) => {
                 if let SelectItemQualifiedWildcardKind::ObjectName(name) = kind
                     && let Some(qualifier) = object_name_last_part(name)
-                    && let Some(source) = sources
-                        .iter()
-                        .find(|source| source.qualifier.eq_ignore_ascii_case(&qualifier))
                 {
-                    names.extend(source_output_columns(connection, source, &merged, depth));
+                    let mut seen = HashSet::new();
+                    for source in matching_sources(&sources, &qualifier) {
+                        for column in source_output_columns(connection, source, ctes, depth) {
+                            let lower = column.to_lowercase();
+                            let duplicate = matches!(source.suppress, Suppress::Natural)
+                                && seen.contains(&lower);
+                            let suppressed = match &source.suppress {
+                                Suppress::Using(names) => names.contains(&lower),
+                                _ => false,
+                            };
+                            seen.insert(lower);
+                            if duplicate || suppressed {
+                                continue;
+                            }
+                            names.push(column);
+                        }
+                    }
                 }
             }
         }
@@ -406,6 +482,7 @@ enum SourceOrigin {
 #[derive(Debug, Clone)]
 struct Source {
     qualifier: String,
+    extra_qualifiers: Vec<String>,
     origin: SourceOrigin,
     column_aliases: Vec<String>,
     suppress: Suppress,
@@ -421,11 +498,12 @@ enum Suppress {
 fn collect_sources(select: &Select, ctes: &CteMap) -> Vec<Source> {
     let mut sources = Vec::new();
     for table in &select.from {
-        collect_table_factor(&table.relation, Suppress::None, ctes, &mut sources);
+        collect_table_factor(&table.relation, Suppress::None, Vec::new(), ctes, &mut sources);
         for join in &table.joins {
             collect_table_factor(
                 &join.relation,
                 suppress_for_join(&join.join_operator),
+                Vec::new(),
                 ctes,
                 &mut sources,
             );
@@ -437,6 +515,7 @@ fn collect_sources(select: &Select, ctes: &CteMap) -> Vec<Source> {
 fn collect_table_factor(
     factor: &TableFactor,
     suppress: Suppress,
+    extra_qualifiers: Vec<String>,
     ctes: &CteMap,
     sources: &mut Vec<Source>,
 ) {
@@ -461,6 +540,7 @@ fn collect_table_factor(
                     };
                     sources.push(Source {
                         qualifier,
+                        extra_qualifiers,
                         origin: SourceOrigin::Query(cte.query.clone()),
                         column_aliases,
                         suppress,
@@ -468,6 +548,7 @@ fn collect_table_factor(
                 } else {
                     sources.push(Source {
                         qualifier,
+                        extra_qualifiers,
                         origin: SourceOrigin::Relation(relation),
                         column_aliases: Vec::new(),
                         suppress,
@@ -494,13 +575,21 @@ fn collect_table_factor(
                 .unwrap_or_default();
             sources.push(Source {
                 qualifier,
+                extra_qualifiers,
                 origin: SourceOrigin::Query(subquery.clone()),
                 column_aliases,
                 suppress,
             });
         }
-        TableFactor::NestedJoin { table_with_joins, .. } => {
-            collect_table_with_joins(table_with_joins, suppress, ctes, sources);
+        TableFactor::NestedJoin {
+            table_with_joins,
+            alias,
+        } => {
+            let mut child_extra = extra_qualifiers;
+            if let Some(alias) = alias {
+                child_extra.push(alias.name.value.clone());
+            }
+            collect_table_with_joins(table_with_joins, suppress, child_extra, ctes, sources);
         }
         _ => {}
     }
@@ -509,18 +598,45 @@ fn collect_table_factor(
 fn collect_table_with_joins(
     table: &TableWithJoins,
     suppress: Suppress,
+    extra_qualifiers: Vec<String>,
     ctes: &CteMap,
     sources: &mut Vec<Source>,
 ) {
-    collect_table_factor(&table.relation, suppress, ctes, sources);
+    collect_table_factor(
+        &table.relation,
+        suppress,
+        extra_qualifiers.clone(),
+        ctes,
+        sources,
+    );
     for join in &table.joins {
         collect_table_factor(
             &join.relation,
             suppress_for_join(&join.join_operator),
+            extra_qualifiers.clone(),
             ctes,
             sources,
         );
     }
+}
+
+fn matching_sources<'a>(sources: &'a [Source], qualifier: &str) -> Vec<&'a Source> {
+    let direct: Vec<&Source> = sources
+        .iter()
+        .filter(|source| source.qualifier.eq_ignore_ascii_case(qualifier))
+        .collect();
+    if !direct.is_empty() {
+        return direct;
+    }
+    sources
+        .iter()
+        .filter(|source| {
+            source
+                .extra_qualifiers
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(qualifier))
+        })
+        .collect()
 }
 
 fn suppress_for_join(operator: &JoinOperator) -> Suppress {
@@ -647,12 +763,20 @@ fn resolve_among_sources(
     depth: usize,
 ) -> Option<String> {
     if let Some(qualifier) = qualifier {
-        let source = sources
-            .iter()
-            .find(|source| source.qualifier.eq_ignore_ascii_case(qualifier))?;
-        return resolve_source_column(connection, source, column, ctes, depth);
+        let matching = matching_sources(sources, qualifier);
+        return resolve_among_source_group(connection, &matching, ctes, column, depth);
     }
+    let all: Vec<&Source> = sources.iter().collect();
+    resolve_among_source_group(connection, &all, ctes, column, depth)
+}
 
+fn resolve_among_source_group(
+    connection: &Connection,
+    sources: &[&Source],
+    ctes: &CteMap,
+    column: &str,
+    depth: usize,
+) -> Option<String> {
     let lower = column.to_lowercase();
     let mut seen_column = false;
     let mut matches = Vec::new();

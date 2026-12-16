@@ -81,6 +81,15 @@ async fn setup_view_server() -> common::TestServer {
             )
             .await?;
             db.execute("CREATE VIEW \"my view\" AS SELECT ts FROM base").await?;
+            db.execute(
+                "CREATE VIEW v_union AS SELECT ts FROM base UNION ALL SELECT ts FROM base",
+            )
+            .await?;
+            db.execute(
+                "CREATE VIEW v_nested_alias AS \
+                 SELECT j.ts FROM (base b JOIN base o ON b.id = o.id) AS j",
+            )
+            .await?;
             Ok(())
         })
     })
@@ -379,6 +388,21 @@ async fn information_schema_columns_reports_view_columns_with_pg_types() {
         .expect("quoted view metadata should succeed");
     assert_eq!(quoted.len(), 1);
     assert_eq!(quoted[0].get::<_, String>(0), "timestamp with time zone");
+
+    for view_name in ["v_union", "v_nested_alias"] {
+        let rows = client
+            .query(
+                &format!(
+                    "SELECT data_type FROM information_schema.columns \
+                     WHERE table_name = '{view_name}' AND column_name = 'ts'"
+                ),
+                &[],
+            )
+            .await
+            .expect("set operation/nested join alias view metadata should succeed");
+        assert_eq!(rows.len(), 1, "missing column for {view_name}");
+        assert_eq!(rows[0].get::<_, String>(0), "timestamp with time zone");
+    }
 }
 
 #[tokio::test]
