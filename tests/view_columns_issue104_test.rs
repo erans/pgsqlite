@@ -41,6 +41,16 @@ async fn setup_view_server() -> common::TestServer {
                  AS SELECT * FROM base",
             )
             .await?;
+            db.execute(
+                "CREATE VIEW v_star_expr (id_alias, rname, ramount, ts_alias, ruid, rpayload, ractive, x) \
+                 AS SELECT *, 'x' FROM base",
+            )
+            .await?;
+            db.execute("CREATE VIEW v_cast_named (as_uuid) AS SELECT CAST(id AS UUID) FROM base")
+                .await?;
+            db.execute("CREATE VIEW v_name_only AS SELECT name FROM base").await?;
+            db.execute("CREATE VIEW v_unique_join AS SELECT id FROM v_name_only n JOIN base b ON true")
+                .await?;
             Ok(())
         })
     })
@@ -185,6 +195,51 @@ async fn information_schema_columns_reports_view_columns_with_pg_types() {
         .expect("renamed wildcard view should succeed");
     assert_eq!(star_renamed_rows.len(), 1);
     assert_eq!(star_renamed_rows[0].get::<_, String>(1), "timestamp with time zone");
+
+    let explicit_rows = client
+        .query(
+            "SELECT table_name, column_name, data_type FROM information_schema.columns \
+             WHERE table_name IN ('v_star_expr', 'v_cast_named') \
+               AND column_name IN ('id_alias', 'ts_alias', 'x', 'as_uuid') \
+             ORDER BY table_name, ordinal_position",
+            &[],
+        )
+        .await
+        .expect("explicitly named projection views should succeed");
+    let explicit: Vec<(String, String, String)> = explicit_rows
+        .iter()
+        .map(|r| {
+            (
+                r.get::<_, String>(0),
+                r.get::<_, String>(1),
+                r.get::<_, String>(2),
+            )
+        })
+        .collect();
+    assert_eq!(
+        explicit,
+        vec![
+            ("v_cast_named".to_string(), "as_uuid".to_string(), "uuid".to_string()),
+            ("v_star_expr".to_string(), "id_alias".to_string(), "integer".to_string()),
+            (
+                "v_star_expr".to_string(),
+                "ts_alias".to_string(),
+                "timestamp with time zone".to_string()
+            ),
+            ("v_star_expr".to_string(), "x".to_string(), "text".to_string()),
+        ]
+    );
+
+    let unique_join_rows = client
+        .query(
+            "SELECT column_name, data_type FROM information_schema.columns \
+             WHERE table_name = 'v_unique_join'",
+            &[],
+        )
+        .await
+        .expect("unqualified join column should resolve from the source that has it");
+    assert_eq!(unique_join_rows.len(), 1);
+    assert_eq!(unique_join_rows[0].get::<_, String>(1), "integer");
 }
 
 #[tokio::test]

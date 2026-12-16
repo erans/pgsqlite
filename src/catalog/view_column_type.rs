@@ -37,6 +37,10 @@ fn resolve_relation_column(
         .ok()
         .flatten()?;
 
+    if !relation_column_exists(connection, relation, column) {
+        return None;
+    }
+
     if object_type == "table" {
         return connection
             .query_row(
@@ -50,13 +54,34 @@ fn resolve_relation_column(
             .ok()
             .flatten()
             .flatten()
-            .filter(|value| !value.trim().is_empty());
+            .filter(|value| !value.trim().is_empty())
+            .or_else(|| Some("text".to_string()));
     }
 
-    let resolved = sql
-        .as_deref()
-        .and_then(|sql| resolve_view_column(connection, sql, column, depth + 1));
-    Some(resolved.unwrap_or_else(|| "text".to_string()))
+    Some(
+        sql.as_deref()
+            .and_then(|sql| resolve_view_column(connection, sql, column, depth + 1))
+            .unwrap_or_else(|| "text".to_string()),
+    )
+}
+
+fn relation_column_exists(connection: &Connection, relation: &str, column: &str) -> bool {
+    connection
+        .prepare("SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2 COLLATE NOCASE LIMIT 1")
+        .and_then(|mut statement| statement.exists([relation, column]))
+        .unwrap_or(false)
+}
+
+fn relation_columns(connection: &Connection, relation: &str) -> Vec<String> {
+    let Ok(mut statement) =
+        connection.prepare("SELECT name FROM pragma_table_info(?1) ORDER BY cid")
+    else {
+        return Vec::new();
+    };
+    let Ok(rows) = statement.query_map([relation], |row| row.get::<_, String>(0)) else {
+        return Vec::new();
+    };
+    rows.filter_map(Result::ok).collect()
 }
 
 fn resolve_view_column(
@@ -70,71 +95,78 @@ fn resolve_view_column(
         return None;
     };
     let select = query.body.as_select()?;
+    let sources = collect_sources(select);
+
     if let Some(index) = columns
         .iter()
         .position(|column| column.name.value.eq_ignore_ascii_case(target_column))
     {
-        if select.projection.len() == 1
-            && matches!(
-                &select.projection[0],
-                SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _)
-            )
+        for (ordinal, projection_column) in
+            expanded_projection_columns(connection, select, &sources).into_iter().enumerate()
         {
-            return resolve_wildcard_column_at_ordinal(connection, select, index, depth);
+            if ordinal == index {
+                return match projection_column {
+                    ProjectionColumn::Expr(expr) => {
+                        Some(resolve_expr(connection, expr, &sources, depth).unwrap_or_else(|| "text".to_string()))
+                    }
+                    ProjectionColumn::RelationColumn { relation, column } => Some(
+                        resolve_relation_column(connection, &relation, &column, depth)
+                            .unwrap_or_else(|| "text".to_string()),
+                    ),
+                };
+            }
         }
-        let effective_target = select
-            .projection
-            .get(index)
-            .and_then(|item| match item {
-                SelectItem::UnnamedExpr(expr) => expr_output_name(expr),
-                SelectItem::ExprWithAlias { alias, .. } => Some(alias.value.clone()),
-                _ => None,
-            });
-        if let Some(effective_target) = effective_target {
-            return resolve_select_column(connection, select, &effective_target, depth);
-        }
+        return Some("text".to_string());
     }
+
     resolve_select_column(connection, select, target_column, depth)
 }
 
-fn resolve_wildcard_column_at_ordinal(
+enum ProjectionColumn<'a> {
+    Expr(&'a Expr),
+    RelationColumn { relation: String, column: String },
+}
+
+fn expanded_projection_columns<'a>(
     connection: &Connection,
-    select: &Select,
-    ordinal: usize,
-    depth: usize,
-) -> Option<String> {
-    let sources = collect_sources(select);
-    let qualified = match select.projection.first()? {
-        SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(name), _) => {
-            object_name_last_part(name)
+    select: &'a Select,
+    sources: &[Source],
+) -> Vec<ProjectionColumn<'a>> {
+    let mut columns = Vec::new();
+    for item in &select.projection {
+        match item {
+            SelectItem::UnnamedExpr(expr)
+            | SelectItem::ExprWithAlias { expr, .. } => {
+                columns.push(ProjectionColumn::Expr(expr));
+            }
+            SelectItem::Wildcard(_) => {
+                for source in sources {
+                    for column in relation_columns(connection, &source.relation) {
+                        columns.push(ProjectionColumn::RelationColumn {
+                            relation: source.relation.clone(),
+                            column,
+                        });
+                    }
+                }
+            }
+            SelectItem::QualifiedWildcard(kind, _) => {
+                if let SelectItemQualifiedWildcardKind::ObjectName(name) = kind
+                    && let Some(qualifier) = object_name_last_part(name)
+                    && let Some(source) = sources
+                        .iter()
+                        .find(|source| source.qualifier.eq_ignore_ascii_case(&qualifier))
+                {
+                    for column in relation_columns(connection, &source.relation) {
+                        columns.push(ProjectionColumn::RelationColumn {
+                            relation: source.relation.clone(),
+                            column,
+                        });
+                    }
+                }
+            }
         }
-        _ => None,
-    };
-    let mut remaining = ordinal;
-    for source in &sources {
-        if let Some(qualifier) = &qualified
-            && !source.qualifier.eq_ignore_ascii_case(qualifier)
-        {
-            continue;
-        }
-        let columns: Vec<String> = connection
-            .prepare("SELECT name FROM pragma_table_info(?1) ORDER BY cid")
-            .ok()?
-            .query_map([&source.relation], |row| row.get(0))
-            .ok()?
-            .collect::<Result<_, _>>()
-            .ok()?;
-        if remaining < columns.len() {
-            return resolve_relation_column(
-                connection,
-                &source.relation,
-                &columns[remaining],
-                depth,
-            );
-        }
-        remaining -= columns.len();
     }
-    None
+    columns
 }
 
 #[derive(Debug, Clone)]
@@ -155,16 +187,18 @@ fn resolve_select_column(
         match item {
             SelectItem::ExprWithAlias { expr, alias } => {
                 if alias.value.eq_ignore_ascii_case(target_column) {
-                    return resolve_expr(connection, expr, &sources, depth);
+                    return Some(resolve_expr(connection, expr, &sources, depth).unwrap_or_else(|| "text".to_string()));
                 }
             }
             SelectItem::UnnamedExpr(expr) => {
                 if expr_output_name(expr).is_some_and(|name| name.eq_ignore_ascii_case(target_column)) {
-                    return resolve_expr(connection, expr, &sources, depth);
+                    return Some(resolve_expr(connection, expr, &sources, depth).unwrap_or_else(|| "text".to_string()));
                 }
             }
             SelectItem::Wildcard(_) => {
-                if let Some(resolved) = resolve_among_sources(connection, &sources, None, target_column, depth) {
+                if let Some(resolved) =
+                    resolve_among_sources(connection, &sources, None, target_column, depth)
+                {
                     return Some(resolved);
                 }
             }
