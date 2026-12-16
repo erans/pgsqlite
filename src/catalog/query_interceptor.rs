@@ -1441,6 +1441,11 @@ impl CatalogInterceptor {
                                 Some(_) => "public",
                                 None => "pg_catalog",
                             };
+                            let pg_data_type = if enum_namespace.is_some() && pg_data_type != "ARRAY" {
+                                "USER-DEFINED".to_string()
+                            } else {
+                                pg_data_type
+                            };
 
                             // Determine nullability
                             let is_nullable = if not_null || is_primary_key { "NO" } else { "YES" };

@@ -658,17 +658,17 @@ async fn enum_udt_schema_and_name_use_enum_namespace() {
     client.simple_query("CREATE TABLE enum_udt_probe (m mood, m2 mood[][], m3 mood[2])").await.unwrap();
 
     let rows = client.query(
-        "SELECT column_name, udt_schema, udt_name FROM information_schema.columns \
+        "SELECT column_name, data_type, udt_schema, udt_name FROM information_schema.columns \
          WHERE table_name = 'enum_udt_probe' ORDER BY ordinal_position",
         &[],
     ).await.unwrap();
-    let got: Vec<(String, String, String)> = rows.iter().map(|row| {
-        (row.get::<_, String>(0), row.get::<_, String>(1), row.get::<_, String>(2))
+    let got: Vec<(String, String, String, String)> = rows.iter().map(|row| {
+        (row.get::<_, String>(0), row.get::<_, String>(1), row.get::<_, String>(2), row.get::<_, String>(3))
     }).collect();
     assert_eq!(got, vec![
-        ("m".to_string(), "public".to_string(), "mood".to_string()),
-        ("m2".to_string(), "public".to_string(), "_mood".to_string()),
-        ("m3".to_string(), "public".to_string(), "_mood".to_string()),
+        ("m".to_string(), "USER-DEFINED".to_string(), "public".to_string(), "mood".to_string()),
+        ("m2".to_string(), "ARRAY".to_string(), "public".to_string(), "_mood".to_string()),
+        ("m3".to_string(), "ARRAY".to_string(), "public".to_string(), "_mood".to_string()),
     ]);
 }
 

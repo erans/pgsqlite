@@ -4086,7 +4086,11 @@ CREATE VIEW information_schema_columns AS
                 p.cid + 1 as ordinal_position,
                 p.dflt_value as column_default,
                 CASE WHEN p."notnull" = 1 OR p.pk > 0 THEN 'NO' ELSE 'YES' END as is_nullable,
-                __pgsqlite_pg_data_type(COALESCE(s.pg_type, p.type)) as data_type,
+                CASE WHEN e.type_oid IS NOT NULL
+                        AND __pgsqlite_pg_data_type(COALESCE(s.pg_type, p.type)) <> 'ARRAY'
+                     THEN 'USER-DEFINED'
+                     ELSE __pgsqlite_pg_data_type(COALESCE(s.pg_type, p.type))
+                END as data_type,
                 __pgsqlite_char_max_length(COALESCE(s.pg_type, p.type)) as character_maximum_length,
                 __pgsqlite_char_octet_length(COALESCE(s.pg_type, p.type)) as character_octet_length,
                 __pgsqlite_numeric_precision(COALESCE(s.pg_type, p.type)) as numeric_precision,
