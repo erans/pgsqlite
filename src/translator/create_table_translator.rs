@@ -769,17 +769,32 @@ impl CreateTableTranslator {
         // Extract the PostgreSQL type (handle multi-word types and parametric types)
         let mut pg_type = parts[1].to_uppercase();
         let mut type_end_idx = 2;
+
+        // Consume a separated modifier before multi-word type detection so
+        // `TIMESTAMP (6) WITH TIME ZONE` sees the `WITH` qualifier.
+        if parts.len() > type_end_idx && parts[type_end_idx].starts_with('(') {
+            let mut combined = pg_type.clone();
+            for (i, part) in parts[type_end_idx..].iter().enumerate() {
+                combined.push_str(part);
+                if part.contains(')') {
+                    type_end_idx = type_end_idx + i + 1;
+                    break;
+                }
+            }
+            pg_type = combined;
+        }
         
         // Handle multi-word types like "TIMESTAMP WITH TIME ZONE", "DOUBLE PRECISION", etc.
-        if parts.len() > 2 {
+        if parts.len() > type_end_idx {
             // Check for known multi-word type patterns
-            let potential_multiword = format!("{} {}", pg_type, parts[2].to_uppercase());
+            let potential_multiword = format!("{} {}", pg_type, parts[type_end_idx].to_uppercase());
             if Self::is_multiword_type_start(&potential_multiword) {
                 let mut combined = pg_type.clone();
-                for (i, part) in parts[2..].iter().enumerate() {
+                let start_idx = type_end_idx;
+                for (i, part) in parts[start_idx..].iter().enumerate() {
                     combined.push(' ');
                     combined.push_str(&part.to_uppercase());
-                    type_end_idx = 2 + i + 1;
+                    type_end_idx = start_idx + i + 1;
                     
                     // Check if we've completed a known multi-word type
                     if Self::is_complete_multiword_type(&combined) {

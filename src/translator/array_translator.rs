@@ -126,17 +126,51 @@ impl ArrayTranslator {
         false
     }
     
-    fn is_table_ddl(sql: &str) -> bool {
+    fn table_ddl_base_depth(sql: &str) -> Option<usize> {
         let prefix = sql
             .trim_start()
             .chars()
             .take(32)
             .collect::<String>()
             .to_ascii_lowercase();
-        prefix.starts_with("create table")
+        if prefix.starts_with("create table")
             || prefix.starts_with("create temp table")
             || prefix.starts_with("create temporary table")
-            || prefix.starts_with("alter table")
+        {
+            Some(1)
+        } else if prefix.starts_with("alter table") {
+            Some(0)
+        } else {
+            None
+        }
+    }
+
+    fn is_ddl_type_dimension(
+        sql: &str,
+        start: usize,
+        base_depth: usize,
+    ) -> bool {
+        let bytes = sql.as_bytes();
+        let mut depth = 0usize;
+        let mut segment_start = 0usize;
+        let mut i = 0usize;
+        while i < start && i < bytes.len() {
+            match bytes[i] {
+                b'(' => depth += 1,
+                b')' => depth = depth.saturating_sub(1),
+                b',' if depth == base_depth => segment_start = i + 1,
+                _ => {}
+            }
+            i += 1;
+        }
+        let prefix = sql[segment_start..start].to_ascii_uppercase();
+        const EXPR_KEYWORDS: &[&str] = &[
+            "CHECK", "DEFAULT", "GENERATED", "COLLATE", "REFERENCES",
+            "PRIMARY", "UNIQUE", "CONSTRAINT",
+        ];
+        !prefix
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .any(|token| EXPR_KEYWORDS.contains(&token))
     }
 
     /// Translate array operators in SQL statement
@@ -147,16 +181,14 @@ impl ArrayTranslator {
         }
         
         let mut result = sql.to_string();
-        let is_ddl = Self::is_table_ddl(&result);
+        let ddl_base_depth = Self::table_ddl_base_depth(&result);
         
         // Translate ARRAY[...] literals first (most specific)
         result = Self::translate_array_literals(&result)?;
         
-        // Translate array subscript access (skip column type dimensions in DDL)
-        if !is_ddl {
-            result = Self::translate_array_subscript(&result)?;
-            result = Self::translate_array_slice(&result)?;
-        }
+        // Translate array subscript access
+        result = Self::translate_array_subscript(&result, ddl_base_depth)?;
+        result = Self::translate_array_slice(&result, ddl_base_depth)?;
         
         // Translate ANY/ALL operators
         result = Self::translate_any_operator(&result)?;
@@ -180,16 +212,14 @@ impl ArrayTranslator {
         
         let mut result = sql.to_string();
         let mut metadata = TranslationMetadata::new();
-        let is_ddl = Self::is_table_ddl(&result);
+        let ddl_base_depth = Self::table_ddl_base_depth(&result);
         
         // Translate ARRAY[...] literals first (most specific)
         result = Self::translate_array_literals(&result)?;
         
-        // Translate array subscript access (skip column type dimensions in DDL)
-        if !is_ddl {
-            result = Self::translate_array_subscript(&result)?;
-            result = Self::translate_array_slice(&result)?;
-        }
+        // Translate array subscript access
+        result = Self::translate_array_subscript(&result, ddl_base_depth)?;
+        result = Self::translate_array_slice(&result, ddl_base_depth)?;
         
         // Translate ANY/ALL operators
         result = Self::translate_any_operator(&result)?;
@@ -300,11 +330,19 @@ impl ArrayTranslator {
         in_single || in_double
     }
 
-    fn translate_array_subscript(sql: &str) -> Result<String, PgSqliteError> {
+    fn translate_array_subscript(
+        sql: &str,
+        ddl_base_depth: Option<usize>,
+    ) -> Result<String, PgSqliteError> {
         let mut replacements = Vec::new();
         for captures in ARRAY_SUBSCRIPT_REGEX.captures_iter(sql) {
             let Some(full) = captures.get(0) else { continue };
             if Self::is_in_quoted_literal(sql, full.start()) {
+                continue;
+            }
+            if let Some(base_depth) = ddl_base_depth
+                && Self::is_ddl_type_dimension(sql, full.start(), base_depth)
+            {
                 continue;
             }
             let array_col = &captures[1];
@@ -325,11 +363,19 @@ impl ArrayTranslator {
     }
     
     /// Translate array slice access: array[1:3] -> array_slice(array, 1, 3)
-    fn translate_array_slice(sql: &str) -> Result<String, PgSqliteError> {
+    fn translate_array_slice(
+        sql: &str,
+        ddl_base_depth: Option<usize>,
+    ) -> Result<String, PgSqliteError> {
         let mut replacements = Vec::new();
         for captures in ARRAY_SLICE_REGEX.captures_iter(sql) {
             let Some(full) = captures.get(0) else { continue };
             if Self::is_in_quoted_literal(sql, full.start()) {
+                continue;
+            }
+            if let Some(base_depth) = ddl_base_depth
+                && Self::is_ddl_type_dimension(sql, full.start(), base_depth)
+            {
                 continue;
             }
             let array_col = &captures[1];
@@ -1097,5 +1143,9 @@ mod issue107_tests {
         let view = "CREATE TEMP VIEW v AS SELECT tags[1] FROM t";
         let translated = ArrayTranslator::translate_array_operators(view).unwrap();
         assert!(translated.contains("json_extract(tags, '$[0]')"));
+
+        let alter = "ALTER TABLE t ADD COLUMN b INTEGER[] CHECK (b[1] > 0)";
+        let translated = ArrayTranslator::translate_array_operators(alter).unwrap();
+        assert!(translated.contains("json_extract(b, '$[0]')"), "{translated}");
     }
 }

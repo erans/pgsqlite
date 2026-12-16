@@ -594,7 +594,9 @@ async fn character_octet_length_and_udt_name_match_postgresql() {
                 bounded INTEGER[3],
                 bounded2 INTEGER[3][4],
                 ts6 TIMESTAMP(6) WITH TIME ZONE,
-                time6 TIME(6) WITH TIME ZONE
+                time6 TIME(6) WITH TIME ZONE,
+                ts_space TIMESTAMP (6) WITH TIME ZONE,
+                time_space TIME (6) WITH TIME ZONE
             )",
         )
         .await
@@ -641,6 +643,8 @@ async fn character_octet_length_and_udt_name_match_postgresql() {
             ("bounded2".to_string(), None, None, "_int4".to_string()),
             ("ts6".to_string(), None, None, "timestamptz".to_string()),
             ("time6".to_string(), None, None, "timetz".to_string()),
+            ("ts_space".to_string(), None, None, "timestamptz".to_string()),
+            ("time_space".to_string(), None, None, "timetz".to_string()),
         ]
     );
 }
