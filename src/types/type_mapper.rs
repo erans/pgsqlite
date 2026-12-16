@@ -539,6 +539,17 @@ impl TypeMapper {
                     "NUMERIC" | "DECIMAL" | "BIT" => {
                         return Some(base_trimmed.to_lowercase());
                     }
+                    "FLOAT" => {
+                        let precision = normalized[normalized.find('(').unwrap() + 1..]
+                            .split(')')
+                            .next()
+                            .and_then(|p| p.trim().parse::<i32>().ok());
+                        return Some(if precision.is_some_and(|p| p <= 24) {
+                            "real".to_string()
+                        } else {
+                            "double precision".to_string()
+                        });
+                    }
                     _ => {}
                 }
             }

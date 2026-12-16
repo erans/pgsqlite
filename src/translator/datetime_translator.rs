@@ -49,93 +49,6 @@ static AT_TIME_ZONE_PATTERN: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?i)(\S+)\s+AT\s+TIME\s+ZONE\s+'([^']+)'(\s+as\s+(\w+))?").unwrap()
 });
 
-fn is_type_precision_at(query: &str, position: usize) -> bool {
-    let prefix = query
-        .trim_start()
-        .chars()
-        .take(32)
-        .collect::<String>()
-        .to_ascii_lowercase();
-    let base_depth = if prefix.starts_with("create table")
-        || prefix.starts_with("create temp table")
-        || prefix.starts_with("create temporary table")
-    {
-        1usize
-    } else if prefix.starts_with("alter table") {
-        0usize
-    } else {
-        return false;
-    };
-
-    let bytes = query.as_bytes();
-    let mut depth = 0usize;
-    let mut segment_start = 0usize;
-    let mut quote: Option<u8> = None;
-    let mut i = 0usize;
-    while i < position && i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            if b == q {
-                if i + 1 < bytes.len() && bytes[i + 1] == q {
-                    i += 2;
-                    continue;
-                }
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        match b {
-            b'\'' | b'"' => quote = Some(b),
-            b'(' => depth += 1,
-            b')' => depth = depth.saturating_sub(1),
-            b',' if depth == base_depth => segment_start = i + 1,
-            _ => {}
-        }
-        i += 1;
-    }
-
-    const EXPR_KEYWORDS: &[&str] = &[
-        "CHECK", "DEFAULT", "GENERATED", "COLLATE", "REFERENCES",
-        "PRIMARY", "UNIQUE", "CONSTRAINT",
-    ];
-    let segment = &query[segment_start..position];
-    let mut quote: Option<u8> = None;
-    let mut word = String::new();
-    let bytes = segment.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            if b == q {
-                if i + 1 < bytes.len() && bytes[i + 1] == q {
-                    i += 2;
-                    continue;
-                }
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        if b == b'\'' || b == b'"' {
-            if EXPR_KEYWORDS.contains(&word.as_str()) {
-                return false;
-            }
-            word.clear();
-            quote = Some(b);
-        } else if b.is_ascii_alphanumeric() || b == b'_' {
-            word.push((b as char).to_ascii_uppercase());
-        } else {
-            if EXPR_KEYWORDS.contains(&word.as_str()) {
-                return false;
-            }
-            word.clear();
-        }
-        i += 1;
-    }
-    !EXPR_KEYWORDS.contains(&word.as_str())
-}
-
 impl DateTimeTranslator {
     /// Check if the query contains datetime functions that need translation
     pub fn needs_translation(query: &str) -> bool {
@@ -209,9 +122,9 @@ impl DateTimeTranslator {
             let args = &caps[1];
             // TIME(6) in a column type declaration is a precision modifier, not a function call.
             if args.trim().chars().all(|c| c.is_ascii_digit())
-                && caps
-                    .get(0)
-                    .is_some_and(|m| is_type_precision_at(query, m.start()))
+                && caps.get(0).is_some_and(|m| {
+                    super::array_translator::ArrayTranslator::is_type_position(query, m.start())
+                })
             {
                 return caps[0].to_string();
             }
@@ -224,9 +137,9 @@ impl DateTimeTranslator {
         result = DATETIME_FUNCTION_PATTERN.replace_all(&result, |caps: &regex::Captures| {
             let args = &caps[1];
             if args.trim().chars().all(|c| c.is_ascii_digit())
-                && caps
-                    .get(0)
-                    .is_some_and(|m| is_type_precision_at(query, m.start()))
+                && caps.get(0).is_some_and(|m| {
+                    super::array_translator::ArrayTranslator::is_type_position(query, m.start())
+                })
             {
                 return caps[0].to_string();
             }
@@ -482,6 +395,10 @@ mod issue107_tests {
         assert_eq!(
             DateTimeTranslator::translate_query("ALTER TABLE t ADD COLUMN x DATETIME(6)"),
             "ALTER TABLE t ADD COLUMN x DATETIME(6)"
+        );
+        assert!(
+            DateTimeTranslator::translate_query("CREATE TABLE c AS SELECT datetime(2451545)")
+                .contains("CAST")
         );
     }
 }

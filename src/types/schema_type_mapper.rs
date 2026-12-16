@@ -175,6 +175,8 @@ impl SchemaTypeMapper {
                 "timestamptz" | "timestamp with time zone" => 1185,
                 "interval" => 1187,
                 "uuid" => 2951,
+                "bit" => PgType::BitArray.to_oid(),
+                "bit varying" | "varbit" => PgType::VarbitArray.to_oid(),
                 _ => PgType::Text.to_oid(),
             };
         }
@@ -213,6 +215,18 @@ impl SchemaTypeMapper {
             upper_type.as_str()
         };
         
+        if base_type == "FLOAT" {
+            let precision = upper_type
+                .find('(')
+                .and_then(|open| upper_type[open + 1..].split(')').next())
+                .and_then(|p| p.trim().parse::<i32>().ok());
+            return if precision.is_some_and(|p| p <= 24) {
+                PgType::Float4.to_oid()
+            } else {
+                PgType::Float8.to_oid()
+            };
+        }
+
         match base_type {
             // Integer types
             "SMALLINT" | "INT2" => PgType::Int2.to_oid(),
