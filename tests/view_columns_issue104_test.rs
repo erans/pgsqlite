@@ -34,6 +34,13 @@ async fn setup_view_server() -> common::TestServer {
                 "CREATE VIEW v_join AS SELECT b.ts, c.id FROM base b JOIN base c ON b.id = c.id",
             )
             .await?;
+            db.execute("CREATE VIEW v_cast AS SELECT CAST(ts AS TEXT) AS value FROM base")
+                .await?;
+            db.execute(
+                "CREATE VIEW v_star_renamed (rid, rname, ramount, rts, ruid, rpayload, ractive) \
+                 AS SELECT * FROM base",
+            )
+            .await?;
             Ok(())
         })
     })
@@ -156,6 +163,28 @@ async fn information_schema_columns_reports_view_columns_with_pg_types() {
             ("id".to_string(), "integer".to_string()),
         ]
     );
+
+    let cast_rows = client
+        .query(
+            "SELECT column_name, data_type FROM information_schema.columns \
+             WHERE table_name = 'v_cast'",
+            &[],
+        )
+        .await
+        .expect("cast view should succeed");
+    assert_eq!(cast_rows[0].get::<_, String>(0), "value");
+    assert_eq!(cast_rows[0].get::<_, String>(1), "text");
+
+    let star_renamed_rows = client
+        .query(
+            "SELECT column_name, data_type FROM information_schema.columns \
+             WHERE table_name = 'v_star_renamed' AND column_name = 'rts'",
+            &[],
+        )
+        .await
+        .expect("renamed wildcard view should succeed");
+    assert_eq!(star_renamed_rows.len(), 1);
+    assert_eq!(star_renamed_rows[0].get::<_, String>(1), "timestamp with time zone");
 }
 
 #[tokio::test]

@@ -1,7 +1,7 @@
 use rusqlite::{Connection, OptionalExtension};
 use sqlparser::ast::{
-    Expr, ObjectName, ObjectNamePart, Select, SelectItem, SelectItemQualifiedWildcardKind,
-    Statement, TableFactor, TableWithJoins,
+    DataType, Expr, ObjectName, ObjectNamePart, Select, SelectItem,
+    SelectItemQualifiedWildcardKind, Statement, TableFactor, TableWithJoins,
 };
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
@@ -70,18 +70,71 @@ fn resolve_view_column(
         return None;
     };
     let select = query.body.as_select()?;
-    let renamed_index = columns
+    if let Some(index) = columns
         .iter()
-        .position(|column| column.name.value.eq_ignore_ascii_case(target_column));
-    let effective_target = renamed_index
-        .and_then(|index| select.projection.get(index))
-        .and_then(|item| match item {
-            SelectItem::UnnamedExpr(expr) => expr_output_name(expr),
-            SelectItem::ExprWithAlias { alias, .. } => Some(alias.value.clone()),
-            _ => None,
-        })
-        .unwrap_or_else(|| target_column.to_string());
-    resolve_select_column(connection, select, &effective_target, depth)
+        .position(|column| column.name.value.eq_ignore_ascii_case(target_column))
+    {
+        if select.projection.len() == 1
+            && matches!(
+                &select.projection[0],
+                SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _)
+            )
+        {
+            return resolve_wildcard_column_at_ordinal(connection, select, index, depth);
+        }
+        let effective_target = select
+            .projection
+            .get(index)
+            .and_then(|item| match item {
+                SelectItem::UnnamedExpr(expr) => expr_output_name(expr),
+                SelectItem::ExprWithAlias { alias, .. } => Some(alias.value.clone()),
+                _ => None,
+            });
+        if let Some(effective_target) = effective_target {
+            return resolve_select_column(connection, select, &effective_target, depth);
+        }
+    }
+    resolve_select_column(connection, select, target_column, depth)
+}
+
+fn resolve_wildcard_column_at_ordinal(
+    connection: &Connection,
+    select: &Select,
+    ordinal: usize,
+    depth: usize,
+) -> Option<String> {
+    let sources = collect_sources(select);
+    let qualified = match select.projection.first()? {
+        SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(name), _) => {
+            object_name_last_part(name)
+        }
+        _ => None,
+    };
+    let mut remaining = ordinal;
+    for source in &sources {
+        if let Some(qualifier) = &qualified
+            && !source.qualifier.eq_ignore_ascii_case(qualifier)
+        {
+            continue;
+        }
+        let columns: Vec<String> = connection
+            .prepare("SELECT name FROM pragma_table_info(?1) ORDER BY cid")
+            .ok()?
+            .query_map([&source.relation], |row| row.get(0))
+            .ok()?
+            .collect::<Result<_, _>>()
+            .ok()?;
+        if remaining < columns.len() {
+            return resolve_relation_column(
+                connection,
+                &source.relation,
+                &columns[remaining],
+                depth,
+            );
+        }
+        remaining -= columns.len();
+    }
+    None
 }
 
 #[derive(Debug, Clone)]
@@ -150,9 +203,8 @@ fn resolve_expr(
             let qualifier = (parts.len() >= 2).then(|| parts[parts.len() - 2].value.clone());
             resolve_among_sources(connection, sources, qualifier.as_deref(), column, depth)
         }
-        Expr::Nested(inner) | Expr::Cast { expr: inner, .. } => {
-            resolve_expr(connection, inner, sources, depth)
-        }
+        Expr::Cast { data_type, .. } => Some(cast_data_type(data_type)),
+        Expr::Nested(inner) => resolve_expr(connection, inner, sources, depth),
         _ => None,
     }
 }
@@ -179,6 +231,15 @@ fn resolve_among_sources(
         return None;
     }
     Some(first)
+}
+
+fn cast_data_type(data_type: &DataType) -> String {
+    let rendered = data_type.to_string();
+    rendered
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .unwrap_or(&rendered)
+        .to_string()
 }
 
 fn expr_output_name(expr: &Expr) -> Option<String> {
