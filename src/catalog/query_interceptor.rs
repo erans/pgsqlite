@@ -2157,9 +2157,9 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
                         
                         // Normal catalog table handling
                         debug!("INTERCEPT: About to call handle_catalog_query");
-                        if let Some(response) = Self::handle_catalog_query(query_stmt, db.clone(), session.clone()).await {
-                            debug!("INTERCEPT: handle_catalog_query returned Some(response), columns: {}, rows: {}", response.columns.len(), response.rows.len());
-                            return Some(Ok(response));
+                        if let Some(catalog_result) = Self::handle_catalog_query(query_stmt, db.clone(), session.clone()).await {
+                            debug!("INTERCEPT: handle_catalog_query returned Some(result)");
+                            return Some(catalog_result);
                         }
                         debug!("INTERCEPT: handle_catalog_query returned None");
                     }
@@ -2223,7 +2223,13 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
                 ControlFlow::Continue(())
             }
             fn pre_visit_relation(&mut self, relation: &ObjectName) -> ControlFlow<()> {
-                self.relations.push(relation.to_string().to_lowercase());
+                let key = relation
+                    .0
+                    .iter()
+                    .filter_map(|part| part.as_ident().map(|ident| ident.value.to_lowercase()))
+                    .collect::<Vec<_>>()
+                    .join(".");
+                self.relations.push(key);
                 ControlFlow::Continue(())
             }
         }
@@ -2238,7 +2244,7 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
             })
     }
 
-    async fn handle_catalog_query(query: &sqlparser::ast::Query, db: Arc<DbHandler>, session: Option<Arc<SessionState>>) -> Option<DbResponse> {
+    async fn handle_catalog_query(query: &sqlparser::ast::Query, db: Arc<DbHandler>, session: Option<Arc<SessionState>>) -> Option<Result<DbResponse, PgSqliteError>> {
         debug!("handle_catalog_query called");
         debug!("HANDLE_CATALOG_QUERY: called with query");
         // Check if this is a SELECT from pg_catalog tables
@@ -2344,7 +2350,7 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
                                            response.rows_affected, response.columns.len());
                                     debug!("HANDLE_CATALOG_QUERY: Successfully executed translated JOIN, {} rows, {} columns",
                                             response.rows_affected, response.columns.len());
-                                    return Some(response);
+                                    return Some(Ok(response));
                                 }
                                 Err(e) => {
                                     debug!("Failed to execute translated JOIN: {}", e);
@@ -2402,7 +2408,7 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
                                                 rows: vec![vec![Some(table_name_str.as_bytes().to_vec())]],
                                                 rows_affected: 1,
                                             };
-                                            return Some(db_response);
+                                            return Some(Ok(db_response));
                                         } else {
                                             debug!("Table {} does not exist", table_name_str);
                                             let db_response = DbResponse {
@@ -2410,7 +2416,7 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
                                                 rows: vec![],
                                                 rows_affected: 0,
                                             };
-                                            return Some(db_response);
+                                            return Some(Ok(db_response));
                                         }
                                     }
                                     Err(_) => {
@@ -2420,8 +2426,12 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
                             }
                     }
                     
-                    // For other system functions, fall through to default handling
-                    debug!("Unable to handle this specific system function query pattern");
+                    // The per-table handlers cannot evaluate multi-relation queries,
+                    // CTEs, or system-function projections. Surface an explicit error
+                    // instead of returning handler results that dropped the JOIN.
+                    return Some(Err(PgSqliteError::Protocol(format!(
+                        "unsupported catalog JOIN with system function over non-SQLite-backed relations: {query_str}"
+                    ))));
                 } else {
                     debug!("In JOIN query else block (no system functions)");
                     if select.from.len() > 1 && Self::query_relations_are_sqlite_backed(query) {
@@ -2493,7 +2503,7 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
                                     }).await {
                                         Ok(response) => {
                                             debug!("Successfully executed catalog JOIN query, returning {} rows", response.rows_affected);
-                                            return Some(response);
+                                            return Some(Ok(response));
                                         }
                                         Err(e) => {
                                             debug!("Failed to execute catalog JOIN with session connection: {}", e);
@@ -2537,7 +2547,7 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
                         if table_name.contains("pg_type") || table_name.contains("pg_catalog.pg_type") {
                             // This is a pg_type JOIN query - handle it specially
                             let response = Self::handle_pg_type_join_query(select);
-                            return Some(response);
+                            return Some(Ok(response));
                         }
                     }
                 }
@@ -2547,13 +2557,17 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
             for table_ref in &select.from {
                 // Check main table
                 if let Some(response) = Self::check_table_factor(&table_ref.relation, select, db.clone(), session.clone()).await {
-                    return response.ok();
+                    if let Ok(response) = response {
+                        return Some(Ok(response));
+                    }
                 }
                 
                 // Check joined tables
                 for join in &table_ref.joins {
                     if let Some(response) = Self::check_table_factor(&join.relation, select, db.clone(), session.clone()).await {
-                        return response.ok();
+                        if let Ok(response) = response {
+                            return Some(Ok(response));
+                        }
                     }
                 }
             }
@@ -5522,6 +5536,15 @@ mod sqlite_backed_routing_tests {
         let query = parse_query(
             "WITH t AS (SELECT oid FROM pg_class) \
              SELECT a.attname FROM pg_attribute a JOIN t ON a.attrelid = t.oid",
+        );
+        assert!(CatalogInterceptor::query_relations_are_sqlite_backed(&query));
+    }
+
+    #[test]
+    fn quoted_cte_alias_matches_relation_key() {
+        let query = parse_query(
+            "WITH \"t\" AS (SELECT oid FROM pg_class) \
+             SELECT a.attname FROM pg_attribute a JOIN \"t\" ON a.attrelid = \"t\".oid",
         );
         assert!(CatalogInterceptor::query_relations_are_sqlite_backed(&query));
     }

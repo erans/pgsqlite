@@ -101,7 +101,11 @@ async fn test_cte_over_handler_only_catalog_does_not_delegate_to_sqlite() {
          WHERE a.attname = 'val' AND d.adsrc LIKE '%x%' \
            AND EXISTS (SELECT 1 FROM ts)",
     ).await;
-    assert!(result.is_ok(), "handler-only CTE relation must not be sent to SQLite: {:?}", result.err());
+    let err = result.expect_err("handler-only CTE relation should return an explicit unsupported error");
+    assert!(
+        err.to_string().contains("unsupported catalog JOIN"),
+        "expected explicit unsupported error, got: {err}"
+    );
 }
 
 #[tokio::test]
