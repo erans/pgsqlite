@@ -77,6 +77,34 @@ async fn test_catalog_join_with_format_type_keeps_join_predicate() {
 }
 
 #[tokio::test]
+async fn test_pg_attrdef_join_with_pg_get_expr_is_not_shortcut() {
+    let server = setup().await;
+    let rows = server.client.query(
+        "SELECT a.attname, pg_get_expr(d.adbin, d.adrelid) \
+         FROM pg_attribute a JOIN pg_attrdef d \
+           ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
+         WHERE a.attname = 'val' AND d.adsrc LIKE '%x%'",
+        &[],
+    ).await.expect("pg_attrdef + pg_get_expr join must execute via SQLite");
+
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].get::<_, String>(0), "val");
+
+    let joined = server.client.query(
+        "SELECT a.attname, d.adnum, pg_get_expr(d.adbin, d.adrelid) \
+         FROM pg_attribute a JOIN pg_attrdef d \
+           ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
+         JOIN pg_class c ON c.oid = a.attrelid \
+         WHERE c.relname = 'defaults_table' AND a.attname = 'val' AND d.adsrc LIKE '%x%'",
+        &[],
+    ).await.expect("pg_attrdef + pg_get_expr JOIN with relname must reach SQLite");
+    assert_eq!(joined.len(), 1);
+    assert_eq!(joined[0].get::<_, String>(0), "val");
+    let _adnum: String = joined[0].get(1);
+    let _expr: Option<String> = joined[0].get(2);
+}
+
+#[tokio::test]
 async fn test_catalog_comma_join_with_uppercase_format_type() {
     let server = setup().await;
     let rows = server.client.query(

@@ -2016,8 +2016,13 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
         }
 
         // === PATCH v42: DBX 列默认值查询 (03_attrdef) 专属短路 ===
+        let has_join_keyword = lower_query
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .any(|token| token == "join");
         if lower_query.contains("pg_attrdef")
             && lower_query.contains("pg_get_expr")
+            && lower_query.contains("relname")
+            && !has_join_keyword
             && !lower_query.contains("as column_name")
         {
             let tbl = Self::v42_extract_attrdef_table(query);
