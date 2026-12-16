@@ -1,7 +1,7 @@
 use crate::session::db_handler::{DbHandler, DbResponse};
 use crate::PgSqliteError;
 use crate::types::PgType;
-use sqlparser::ast::{Select, Expr, Value as SqlValue, SelectItem, FunctionArg, FunctionArgExpr};
+use sqlparser::ast::{Select, Expr, Value as SqlValue, SelectItem};
 use tracing::debug;
 use std::collections::HashMap;
 use super::where_evaluator::WhereEvaluator;
@@ -135,14 +135,6 @@ impl PgAttributeHandler {
             }
         }
         
-        if let Some(count_column) = count_star_output_name(&select.projection) {
-            return Ok(DbResponse {
-                columns: vec![count_column],
-                rows: vec![vec![Some(rows.len().to_string().into_bytes())]],
-                rows_affected: 1,
-            });
-        }
-
         let rows_affected = rows.len();
         
         
@@ -153,9 +145,9 @@ impl PgAttributeHandler {
         })
     }
 
-    /// Whether this handler can faithfully evaluate the SELECT. Grouped,
-    /// windowed, FILTERed, or non-COUNT aggregate queries fall back to the
-    /// SQLite-backed pg_attribute view.
+    /// Whether this handler can faithfully evaluate the SELECT. Aggregate,
+    /// grouped, windowed, or FILTERed queries fall back to the SQLite-backed
+    /// pg_attribute view, which evaluates them in SQLite.
     pub fn supports_query(select: &Select) -> bool {
         let has_group_by = match &select.group_by {
             sqlparser::ast::GroupByExpr::Expressions(exprs, modifiers) => {
@@ -166,15 +158,13 @@ impl PgAttributeHandler {
         if has_group_by || select.having.is_some() {
             return false;
         }
-        if count_star_output_name(&select.projection).is_some() {
-            return true;
-        }
         const AGGREGATES: &[&str] = &[
             "count", "sum", "avg", "min", "max", "array_agg", "string_agg",
             "json_agg", "jsonb_agg", "bool_and", "bool_or", "every",
             "bit_and", "bit_or",
         ];
-        fn expr_is_unsupported_aggregate(expr: &Expr) -> bool {
+        fn expr_has_aggregate(expr: &Expr) -> bool {
+            use sqlparser::ast::{CaseWhen, FunctionArg, FunctionArgExpr};
             match expr {
                 Expr::Function(function) => {
                     if function.filter.is_some()
@@ -185,24 +175,65 @@ impl PgAttributeHandler {
                     }
                     let name = function.name.to_string().to_lowercase();
                     let base = name.rsplit('.').next().unwrap_or(&name);
-                    AGGREGATES.contains(&base)
+                    if AGGREGATES.contains(&base) {
+                        return true;
+                    }
+                    match &function.args {
+                        sqlparser::ast::FunctionArguments::List(list) => {
+                            list.args.iter().any(|arg| match arg {
+                                FunctionArg::Unnamed(FunctionArgExpr::Expr(e))
+                                | FunctionArg::Named { arg: FunctionArgExpr::Expr(e), .. } => {
+                                    expr_has_aggregate(e)
+                                }
+                                _ => false,
+                            })
+                        }
+                        sqlparser::ast::FunctionArguments::None => false,
+                        sqlparser::ast::FunctionArguments::Subquery(query) => query
+                            .body
+                            .as_select()
+                            .is_some_and(|s| {
+                                s.projection.iter().any(|item| match item {
+                                    SelectItem::UnnamedExpr(e)
+                                    | SelectItem::ExprWithAlias { expr: e, .. } => {
+                                        expr_has_aggregate(e)
+                                    }
+                                    _ => false,
+                                })
+                            }),
+                    }
                 }
                 Expr::BinaryOp { left, right, .. } => {
-                    expr_is_unsupported_aggregate(left)
-                        || expr_is_unsupported_aggregate(right)
+                    expr_has_aggregate(left) || expr_has_aggregate(right)
                 }
                 Expr::UnaryOp { expr, .. }
                 | Expr::Cast { expr, .. }
-                | Expr::Nested(expr) => expr_is_unsupported_aggregate(expr),
+                | Expr::Nested(expr) => expr_has_aggregate(expr),
+                Expr::Between { expr, low, high, .. } => {
+                    expr_has_aggregate(expr)
+                        || expr_has_aggregate(low)
+                        || expr_has_aggregate(high)
+                }
+                Expr::InList { expr, list, .. } => {
+                    expr_has_aggregate(expr) || list.iter().any(expr_has_aggregate)
+                }
+                Expr::Case { operand, conditions, else_result, .. } => {
+                    operand.as_ref().is_some_and(|e| expr_has_aggregate(e))
+                        || conditions.iter().any(|CaseWhen { condition, result, .. }| {
+                            expr_has_aggregate(condition) || expr_has_aggregate(result)
+                        })
+                        || else_result.as_ref().is_some_and(|e| expr_has_aggregate(e))
+                }
                 _ => false,
             }
         }
         !select.projection.iter().any(|item| match item {
             SelectItem::UnnamedExpr(expr)
-            | SelectItem::ExprWithAlias { expr, .. } => expr_is_unsupported_aggregate(expr),
+            | SelectItem::ExprWithAlias { expr, .. } => expr_has_aggregate(expr),
             _ => false,
         })
     }
+
 }
 
 async fn add_table_attributes(
@@ -425,48 +456,6 @@ async fn add_table_attributes(
     }
     
     Ok(())
-}
-
-fn count_star_output_name(projection: &[SelectItem]) -> Option<String> {
-    if projection.len() != 1 {
-        return None;
-    }
-    let (expr, alias) = match &projection[0] {
-        SelectItem::UnnamedExpr(expr) => (expr, None),
-        SelectItem::ExprWithAlias { expr, alias } => (expr, Some(alias)),
-        _ => return None,
-    };
-    let Expr::Function(function) = expr else {
-        return None;
-    };
-    if function.filter.is_some()
-        || function.over.is_some()
-        || !function.within_group.is_empty()
-    {
-        return None;
-    }
-    let name = function.name.to_string().to_lowercase();
-    let base = name.rsplit('.').next().unwrap_or(&name);
-    if base != "count" {
-        return None;
-    }
-    let is_wildcard = matches!(
-        &function.args,
-        sqlparser::ast::FunctionArguments::List(args)
-            if args.args.len() == 1
-                && matches!(
-                    &args.args[0],
-                    FunctionArg::Unnamed(FunctionArgExpr::Wildcard)
-                )
-    );
-    if !is_wildcard {
-        return None;
-    }
-    Some(match alias {
-        Some(alias) if alias.quote_style.is_some() => alias.value.clone(),
-        Some(alias) => alias.value.to_lowercase(),
-        None => "count".to_string(),
-    })
 }
 
 fn is_attrelid_expr(expr: &Expr) -> bool {

@@ -48,6 +48,28 @@ async fn test_pg_attribute_count_star() {
     assert!(grouped.len() > 1);
     assert_eq!(grouped[0].len(), 1);
 
+    let wrapped = server.client.query("SELECT COALESCE(COUNT(*), 0) FROM pg_attribute", &[])
+        .await.expect("wrapped aggregate should fall back to SQLite view");
+    assert_eq!(wrapped.len(), 1);
+    assert_eq!(
+        wrapped[0].get::<_, String>(0).parse::<i64>().unwrap(),
+        all[0].get::<_, i64>(0)
+    );
+
+    let offset = server.client.query("SELECT COUNT(*) FROM pg_attribute OFFSET 1", &[])
+        .await.expect("OFFSET count query should fall back to SQLite view");
+    assert!(offset.is_empty());
+
+    let not_equal = server.client.query(
+        "SELECT COUNT(*) FROM pg_attribute \
+         WHERE attrelid <> (SELECT oid FROM pg_class WHERE relname = 't1')",
+        &[],
+    ).await.expect("not-equal predicate count should succeed");
+    assert_eq!(
+        not_equal[0].get::<_, i64>(0),
+        all[0].get::<_, i64>(0) - 2
+    );
+
     let aliased_stmt = server.client
         .prepare("SELECT COUNT(*) AS total FROM pg_attribute")
         .await.expect("aliased count prepare should succeed");
