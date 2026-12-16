@@ -2191,6 +2191,34 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
             name.contains("pg_user")
     }
 
+    fn is_sqlite_backed_relation(name: &str) -> bool {
+        let lower = name.to_lowercase();
+        lower.contains("pg_class")
+            || lower.contains("pg_attribute")
+            || lower.contains("pg_namespace")
+            || lower.contains("pg_am")
+            || Self::is_sqlite_backed_catalog(&lower)
+    }
+
+    fn query_relations_are_sqlite_backed(select: &Select) -> bool {
+        !select.from.is_empty()
+            && select.from.iter().all(|table_ref| {
+                let main_backed = match &table_ref.relation {
+                    TableFactor::Table { name, .. } => {
+                        Self::is_sqlite_backed_relation(&name.to_string())
+                    }
+                    _ => false,
+                };
+                main_backed
+                    && table_ref.joins.iter().all(|join| match &join.relation {
+                        TableFactor::Table { name, .. } => {
+                            Self::is_sqlite_backed_relation(&name.to_string())
+                        }
+                        _ => false,
+                    })
+            })
+    }
+
     async fn handle_catalog_query(query: &sqlparser::ast::Query, db: Arc<DbHandler>, session: Option<Arc<SessionState>>) -> Option<DbResponse> {
         debug!("handle_catalog_query called");
         debug!("HANDLE_CATALOG_QUERY: called with query");
@@ -2317,6 +2345,13 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
                 if contains_system_functions {
                     // This query contains system functions that need special handling
                     debug!("JOIN query contains system functions, handling specially");
+
+                    // SQLite views and UDFs can evaluate the join + system function
+                    // directly; routing to a per-table handler would discard the join.
+                    if Self::query_relations_are_sqlite_backed(select) {
+                        debug!("Passing system-function catalog JOIN to SQLite views");
+                        return None;
+                    }
                     
                     // For SQLAlchemy table existence checks, we can handle this specially
                     // The query pattern is checking if a table exists by joining pg_class and pg_namespace
