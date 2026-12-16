@@ -42,6 +42,7 @@ lazy_static! {
         register_v33_pg_proc_comment_oids(&mut registry);
         register_v34_info_schema_column_lengths(&mut registry);
         register_v35_pg_attribute_full_view(&mut registry);
+        register_v36_view_columns(&mut registry);
 
         registry
     };
@@ -4244,6 +4245,195 @@ fn register_v35_pg_attribute_full_view(registry: &mut BTreeMap<u32, Migration>) 
         ]),
         down: None,
         dependencies: vec![34],
+    });
+}
+
+/// Version 36: include view columns in information_schema.columns and
+/// pg_attribute, resolving passthrough types through the view definition.
+fn register_v36_view_columns(registry: &mut BTreeMap<u32, Migration>) {
+    registry.insert(36, Migration {
+        version: 36,
+        name: "view_columns",
+        description: "Report view columns in information_schema.columns and pg_attribute",
+        up: MigrationAction::SqlBatch(&[
+            r#"DROP VIEW IF EXISTS information_schema_columns"#,
+            r#"
+CREATE VIEW information_schema_columns AS
+WITH cols AS (
+    SELECT
+        m.name AS relation_name,
+        p.cid,
+        p.name,
+        p.type,
+        p."notnull",
+        p.dflt_value,
+        p.pk,
+        COALESCE(
+            s.pg_type,
+            __pgsqlite_relation_column_type(m.name, p.name),
+            NULLIF(p.type, ''),
+            'TEXT'
+        ) AS pg_type
+    FROM sqlite_master m
+    JOIN pragma_table_info(m.name) p
+    LEFT JOIN __pgsqlite_schema s
+        ON s.table_name = m.name AND s.column_name = p.name
+    WHERE m.type IN ('table', 'view')
+      AND m.name NOT LIKE 'sqlite_%'
+      AND substr(m.name, 1, 11) <> '__pgsqlite_'
+)
+SELECT
+    'main' as table_catalog,
+    n.nspname as table_schema,
+    p.relation_name as table_name,
+    p.name as column_name,
+    p.cid + 1 as ordinal_position,
+    p.dflt_value as column_default,
+    CASE WHEN p."notnull" = 1 OR p.pk > 0 THEN 'NO' ELSE 'YES' END as is_nullable,
+    CASE WHEN e.type_oid IS NOT NULL
+            AND __pgsqlite_pg_data_type(p.pg_type) <> 'ARRAY'
+         THEN 'USER-DEFINED'
+         ELSE __pgsqlite_pg_data_type(p.pg_type)
+    END as data_type,
+    __pgsqlite_char_max_length(p.pg_type) as character_maximum_length,
+    __pgsqlite_char_octet_length(p.pg_type) as character_octet_length,
+    __pgsqlite_numeric_precision(p.pg_type) as numeric_precision,
+    CASE __pgsqlite_pg_data_type(p.pg_type)
+        WHEN 'smallint' THEN 2
+        WHEN 'integer' THEN 2
+        WHEN 'bigint' THEN 2
+        WHEN 'real' THEN 2
+        WHEN 'double precision' THEN 2
+        WHEN 'numeric' THEN 10
+        ELSE NULL
+    END as numeric_precision_radix,
+    __pgsqlite_numeric_scale(p.pg_type) as numeric_scale,
+    NULL as datetime_precision,
+    NULL as interval_type,
+    NULL as interval_precision,
+    NULL as character_set_catalog,
+    NULL as character_set_schema,
+    NULL as character_set_name,
+    NULL as collation_catalog,
+    NULL as collation_schema,
+    NULL as collation_name,
+    NULL as domain_catalog,
+    NULL as domain_schema,
+    NULL as domain_name,
+    'main' as udt_catalog,
+    CASE WHEN e.type_oid IS NOT NULL THEN
+        CASE e.namespace_oid
+            WHEN 11 THEN 'pg_catalog'
+            WHEN 13000 THEN 'information_schema'
+            ELSE 'public'
+        END
+    ELSE 'pg_catalog' END as udt_schema,
+    CASE WHEN e.type_oid IS NOT NULL THEN
+        CASE WHEN __pgsqlite_pg_data_type(p.pg_type) = 'ARRAY'
+             THEN '_' || lower(e.type_name)
+             ELSE lower(e.type_name) END
+    ELSE __pgsqlite_udt_name(p.pg_type)
+    END as udt_name,
+    NULL as scope_catalog,
+    NULL as scope_schema,
+    NULL as scope_name,
+    NULL as maximum_cardinality,
+    p.cid + 1 as dtd_identifier,
+    'NO' as is_self_referencing,
+    'NO' as is_identity,
+    NULL as identity_generation,
+    NULL as identity_start,
+    NULL as identity_increment,
+    NULL as identity_maximum,
+    NULL as identity_minimum,
+    'NO' as identity_cycle,
+    'NEVER' as is_generated,
+    NULL as generation_expression,
+    'YES' as is_updatable
+FROM cols p
+LEFT JOIN __pgsqlite_enum_types e
+    ON lower(e.type_name) = lower(__pgsqlite_array_element_type(p.pg_type))
+JOIN pg_namespace n ON n.oid = __pgsqlite_relnamespace(p.relation_name)
+"#,
+            r#"DROP VIEW IF EXISTS pg_attribute"#,
+            r#"
+CREATE VIEW pg_attribute AS
+WITH attrs AS (
+    SELECT
+        m.name AS relation_name,
+        p.cid,
+        p.name,
+        p.type,
+        p."notnull",
+        p.pk,
+        COALESCE(
+            s.pg_type,
+            __pgsqlite_relation_column_type(m.name, p.name),
+            NULLIF(p.type, ''),
+            'TEXT'
+        ) AS pg_type
+    FROM sqlite_master m
+    JOIN pragma_table_info(m.name) p
+    LEFT JOIN __pgsqlite_schema s
+        ON s.table_name = m.name AND s.column_name = p.name
+    WHERE m.type IN ('table', 'view')
+      AND m.name NOT LIKE 'sqlite_%'
+      AND substr(m.name, 1, 11) <> '__pgsqlite_'
+)
+SELECT
+    CAST(__pgsqlite_table_oid(p.relation_name) AS TEXT) as attrelid,
+    p.name as attname,
+    CASE WHEN e.type_oid IS NOT NULL
+            AND p.pg_type NOT LIKE '%]'
+         THEN e.type_oid
+         ELSE __pgsqlite_pg_type_oid(p.pg_type)
+    END as atttypid,
+    -1 as attstattarget,
+    __pgsqlite_attlen(p.pg_type) as attlen,
+    p.cid + 1 as attnum,
+    0 as attndims,
+    -1 as attcacheoff,
+    __pgsqlite_atttypmod(p.pg_type) as atttypmod,
+    __pgsqlite_attbyval(p.pg_type) as attbyval,
+    __pgsqlite_attstorage(p.pg_type) as attstorage,
+    __pgsqlite_attalign(p.pg_type) as attalign,
+    CASE WHEN p."notnull" = 1 OR p.pk > 0 THEN 1 ELSE 0 END as attnotnull,
+    CASE
+        WHEN EXISTS (
+            SELECT 1 FROM pg_attrdef def
+            WHERE def.adrelid = CAST(__pgsqlite_table_oid(p.relation_name) AS TEXT)
+            AND def.adnum = CAST(p.cid + 1 AS TEXT)
+        ) THEN 1
+        ELSE 0
+    END as atthasdef,
+    0 as atthasmissing,
+    CASE WHEN p.type LIKE '%INT%' AND p.pk = 1 THEN 'd' ELSE '' END as attidentity,
+    '' as attgenerated,
+    0 as attisdropped,
+    1 as attislocal,
+    0 as attinhcount,
+    0 as attcollation,
+    NULL as attacl,
+    NULL as attoptions,
+    NULL as attfdwoptions,
+    NULL as attmissingval,
+    COALESCE((
+        SELECT def.adsrc FROM pg_attrdef def
+        WHERE def.adrelid = CAST(__pgsqlite_table_oid(p.relation_name) AS TEXT)
+        AND def.adnum = CAST(p.cid + 1 AS TEXT)
+    ), '') as adsrc
+FROM attrs p
+LEFT JOIN __pgsqlite_enum_types e
+    ON lower(e.type_name) = lower(__pgsqlite_array_element_type(p.pg_type))
+"#,
+            r#"
+            UPDATE __pgsqlite_metadata
+            SET value = '36', updated_at = strftime('%s', 'now')
+            WHERE key = 'schema_version';
+            "#,
+        ]),
+        down: None,
+        dependencies: vec![35],
     });
 }
 

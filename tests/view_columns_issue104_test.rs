@@ -1,0 +1,228 @@
+mod common;
+use common::setup_test_server_with_init;
+
+async fn setup_view_server() -> common::TestServer {
+    setup_test_server_with_init(|db| {
+        Box::pin(async move {
+            db.execute(
+                "CREATE TABLE base (
+                    id INTEGER PRIMARY KEY,
+                    name VARCHAR(50) NOT NULL,
+                    amount NUMERIC(10,2),
+                    ts TIMESTAMPTZ,
+                    uid UUID,
+                    payload JSONB,
+                    active BOOLEAN
+                )",
+            )
+            .await?;
+            db.execute(
+                "CREATE VIEW v AS SELECT id, name, amount, ts, uid, payload, active FROM base",
+            )
+            .await?;
+            db.execute("CREATE VIEW v_star AS SELECT * FROM base").await?;
+            db.execute(
+                "CREATE VIEW v_expr AS SELECT id, amount * 2 AS doubled, upper(name) AS uname FROM base",
+            )
+            .await?;
+            db.execute("CREATE VIEW v_alias AS SELECT b.ts AS when_ts FROM base b")
+                .await?;
+            db.execute("CREATE VIEW v_nested AS SELECT ts, uid FROM v").await?;
+            db.execute("CREATE VIEW v_named (renamed_ts) AS SELECT ts FROM base")
+                .await?;
+            db.execute(
+                "CREATE VIEW v_join AS SELECT b.ts, c.id FROM base b JOIN base c ON b.id = c.id",
+            )
+            .await?;
+            Ok(())
+        })
+    })
+    .await
+}
+
+#[tokio::test]
+async fn information_schema_columns_reports_view_columns_with_pg_types() {
+    let server = setup_view_server().await;
+    let client = &server.client;
+
+    let rows = client
+        .query(
+            "SELECT column_name, data_type, udt_name, character_maximum_length, numeric_precision, numeric_scale \
+             FROM information_schema.columns \
+             WHERE table_schema = 'public' AND table_name = 'v' \
+             ORDER BY ordinal_position",
+            &[],
+        )
+        .await
+        .expect("information_schema.columns query for view should succeed");
+    let got: Vec<(String, String)> = rows
+        .iter()
+        .map(|r| (r.get::<_, String>(0), r.get::<_, String>(1)))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            ("id".to_string(), "integer".to_string()),
+            ("name".to_string(), "character varying".to_string()),
+            ("amount".to_string(), "numeric".to_string()),
+            ("ts".to_string(), "timestamp with time zone".to_string()),
+            ("uid".to_string(), "uuid".to_string()),
+            ("payload".to_string(), "jsonb".to_string()),
+            ("active".to_string(), "boolean".to_string()),
+        ]
+    );
+    assert_eq!(rows[1].get::<_, String>(2), "varchar");
+    assert_eq!(rows[1].get::<_, Option<i32>>(3), Some(50));
+    assert_eq!(rows[2].get::<_, Option<i32>>(4), Some(10));
+    assert_eq!(rows[2].get::<_, Option<i32>>(5), Some(2));
+    assert_eq!(rows[3].get::<_, String>(2), "timestamptz");
+
+    let star_rows = client
+        .query(
+            "SELECT column_name, data_type FROM information_schema.columns \
+             WHERE table_schema = 'public' AND table_name = 'v_star' \
+             ORDER BY ordinal_position",
+            &[],
+        )
+        .await
+        .expect("star view columns should succeed");
+    let star: Vec<(String, String)> = star_rows
+        .iter()
+        .map(|r| (r.get::<_, String>(0), r.get::<_, String>(1)))
+        .collect();
+    assert_eq!(star.len(), 7);
+    assert!(star.contains(&("ts".to_string(), "timestamp with time zone".to_string())));
+
+    let alias_rows = client
+        .query(
+            "SELECT column_name, data_type FROM information_schema.columns \
+             WHERE table_name = 'v_alias'",
+            &[],
+        )
+        .await
+        .expect("aliased view should succeed");
+    assert_eq!(alias_rows.len(), 1);
+    assert_eq!(alias_rows[0].get::<_, String>(0), "when_ts");
+    assert_eq!(alias_rows[0].get::<_, String>(1), "timestamp with time zone");
+
+    let nested_rows = client
+        .query(
+            "SELECT column_name, data_type FROM information_schema.columns \
+             WHERE table_name = 'v_nested' ORDER BY ordinal_position",
+            &[],
+        )
+        .await
+        .expect("view over view should succeed");
+    let nested: Vec<(String, String)> = nested_rows
+        .iter()
+        .map(|r| (r.get::<_, String>(0), r.get::<_, String>(1)))
+        .collect();
+    assert_eq!(
+        nested,
+        vec![
+            ("ts".to_string(), "timestamp with time zone".to_string()),
+            ("uid".to_string(), "uuid".to_string()),
+        ]
+    );
+
+    let named_rows = client
+        .query(
+            "SELECT column_name, data_type FROM information_schema.columns \
+             WHERE table_name = 'v_named'",
+            &[],
+        )
+        .await
+        .expect("explicitly named view column should succeed");
+    assert_eq!(named_rows.len(), 1);
+    assert_eq!(named_rows[0].get::<_, String>(0), "renamed_ts");
+    assert_eq!(named_rows[0].get::<_, String>(1), "timestamp with time zone");
+
+    let join_rows = client
+        .query(
+            "SELECT column_name, data_type FROM information_schema.columns \
+             WHERE table_name = 'v_join' ORDER BY ordinal_position",
+            &[],
+        )
+        .await
+        .expect("joined view should succeed");
+    let join: Vec<(String, String)> = join_rows
+        .iter()
+        .map(|r| (r.get::<_, String>(0), r.get::<_, String>(1)))
+        .collect();
+    assert_eq!(
+        join,
+        vec![
+            ("ts".to_string(), "timestamp with time zone".to_string()),
+            ("id".to_string(), "integer".to_string()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn pg_attribute_reports_view_columns() {
+    let server = setup_view_server().await;
+    let client = &server.client;
+
+    let joined = client
+        .query(
+            "SELECT a.attname, CAST(a.atttypid AS TEXT), a.attlen, a.atttypmod \
+             FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid \
+             WHERE c.relname = 'v' ORDER BY a.attnum",
+            &[],
+        )
+        .await
+        .expect("joined pg_attribute query for view should succeed");
+    let attrs: Vec<(String, String)> = joined
+        .iter()
+        .map(|r| (r.get::<_, String>(0), r.get::<_, String>(1)))
+        .collect();
+    assert_eq!(
+        attrs,
+        vec![
+            ("id".to_string(), "23".to_string()),
+            ("name".to_string(), "1043".to_string()),
+            ("amount".to_string(), "1700".to_string()),
+            ("ts".to_string(), "1184".to_string()),
+            ("uid".to_string(), "2950".to_string()),
+            ("payload".to_string(), "3802".to_string()),
+            ("active".to_string(), "16".to_string()),
+        ]
+    );
+    assert_eq!(joined[3].get::<_, i16>(2), 8);
+    assert_eq!(joined[1].get::<_, i32>(3), 54);
+
+    let direct = client
+        .query(
+            "SELECT attname, CAST(atttypid AS TEXT) FROM pg_attribute \
+             WHERE attrelid = (SELECT oid FROM pg_class WHERE relname = 'v') \
+             ORDER BY attnum",
+            &[],
+        )
+        .await
+        .expect("direct pg_attribute query for view should succeed");
+    let names: Vec<String> = direct.iter().map(|r| r.get::<_, String>(0)).collect();
+    assert_eq!(names, vec!["id", "name", "amount", "ts", "uid", "payload", "active"]);
+    assert_eq!(direct[3].get::<_, String>(1), "1184");
+}
+
+#[tokio::test]
+async fn view_expression_columns_fall_back_to_text() {
+    let server = setup_view_server().await;
+    let client = &server.client;
+
+    let rows = client
+        .query(
+            "SELECT column_name, data_type FROM information_schema.columns \
+             WHERE table_name = 'v_expr' ORDER BY ordinal_position",
+            &[],
+        )
+        .await
+        .expect("expression view should succeed");
+    let got: Vec<(String, String)> = rows
+        .iter()
+        .map(|r| (r.get::<_, String>(0), r.get::<_, String>(1)))
+        .collect();
+    assert_eq!(got[0], ("id".to_string(), "integer".to_string()));
+    assert_eq!(got[1], ("doubled".to_string(), "text".to_string()));
+    assert_eq!(got[2], ("uname".to_string(), "text".to_string()));
+}

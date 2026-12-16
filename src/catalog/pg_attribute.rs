@@ -112,7 +112,7 @@ impl PgAttributeHandler {
         } else {
             // Query all tables
             debug!("PG_ATTRIBUTE: No table filter found, querying all tables");
-            let tables_response = db.query("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '__pgsqlite_%'").await?;
+            let tables_response = db.query("SELECT name FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' AND substr(name, 1, 11) <> '__pgsqlite_'").await?;
             debug!("Found {} user tables in sqlite_master", tables_response.rows.len());
             
             for table_row in &tables_response.rows {
@@ -286,6 +286,21 @@ async fn add_table_attributes(
         // PRAGMA table_info returns: cid, name, type, notnull, dflt_value, pk
         if let Some(Some(col_name_bytes)) = col_row.get(1) {
             let col_name = String::from_utf8_lossy(col_name_bytes);
+            if !type_map.contains_key(col_name.as_ref()) {
+                let escaped_table = table_name.replace('\'', "''");
+                let escaped_column = col_name.replace('\'', "''");
+                let type_query = format!(
+                    "SELECT __pgsqlite_relation_column_type('{escaped_table}', '{escaped_column}')"
+                );
+                if let Ok(response) = db.query(&type_query).await
+                    && let Some(Some(bytes)) = response.rows.first().and_then(|row| row.first())
+                {
+                    let pg_type = String::from_utf8_lossy(bytes).to_string();
+                    if !pg_type.trim().is_empty() {
+                        type_map.insert(col_name.to_string(), pg_type);
+                    }
+                }
+            }
             let sqlite_type = col_row.get(2)
                 .and_then(|v| v.as_ref())
                 .map(|v| String::from_utf8_lossy(v).to_string())
@@ -338,7 +353,7 @@ async fn add_table_attributes(
                 .cloned()
                 .unwrap_or_else(|| sqlite_type.clone());
             let layout = crate::catalog::column_type_info::pg_type_layout(&declared_type_for_layout);
-            let (pg_type_oid, attlen, atttypmod) = if let Some(pg_type_str) = type_map.get(col_name.as_ref()) {
+            let (pg_type_oid, _attlen, _atttypmod) = if let Some(pg_type_str) = type_map.get(col_name.as_ref()) {
                 // Check if this is an ENUM type
                 let type_upper = pg_type_str.to_uppercase();
                 let base_type = if let Some(paren_pos) = type_upper.find('(') {

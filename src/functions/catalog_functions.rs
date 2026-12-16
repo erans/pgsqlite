@@ -135,6 +135,23 @@ pub fn register_catalog_functions(conn: &Connection) -> Result<()> {
     register_column_info_fn!("__pgsqlite_numeric_scale", numeric_scale);
 
     conn.create_scalar_function(
+        "__pgsqlite_relation_column_type",
+        2,
+        FunctionFlags::SQLITE_UTF8,
+        |ctx| {
+            let relation: Option<String> = ctx.get(0)?;
+            let column: Option<String> = ctx.get(1)?;
+            let (Some(relation), Some(column)) = (relation, column) else {
+                return Ok(None);
+            };
+            let conn = unsafe { ctx.get_connection() }?;
+            Ok(crate::catalog::view_column_type::relation_column_type(
+                &conn, &relation, &column,
+            ))
+        },
+    )?;
+
+    conn.create_scalar_function(
         "__pgsqlite_pg_type_oid",
         1,
         FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
