@@ -75,4 +75,20 @@ async fn test_obj_and_col_description_use_canonical_comment_oids() {
         updated[0].get::<_, Option<String>>(0).as_deref(),
         Some("updated via simple")
     );
+
+    server.client
+        .execute("COMMENT ON FUNCTION length(text) IS 'length function comment'", &[])
+        .await
+        .unwrap();
+    let funcs = server.client.query(
+        "SELECT p.proname, obj_description(p.oid, 'pg_proc') \
+         FROM pg_proc p WHERE p.proname = 'length'",
+        &[],
+    ).await.unwrap();
+    assert_eq!(funcs.len(), 1);
+    assert_eq!(funcs[0].get::<_, String>(0), "length");
+    assert_eq!(
+        funcs[0].get::<_, Option<String>>(1).as_deref(),
+        Some("length function comment")
+    );
 }

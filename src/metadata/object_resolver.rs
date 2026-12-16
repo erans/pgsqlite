@@ -22,6 +22,16 @@ impl ObjectResolver {
         .ok_or_else(|| PgSqliteError::Protocol(format!("Table '{}' does not exist", table_name)))
     }
 
+    /// Stable function-comment OID shared with the pg_proc view. Kept on the
+    /// legacy name-hash scheme so already-persisted function comments stay valid.
+    pub fn resolve_function_oid(function_name: &str) -> i32 {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        let mut hasher = DefaultHasher::new();
+        format!("function_{function_name}").hash(&mut hasher);
+        ((hasher.finish() & 0x7FFFFFFF) % 1_000_000 + 16_384) as i32
+    }
+
     /// Resolve a possibly differently-cased table name to the OID of its sqlite_master name.
     pub fn resolve_table_oid_for_connection(
         conn: &Connection,

@@ -18,15 +18,8 @@ static COMMENT_ON_FUNCTION_REGEX: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?i)COMMENT\s+ON\s+FUNCTION\s+(\w+)\s*\([^)]*\)\s+IS\s+(?:'((?:''|[^'])*)'|NULL)").unwrap()
 });
 
-/// Function comments predate canonical relation OIDs and are keyed by the legacy
-/// name hash. Keep that key scheme for pg_proc rows so existing comments remain
-/// findable and removable after the relation-OID migration.
 fn function_comment_oid(function_name: &str) -> i32 {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    let mut hasher = DefaultHasher::new();
-    format!("function_{function_name}").hash(&mut hasher);
-    ((hasher.finish() & 0x7FFFFFFF) % 1_000_000 + 16_384) as i32
+    ObjectResolver::resolve_function_oid(function_name)
 }
 
 pub struct CommentDdlHandler;
