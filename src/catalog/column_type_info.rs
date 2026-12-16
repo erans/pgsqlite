@@ -127,7 +127,7 @@ pub fn pg_atttypmod(pg_type: &str) -> i32 {
                 .next()
                 .and_then(|p| p.trim().parse::<i32>().ok());
             if let Some(precision) = precision {
-                return precision + 4;
+                return precision;
             }
         }
     }
