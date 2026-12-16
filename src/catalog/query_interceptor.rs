@@ -2244,6 +2244,58 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
         })
     }
 
+    fn is_supported_pg_type_join(query: &Query) -> bool {
+        let value = if let SetExpr::Select(select) = &*query.body
+            && select.from.len() == 1
+            && !select.from[0].joins.is_empty()
+            && matches!(
+                &select.from[0].relation,
+                TableFactor::Table { name, .. }
+                    if name.to_string().to_lowercase().contains("pg_type")
+            )
+        {
+            fn is_column(expr: &Expr) -> bool {
+                matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_))
+            }
+            fn constraint_ok(operator: &sqlparser::ast::JoinOperator) -> bool {
+                use sqlparser::ast::{JoinConstraint, JoinOperator};
+                let constraint = match operator {
+                    JoinOperator::Join(c)
+                    | JoinOperator::Inner(c)
+                    | JoinOperator::Left(c)
+                    | JoinOperator::LeftOuter(c) => c,
+                    _ => return false,
+                };
+                matches!(
+                    constraint,
+                    JoinConstraint::On(Expr::BinaryOp { left, op: sqlparser::ast::BinaryOperator::Eq, right, .. })
+                        if is_column(left) && is_column(right)
+                )
+            }
+            select.from[0].joins.iter().all(|join| match &join.relation {
+                TableFactor::Table { name, .. } => {
+                    let name = name.to_string().to_lowercase();
+                    if !constraint_ok(&join.join_operator) {
+                        return false;
+                    }
+                    if name.contains("pg_range") {
+                        matches!(
+                            join.join_operator,
+                            sqlparser::ast::JoinOperator::Left(_)
+                                | sqlparser::ast::JoinOperator::LeftOuter(_)
+                        )
+                    } else {
+                        name.contains("pg_namespace")
+                    }
+                }
+                _ => false,
+            })
+        } else {
+            false
+        };
+        value
+    }
+
     fn is_handler_only_catalog_relation(name: &str) -> bool {
         let lower = name.to_lowercase();
         let base = lower.rsplit('.').next().unwrap_or(&lower);
@@ -2342,25 +2394,7 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
     ) -> Option<Result<DbResponse, PgSqliteError>> {
         debug!("handle_catalog_query called");
         debug!("HANDLE_CATALOG_QUERY: called with query");
-        let pg_type_join = if let SetExpr::Select(select) = &*query.body
-            && select.from.len() == 1
-            && !select.from[0].joins.is_empty()
-            && matches!(
-                &select.from[0].relation,
-                TableFactor::Table { name, .. }
-                    if name.to_string().to_lowercase().contains("pg_type")
-            )
-        {
-            select.from[0].joins.iter().all(|join| match &join.relation {
-                TableFactor::Table { name, .. } => {
-                    let name = name.to_string().to_lowercase();
-                    name.contains("pg_range") || name.contains("pg_namespace")
-                }
-                _ => false,
-            })
-        } else {
-            false
-        };
+        let pg_type_join = Self::is_supported_pg_type_join(query);
         if !pg_type_join
             && Self::query_has_join_anywhere(query)
             && !Self::query_relations_are_sqlite_backed(query)
@@ -2621,8 +2655,10 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
                     // Keep special handling for pg_type JOINs since they need custom logic
                     if let TableFactor::Table { name, .. } = &select.from[0].relation {
                         let table_name = name.to_string().to_lowercase();
-                        if table_name.contains("pg_type") || table_name.contains("pg_catalog.pg_type") {
-                            // This is a pg_type JOIN query - handle it specially
+                        if (table_name.contains("pg_type") || table_name.contains("pg_catalog.pg_type"))
+                            && Self::is_supported_pg_type_join(query)
+                        {
+                            // This is a supported pg_type JOIN query - handle it specially
                             let response = Self::handle_pg_type_join_query(select);
                             return Some(Ok(response));
                         }

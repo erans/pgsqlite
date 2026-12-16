@@ -230,6 +230,30 @@ async fn test_derived_relation_join_with_format_type_is_sqlite_routable() {
 }
 
 #[tokio::test]
+async fn test_pg_type_join_with_false_pg_range_predicate_is_rejected() {
+    let server = setup().await;
+    let result = server.client.query(
+        "SELECT t.typname FROM pg_type t JOIN pg_range r ON 1 = 0",
+        &[],
+    ).await;
+    let err = result.expect_err("false pg_type/pg_range join must be rejected");
+    assert!(
+        err.to_string().contains("unsupported catalog JOIN"),
+        "expected explicit unsupported error, got: {err}"
+    );
+}
+
+#[tokio::test]
+async fn test_pg_type_join_with_pg_namespace_false_predicate_evaluates_in_sqlite() {
+    let server = setup().await;
+    let rows = server.client.query(
+        "SELECT t.typname FROM pg_type t JOIN pg_namespace n ON 1 = 0",
+        &[],
+    ).await.expect("pg_type + pg_namespace join should execute in SQLite");
+    assert!(rows.is_empty(), "false join predicate must produce no rows");
+}
+
+#[tokio::test]
 async fn test_pg_type_join_with_handler_only_table_is_rejected() {
     let server = setup().await;
     let result = server.client.query(
