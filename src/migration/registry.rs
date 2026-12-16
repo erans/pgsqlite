@@ -3731,22 +3731,15 @@ fn migrate_v32_comment_oids(conn: &rusqlite::Connection) -> anyhow::Result<()> {
     let mut ambiguous: HashSet<i64> = HashSet::new();
     for name in &names {
         let new_oid = crate::utils::generate_table_oid(name) as i64;
-        let old_candidates = [
-            legacy_table_oid(name),
-            legacy_generate_oid(name),
-            legacy_default_hash_oid(name),
-        ];
-        for old_oid in old_candidates {
-            let old_oid = old_oid as i64;
-            match old_to_new.get(&old_oid) {
-                Some(existing) if *existing != new_oid => {
-                    ambiguous.insert(old_oid);
-                }
-                None => {
-                    old_to_new.insert(old_oid, new_oid);
-                }
-                _ => {}
+        let old_oid = legacy_default_hash_oid(name) as i64;
+        match old_to_new.get(&old_oid) {
+            Some(existing) if *existing != new_oid => {
+                ambiguous.insert(old_oid);
             }
+            None => {
+                old_to_new.insert(old_oid, new_oid);
+            }
+            _ => {}
         }
     }
     for old_oid in ambiguous {
@@ -3772,57 +3765,7 @@ fn migrate_v32_comment_oids(conn: &rusqlite::Connection) -> anyhow::Result<()> {
         }
     }
 
-    let has_pg_proc: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'view' AND name = 'pg_proc')",
-        [],
-        |row| row.get(0),
-    )?;
-    if has_pg_proc {
-        let funcs: Vec<String> = {
-            let mut stmt = conn.prepare("SELECT DISTINCT proname FROM pg_proc")?;
-            stmt.query_map([], |row| row.get(0))?
-                .collect::<std::result::Result<Vec<String>, rusqlite::Error>>()?
-        };
-        for name in funcs {
-            let key = format!("function_{name}");
-            let old_oid = legacy_default_hash_oid(&key) as i64;
-            let new_oid = crate::utils::generate_table_oid(&key) as i64;
-            if new_oid != old_oid {
-                conn.execute(
-                    "UPDATE OR REPLACE __pgsqlite_comments SET object_oid = ?1
-                     WHERE object_oid = ?2 AND catalog_name = 'pg_proc' AND subobject_id = 0",
-                    rusqlite::params![new_oid, old_oid],
-                )?;
-            }
-        }
-    }
     Ok(())
-}
-
-/// Legacy three-character table OID, retained only to migrate old persisted rows.
-fn legacy_table_oid(name: &str) -> u32 {
-    let name_with_padding = format!("{name}  ");
-    let chars: Vec<char> = name_with_padding.chars().collect();
-    let char1 = chars.first().copied().unwrap_or(' ') as u64;
-    let char2 = chars.get(1).copied().unwrap_or(' ') as u64;
-    let char3 = chars.get(2).copied().unwrap_or(' ') as u64;
-    let length = name.chars().count() as u64;
-    (((char1 * 1_000_000) + (char2 * 10_000) + (char3 * 100) + (length * 7)) % 1_000_000 + 16384) as u32
-}
-
-/// Legacy six-position helper OID, retained only to migrate old persisted rows.
-fn legacy_generate_oid(name: &str) -> u32 {
-    let chars: Vec<char> = name.chars().collect();
-    let len = chars.len();
-    let char1 = chars.first().copied().unwrap_or(' ') as u64;
-    let char2 = chars.get(1).copied().unwrap_or(' ') as u64;
-    let char3 = chars.get(len / 3).copied().unwrap_or(' ') as u64;
-    let char4 = chars.get(2 * len / 3).copied().unwrap_or(' ') as u64;
-    let char5 = chars.get(len.saturating_sub(1)).copied().unwrap_or(' ') as u64;
-    let char6 = chars.get(len / 2).copied().unwrap_or(' ') as u64;
-    let length = name.len() as u64;
-    (((char1 * 1000000) + (char2 * 10000) + (char3 * 100) +
-      (char4 * 37) + (char5 * 23) + (char6 * 19) + (length * 7)) % 1000000 + 16384) as u32
 }
 
 /// Legacy ObjectResolver comment OID, retained only to migrate old comments.

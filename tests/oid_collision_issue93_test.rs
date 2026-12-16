@@ -110,10 +110,18 @@ fn test_v32_migration_rewrites_colliding_persisted_oids() {
          INSERT INTO pg_depend (classid, objid, objsubid, refclassid, refobjid, refobjsubid, deptype) \
            VALUES ('1259', '6666', 0, '1259', '166426', 1, 'a');",
     ).unwrap();
+    let legacy_function_comment_oid = {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        "function_calculate_age".hash(&mut h);
+        ((h.finish() & 0x7FFFFFFF) % 1_000_000 + 16_384) as i64
+    };
     conn.execute(
         "INSERT INTO __pgsqlite_comments (object_oid, catalog_name, subobject_id, comment_text) \
-         VALUES (?1, 'pg_class', 0, 'orders table'), (?1, 'pg_class', 2, 'only_orders column')",
-        [legacy_orders_comment_oid],
+         VALUES (?1, 'pg_class', 0, 'orders table'), (?1, 'pg_class', 2, 'only_orders column'), \
+                (?2, 'pg_proc', 0, 'legacy function')",
+        [legacy_orders_comment_oid, legacy_function_comment_oid],
     ).unwrap();
 
     let migration = MIGRATIONS.get(&32).expect("v32 migration must exist");
@@ -198,4 +206,11 @@ fn test_v32_migration_rewrites_colliding_persisted_oids() {
     ).unwrap();
     assert_eq!(table_comment, "orders table");
     assert_eq!(column_comment, "only_orders column");
+
+    let function_comment_oid: i64 = conn.query_row(
+        "SELECT object_oid FROM __pgsqlite_comments \
+         WHERE catalog_name = 'pg_proc' AND subobject_id = 0 AND comment_text = 'legacy function'",
+        [], |r| r.get(0),
+    ).unwrap();
+    assert_eq!(function_comment_oid, legacy_function_comment_oid);
 }
