@@ -1,19 +1,14 @@
 use rusqlite::Connection;
 use crate::PgSqliteError;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
 use tracing::debug;
 
 /// Resolves database object names to their corresponding OIDs for comment storage
 pub struct ObjectResolver;
 
 impl ObjectResolver {
-    /// Resolve table name to OID for comment storage (`__pgsqlite_comments.object_oid`).
-    /// NOTE: this uses a `DefaultHasher`-based formula, not the pg_class view's unicode
-    /// formula (see `crate::utils::generate_table_oid`), so these OIDs do not match
-    /// `pg_class.oid`. Changing this requires a data migration for already-persisted rows.
+    /// Resolve table name to the canonical OID used by pg_class and catalog joins.
     pub fn resolve_table_oid(table_name: &str) -> i32 {
-        generate_table_oid(table_name)
+        crate::utils::generate_table_oid(table_name) as i32
     }
     
     /// Resolve column to (table_oid, column_number)
@@ -83,18 +78,6 @@ impl ObjectResolver {
     }
 }
 
-/// Generate a stable OID from a table name using a `DefaultHasher`. This is NOT the same
-/// formula as the pg_class view (`crate::utils::generate_table_oid`); these OIDs do not
-/// join against `pg_class.oid`. Kept as-is because `__pgsqlite_comments.object_oid` rows
-/// already persist values from this formula (see issue #87 follow-up for a data migration).
-fn generate_table_oid(name: &str) -> i32 {
-    let mut hasher = DefaultHasher::new();
-    name.hash(&mut hasher);
-    // Keep it positive and in a reasonable range for OIDs
-    // Use same algorithm as existing catalog system
-    ((hasher.finish() & 0x7FFFFFFF) % 1000000 + 16384) as i32
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -111,9 +94,9 @@ mod tests {
         let oid3 = ObjectResolver::resolve_table_oid("posts");
         assert_ne!(oid1, oid3);
         
-        // OIDs should be in expected range
+        assert_eq!(oid1, crate::utils::generate_table_oid("users") as i32);
         assert!(oid1 >= 16384);
-        assert!(oid1 < 1016384);
+        assert!(oid1 < i32::MAX);
     }
     
     #[test]

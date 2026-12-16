@@ -259,12 +259,14 @@ fn populate_table_indexes(conn: &Connection, table_name: &str, table_oid: &str) 
 
     for index_result in index_rows {
         let (_seq, index_name, is_unique, origin, _partial) = index_result?;
-        let index_oid = generate_constraint_oid(&index_name, "i");
 
         // Skip auto-indexes created by SQLite for unique constraints
         if index_name.starts_with("sqlite_") {
             continue;
         }
+
+        // pg_class includes indexes, so indexrelid must use the relation OID formula.
+        let index_oid = generate_table_oid(&index_name);
 
         // Get column information for this index using PRAGMA index_info
         let query = format!("PRAGMA index_info({})", index_name);

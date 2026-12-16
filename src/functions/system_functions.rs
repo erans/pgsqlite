@@ -1274,17 +1274,11 @@ fn strip_relation_name(raw: &str) -> String {
     tail.trim().trim_matches('"').to_string()
 }
 
-/// PATCH v16: 与 `pg_class` 视图（migration/registry.rs）及 pg_class.rs 的
-/// generate_oid_from_name 逐字节等价的 OID 公式。必须保持一致，否则客户端
-/// 拿 to_regclass() 的结果去查 pg_attribute 会得到零行。
+/// PATCH v16: `to_regclass()` must use the same canonical relation OID as the
+/// pg_class view, otherwise clients joining to pg_attribute get zero rows.
 fn relname_to_oid_string(raw: &str) -> String {
     let name = strip_relation_name(raw);
-    let chars: Vec<char> = name.chars().collect();
-    let at = |i: usize| chars.get(i).copied().unwrap_or(' ') as u32;
-    let len = chars.len() as u32;
-    let oid =
-        ((at(0) * 1_000_000) + (at(1) * 10_000) + (at(2) * 100) + (len * 7)) % 1_000_000 + 16384;
-    oid.to_string()
+    crate::utils::generate_table_oid(&name).to_string()
 }
 
 /// PATCH v16: current_setting() 支持的 GUC。未知名字返回 None（-> SQL NULL），

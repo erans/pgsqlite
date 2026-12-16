@@ -1,0 +1,167 @@
+mod common;
+use common::setup_test_server_with_init;
+use pgsqlite::functions::register_all_functions;
+use pgsqlite::migration::{MigrationAction, MigrationRunner, MIGRATIONS};
+use pgsqlite::utils::{generate_oid, generate_table_oid};
+use rusqlite::Connection;
+use tempfile::TempDir;
+
+#[tokio::test]
+async fn test_colliding_table_names_have_distinct_oids_and_columns() {
+    let server = setup_test_server_with_init(|db| {
+        Box::pin(async move {
+            db.execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, only_orders TEXT)").await?;
+            db.execute("CREATE TABLE orderz (id INTEGER PRIMARY KEY, only_orderz TEXT)").await?;
+            db.execute("CREATE INDEX idx_orders_only ON orders(only_orders)").await?;
+            Ok(())
+        })
+    }).await;
+
+    let rows = server.client.query(
+        "SELECT relname, CAST(oid AS TEXT) FROM pg_class WHERE relname IN ('orders', 'orderz') ORDER BY relname",
+        &[],
+    ).await.unwrap();
+    assert_eq!(rows.len(), 2);
+    let orders_oid: String = rows[0].get(1);
+    let orderz_oid: String = rows[1].get(1);
+    assert_ne!(orders_oid, orderz_oid, "colliding names must get distinct OIDs");
+
+    let cols = server.client.query(
+        "SELECT c.relname, a.attname FROM pg_class c \
+         JOIN pg_attribute a ON a.attrelid = c.oid \
+         WHERE c.relname IN ('orders', 'orderz') ORDER BY c.relname, a.attnum",
+        &[],
+    ).await.unwrap();
+    let mut orders_cols = Vec::new();
+    let mut orderz_cols = Vec::new();
+    for row in cols {
+        let relname: String = row.get(0);
+        let attname: String = row.get(1);
+        if relname == "orders" { orders_cols.push(attname); } else { orderz_cols.push(attname); }
+    }
+    assert!(orders_cols.iter().any(|c| c == "only_orders"));
+    assert!(!orders_cols.iter().any(|c| c == "only_orderz"));
+    assert!(orderz_cols.iter().any(|c| c == "only_orderz"));
+    assert!(!orderz_cols.iter().any(|c| c == "only_orders"));
+
+    let constraints = server.client.query(
+        "SELECT c.relname, con.conname FROM pg_catalog.pg_class c \
+         JOIN pg_catalog.pg_constraint con ON con.conrelid = c.oid \
+         WHERE c.relname IN ('orders', 'orderz') ORDER BY c.relname, con.conname",
+        &[],
+    ).await.unwrap();
+    assert_eq!(constraints.len(), 2);
+    assert_eq!(constraints[0].get::<_, String>(0), "orders");
+    assert_eq!(constraints[0].get::<_, String>(1), "orders_pkey");
+    assert_eq!(constraints[1].get::<_, String>(0), "orderz");
+    assert_eq!(constraints[1].get::<_, String>(1), "orderz_pkey");
+
+    let reg = server.client.query(
+        "SELECT relname FROM pg_class WHERE oid = to_regclass('orders')",
+        &[],
+    ).await.unwrap();
+    assert_eq!(reg.len(), 1);
+    assert_eq!(reg[0].get::<_, String>(0), "orders");
+
+    let stats = server.client.query(
+        "SELECT relname FROM pg_stat_user_tables \
+         WHERE CAST(relid AS TEXT) = (SELECT CAST(oid AS TEXT) FROM pg_class WHERE relname = 'orders')",
+        &[],
+    ).await.unwrap();
+    assert_eq!(stats.len(), 1);
+    assert_eq!(stats[0].get::<_, String>(0), "orders");
+
+}
+
+#[test]
+fn test_v32_migration_rewrites_colliding_persisted_oids() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("v32.db");
+    let conn = Connection::open(&path).unwrap();
+    let mut runner = MigrationRunner::new(conn);
+    runner.run_pending_migrations().unwrap();
+    let conn = runner.into_connection();
+    register_all_functions(&conn).unwrap();
+
+    conn.execute_batch(
+        "CREATE TABLE orders (id INTEGER PRIMARY KEY, only_orders TEXT DEFAULT 'x');\
+         CREATE TABLE orderz (id INTEGER PRIMARY KEY, only_orderz TEXT);\
+         CREATE TABLE items (id INTEGER PRIMARY KEY, order_id INTEGER REFERENCES orders(id));\
+         CREATE INDEX idx_orders_only ON orders(only_orders);",
+    ).unwrap();
+
+    // Simulate the pre-v32 persisted catalog: both colliding names share 166426.
+    conn.execute_batch(
+        "INSERT INTO pg_constraint (oid, conname, contype, conrelid, consrc) VALUES \
+           ('9191', 'orders_pkey', 'p', '166426', 'PRIMARY KEY'), \
+           ('9192', 'orderz_pkey', 'p', '166426', 'PRIMARY KEY'), \
+           ('9193', 'items_order_id_fkey', 'f', '9999', 'FOREIGN KEY REFERENCES orders(id)'); \
+         INSERT INTO pg_attrdef (oid, adrelid, adnum, adsrc) VALUES ('8888', '166426', 2, '''x'''); \
+         INSERT INTO pg_index (indexrelid, indrelid, indnatts, indnkeyatts) VALUES ('7777', '166426', 1, 1); \
+         INSERT INTO pg_depend (classid, objid, objsubid, refclassid, refobjid, refobjsubid, deptype) \
+           VALUES ('1259', '6666', 0, '1259', '166426', 1, 'a');",
+    ).unwrap();
+
+    let migration = MIGRATIONS.get(&32).expect("v32 migration must exist");
+    let MigrationAction::Function(f) = migration.up else {
+        panic!("v32 migration should be a function");
+    };
+    f(&conn).unwrap();
+
+    let orders_oid = generate_table_oid("orders").to_string();
+    let orderz_oid = generate_table_oid("orderz").to_string();
+    assert_ne!(orders_oid, orderz_oid);
+
+    let legacy_count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pg_constraint WHERE conrelid = '166426'", [], |r| r.get(0),
+    ).unwrap();
+    assert_eq!(legacy_count, 0, "legacy colliding conrelid must be rewritten");
+
+    let orders_con: String = conn.query_row(
+        "SELECT conrelid FROM pg_constraint WHERE conname = 'orders_pkey'", [], |r| r.get(0),
+    ).unwrap();
+    let orderz_con: String = conn.query_row(
+        "SELECT conrelid FROM pg_constraint WHERE conname = 'orderz_pkey'", [], |r| r.get(0),
+    ).unwrap();
+    assert_eq!(orders_con, orders_oid);
+    assert_eq!(orderz_con, orderz_oid);
+
+    let fk_confrelid: String = conn.query_row(
+        "SELECT confrelid FROM pg_constraint WHERE contype = 'f' AND conrelid = ?1",
+        [&generate_table_oid("items").to_string()], |r| r.get(0),
+    ).unwrap();
+    assert_eq!(fk_confrelid, orders_oid);
+
+    let adrelid: String = conn.query_row(
+        "SELECT adrelid FROM pg_attrdef WHERE adnum = 2", [], |r| r.get(0),
+    ).unwrap();
+    assert_eq!(adrelid, orders_oid);
+
+    let expected_index_oid = generate_table_oid("idx_orders_only").to_string();
+    let (indexrelid, indrelid): (String, String) = conn.query_row(
+        "SELECT indexrelid, indrelid FROM pg_index WHERE indexrelid = ?1",
+        [&expected_index_oid], |r| Ok((r.get(0)?, r.get(1)?)),
+    ).unwrap();
+    assert_eq!(indexrelid, expected_index_oid);
+    assert_eq!(indrelid, orders_oid);
+
+    let (objid, refobjid): (String, String) = conn.query_row(
+        "SELECT objid, refobjid FROM pg_depend WHERE refobjid = ?1",
+        [&orders_oid], |r| Ok((r.get(0)?, r.get(1)?)),
+    ).unwrap();
+    assert_eq!(refobjid, orders_oid);
+    assert_eq!(objid, (generate_oid("orders_id_seq") + 50_000).to_string());
+
+    let pg_class_oid: String = conn.query_row(
+        "SELECT oid FROM pg_class WHERE relname = 'orders'", [], |r| r.get(0),
+    ).unwrap();
+    assert_eq!(pg_class_oid, orders_oid);
+    let attrelid: String = conn.query_row(
+        "SELECT attrelid FROM pg_attribute WHERE attname = 'only_orders'", [], |r| r.get(0),
+    ).unwrap();
+    assert_eq!(attrelid, orders_oid);
+    let relid: String = conn.query_row(
+        "SELECT relid FROM pg_stat_user_tables WHERE relname = 'orders'", [], |r| r.get(0),
+    ).unwrap();
+    assert_eq!(relid, orders_oid);
+}
