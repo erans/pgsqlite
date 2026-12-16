@@ -51,11 +51,26 @@ fn resolve_relation_column(
     }
 
     if object_type == "table" {
-        return connection
+        let schema_type = connection
             .query_row(
                 "SELECT pg_type FROM __pgsqlite_schema
                  WHERE table_name = ?1 COLLATE NOCASE AND column_name = ?2 COLLATE NOCASE
                  LIMIT 1",
+                rusqlite::params![relation, column],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .flatten()
+            .filter(|value| !value.trim().is_empty());
+        if schema_type.is_some() {
+            return schema_type;
+        }
+        return connection
+            .query_row(
+                "SELECT type FROM pragma_table_info(?1)
+                 WHERE name = ?2 COLLATE NOCASE LIMIT 1",
                 rusqlite::params![relation, column],
                 |row| row.get::<_, Option<String>>(0),
             )
@@ -690,4 +705,36 @@ fn object_name_last_part(name: &ObjectName) -> Option<String> {
     name.0.last().map(|part| match part {
         ObjectNamePart::Identifier(ident) => ident.value.clone(),
     })
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn view_over_metadata_less_table_uses_declared_type() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE __pgsqlite_schema (
+                    table_name TEXT NOT NULL,
+                    column_name TEXT NOT NULL,
+                    pg_type TEXT NOT NULL,
+                    sqlite_type TEXT NOT NULL,
+                    PRIMARY KEY (table_name, column_name)
+                );
+                CREATE TABLE raw_table (i INTEGER, name VARCHAR(20));
+                CREATE VIEW raw_view AS SELECT i, name FROM raw_table;",
+            )
+            .unwrap();
+        assert_eq!(
+            relation_column_type(&connection, "raw_view", "i").as_deref(),
+            Some("INTEGER")
+        );
+        assert_eq!(
+            relation_column_type(&connection, "raw_view", "name").as_deref(),
+            Some("VARCHAR(20)")
+        );
+    }
 }
