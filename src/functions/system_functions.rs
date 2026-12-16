@@ -109,9 +109,8 @@ fn comment_text(
     subobject: i64,
 ) -> Option<String> {
     let conn = unsafe { ctx.get_connection() }.ok()?;
-    let decode = |value: Option<String>| value.map(|text| text.replace("''", "'"));
     if let Some(catalog) = catalog {
-        decode(conn.query_row(
+        conn.query_row(
             "SELECT comment_text FROM __pgsqlite_comments
              WHERE object_oid = ?1 AND catalog_name = ?2 COLLATE NOCASE
                AND subobject_id = ?3 AND comment_text IS NOT NULL
@@ -122,9 +121,9 @@ fn comment_text(
         .optional()
         .ok()
         .flatten()
-        .flatten())
+        .flatten()
     } else {
-        decode(conn.query_row(
+        conn.query_row(
             "SELECT comment_text FROM __pgsqlite_comments
              WHERE object_oid = ?1 AND subobject_id = 0 AND comment_text IS NOT NULL
                AND catalog_name IN ('pg_class', 'pg_proc')
@@ -136,7 +135,7 @@ fn comment_text(
         .optional()
         .ok()
         .flatten()
-        .flatten())
+        .flatten()
     }
 }
 

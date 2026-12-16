@@ -149,13 +149,14 @@ impl CommentDdlHandler {
         comment_text: Option<&str>,
     ) -> Result<(), PgSqliteError> {
         if let Some(comment) = comment_text {
+            let normalized = comment.replace("''", "'");
             // Insert or update comment
-            debug!("Setting comment for OID {} in catalog {}: '{}'", object_oid, catalog_name, comment);
+            debug!("Setting comment for OID {} in catalog {}: '{}'", object_oid, catalog_name, normalized);
             conn.execute(
                 "INSERT OR REPLACE INTO __pgsqlite_comments 
                  (object_oid, catalog_name, subobject_id, comment_text, updated_at) 
                  VALUES (?1, ?2, ?3, ?4, CURRENT_TIMESTAMP)",
-                rusqlite::params![object_oid, catalog_name, subobject_id, comment],
+                rusqlite::params![object_oid, catalog_name, subobject_id, normalized],
             )?;
         } else {
             // Remove comment

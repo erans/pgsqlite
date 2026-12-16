@@ -65,8 +65,7 @@ impl CommentFunctionHandler {
                 let comment = CommentDdlHandler::get_comment(conn, oid, catalog_name, 0)?;
                 let replacement = match comment {
                     Some(text) => {
-                        // Text from database already has proper escaping, just wrap in quotes
-                        format!("'{}'", text)
+                        format!("'{}'", text.replace('\'', "''"))
                     },
                     None => "NULL".to_string(),
                 };
@@ -98,8 +97,7 @@ impl CommentFunctionHandler {
                     
                 let replacement = match comment {
                     Some(text) => {
-                        // Text from database already has proper escaping, just wrap in quotes
-                        format!("'{}'", text)
+                        format!("'{}'", text.replace('\'', "''"))
                     },
                     None => "NULL".to_string(),
                 };
@@ -129,8 +127,7 @@ impl CommentFunctionHandler {
                 let comment = CommentDdlHandler::get_comment(conn, table_oid, "pg_class", column_num)?;
                 let replacement = match comment {
                     Some(text) => {
-                        // Text from database already has proper escaping, just wrap in quotes
-                        format!("'{}'", text)
+                        format!("'{}'", text.replace('\'', "''"))
                     },
                     None => "NULL".to_string(),
                 };
