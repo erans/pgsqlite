@@ -219,6 +219,20 @@ async fn test_set_operation_join_returns_unsupported_error() {
 }
 
 #[tokio::test]
+async fn test_pg_type_join_with_handler_only_table_is_rejected() {
+    let server = setup().await;
+    let result = server.client.query(
+        "SELECT t.typname FROM pg_type t JOIN pg_tablespace s ON 1 = 0",
+        &[],
+    ).await;
+    let err = result.expect_err("pg_type join over handler-only table must be rejected");
+    assert!(
+        err.to_string().contains("unsupported catalog JOIN"),
+        "expected explicit unsupported error, got: {err}"
+    );
+}
+
+#[tokio::test]
 async fn test_pg_extension_join_returns_explicit_unsupported_error() {
     let server = setup().await;
     let result = server.client.query(

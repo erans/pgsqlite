@@ -2343,17 +2343,25 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
     ) -> Option<Result<DbResponse, PgSqliteError>> {
         debug!("handle_catalog_query called");
         debug!("HANDLE_CATALOG_QUERY: called with query");
-        let pg_type_join = matches!(
-            &*query.body,
-            SetExpr::Select(select)
-                if !select.from.is_empty()
-                    && matches!(
-                        &select.from[0].relation,
-                        TableFactor::Table { name, .. }
-                            if name.to_string().to_lowercase().contains("pg_type")
-                    )
-                    && (select.from.len() > 1 || !select.from[0].joins.is_empty())
-        );
+        let pg_type_join = if let SetExpr::Select(select) = &*query.body
+            && select.from.len() == 1
+            && !select.from[0].joins.is_empty()
+            && matches!(
+                &select.from[0].relation,
+                TableFactor::Table { name, .. }
+                    if name.to_string().to_lowercase().contains("pg_type")
+            )
+        {
+            select.from[0].joins.iter().all(|join| match &join.relation {
+                TableFactor::Table { name, .. } => {
+                    let name = name.to_string().to_lowercase();
+                    name.contains("pg_range") || name.contains("pg_namespace")
+                }
+                _ => false,
+            })
+        } else {
+            false
+        };
         if !pg_type_join
             && Self::query_has_join_anywhere(query)
             && !Self::query_relations_are_sqlite_backed(query)
