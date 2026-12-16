@@ -26,7 +26,7 @@ pub fn lookup_relation_oid(conn: &Connection, name: &str) -> rusqlite::Result<Op
     }
     let oid: Option<i64> = conn
         .query_row(
-            "SELECT oid FROM __pgsqlite_relation_oids WHERE name = ?1",
+            "SELECT oid FROM __pgsqlite_relation_oids WHERE name = ?1 COLLATE NOCASE LIMIT 1",
             [name],
             |row| row.get(0),
         )
@@ -34,11 +34,26 @@ pub fn lookup_relation_oid(conn: &Connection, name: &str) -> rusqlite::Result<Op
     Ok(oid.map(|value| value as u32))
 }
 
+fn canonical_relation_name(conn: &Connection, name: &str) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT name FROM sqlite_master
+         WHERE type IN ('table', 'view', 'index') AND name = ?1 COLLATE NOCASE
+         LIMIT 1",
+        [name],
+        |row| row.get(0),
+    )
+    .optional()
+}
+
 pub fn relation_oid_or_base(conn: &Connection, name: &str) -> u32 {
-    lookup_relation_oid(conn, name)
+    if let Ok(Some(oid)) = lookup_relation_oid(conn, name) {
+        return oid;
+    }
+    let canonical = canonical_relation_name(conn, name)
         .ok()
         .flatten()
-        .unwrap_or_else(|| generate_table_oid(name))
+        .unwrap_or_else(|| name.to_string());
+    generate_table_oid(&canonical)
 }
 
 pub fn ensure_relation_oid(conn: &Connection, name: &str) -> rusqlite::Result<u32> {
@@ -47,7 +62,8 @@ pub fn ensure_relation_oid(conn: &Connection, name: &str) -> rusqlite::Result<u3
         return Ok(oid);
     }
 
-    let mut oid = generate_table_oid(name);
+    let canonical = canonical_relation_name(conn, name)?.unwrap_or_else(|| name.to_string());
+    let mut oid = generate_table_oid(&canonical);
     loop {
         let owner: Option<String> = conn
             .query_row(
@@ -59,7 +75,7 @@ pub fn ensure_relation_oid(conn: &Connection, name: &str) -> rusqlite::Result<u3
         if owner.is_none() {
             conn.execute(
                 "INSERT OR IGNORE INTO __pgsqlite_relation_oids (name, oid) VALUES (?1, ?2)",
-                params![name, i64::from(oid)],
+                params![&canonical, i64::from(oid)],
             )?;
             if let Some(existing) = lookup_relation_oid(conn, name)? {
                 return Ok(existing);
@@ -93,7 +109,7 @@ pub async fn relation_oid_for_db(
 ) -> u32 {
     let escaped = name.replace('\'', "''");
     let query = format!(
-        "SELECT oid FROM __pgsqlite_relation_oids WHERE name = '{}'",
+        "SELECT oid FROM __pgsqlite_relation_oids WHERE name = '{}' COLLATE NOCASE LIMIT 1",
         escaped
     );
     match db.query(&query).await {

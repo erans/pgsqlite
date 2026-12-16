@@ -15,6 +15,8 @@ async fn test_colliding_table_names_have_distinct_oids_and_columns() {
             db.execute("CREATE INDEX idx_orders_only ON orders(only_orders)").await?;
             db.execute("CREATE TABLE costarring (id INTEGER PRIMARY KEY, only_costarring TEXT)").await?;
             db.execute("CREATE TABLE liquid (id INTEGER PRIMARY KEY, only_liquid TEXT)").await?;
+            db.execute("CREATE TABLE Parent (id INTEGER PRIMARY KEY)").await?;
+            db.execute("CREATE TABLE child (id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id))").await?;
             Ok(())
         })
     }).await;
@@ -68,6 +70,27 @@ async fn test_colliding_table_names_have_distinct_oids_and_columns() {
     assert_ne!(collision_rows[0].get::<_, String>(1), collision_rows[2].get::<_, String>(1));
     assert_eq!(collision_rows.iter().filter(|r| r.get::<_, String>(2) == "only_costarring").count(), 1);
     assert_eq!(collision_rows.iter().filter(|r| r.get::<_, String>(2) == "only_liquid").count(), 1);
+
+    let case_rows = server.client.query(
+        "SELECT c.relname FROM pg_class c WHERE c.oid = to_regclass('parent')",
+        &[],
+    ).await.unwrap();
+    assert_eq!(case_rows.len(), 1);
+    assert_eq!(case_rows[0].get::<_, String>(0), "Parent");
+
+    let case_reg = server.client.query(
+        "SELECT c.relname FROM pg_class c WHERE c.oid = regclass('parent')",
+        &[],
+    ).await.unwrap();
+    assert_eq!(case_reg.len(), 1);
+    assert_eq!(case_reg[0].get::<_, String>(0), "Parent");
+
+    let fk_rows = server.client.query(
+        "SELECT p.relname FROM pg_class p JOIN pg_constraint con ON con.confrelid = p.oid \
+         WHERE p.relname = 'Parent'",
+        &[],
+    ).await.unwrap();
+    assert!(!fk_rows.is_empty(), "FK confrelid must resolve the mixed-case parent table");
 
     let reg = server.client.query(
         "SELECT relname FROM pg_class WHERE oid = to_regclass('orders')",
