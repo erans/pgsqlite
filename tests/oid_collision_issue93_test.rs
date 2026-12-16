@@ -29,6 +29,10 @@ async fn test_colliding_table_names_have_distinct_oids_and_columns() {
             db.execute("CREATE TABLE rename_source (id INTEGER PRIMARY KEY, val TEXT DEFAULT 'y')").await?;
             db.execute("COMMENT ON TABLE rename_source IS 'source comment'").await?;
             db.execute("ALTER TABLE rename_source RENAME TO dropped_old").await?;
+            db.execute("CREATE TABLE drop_parent (id INTEGER PRIMARY KEY)").await?;
+            db.execute("CREATE TABLE drop_child (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES drop_parent(id))").await?;
+            db.execute("DROP TABLE drop_parent").await?;
+            db.execute("CREATE TABLE drop_parent (id INTEGER PRIMARY KEY)").await?;
             Ok(())
         })
     }).await;
@@ -145,6 +149,13 @@ async fn test_colliding_table_names_have_distinct_oids_and_columns() {
     ).await.unwrap();
     assert_eq!(dropped_reuse.len(), 1);
     assert_eq!(dropped_reuse[0].get::<_, Option<String>>(1).as_deref(), Some("source comment"));
+
+    let recreated_fk = server.client.query(
+        "SELECT p.relname FROM pg_class p JOIN pg_constraint con ON con.confrelid = p.oid \
+         WHERE p.relname = 'drop_parent'",
+        &[],
+    ).await.unwrap();
+    assert!(!recreated_fk.is_empty(), "child FK must remain after dropping and recreating its parent");
 
     let reg = server.client.query(
         "SELECT relname FROM pg_class WHERE oid = to_regclass('orders')",

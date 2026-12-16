@@ -149,7 +149,7 @@ fn cleanup_relation_state(conn: &Connection, name: &str) -> rusqlite::Result<()>
     };
     let oid_text = oid.to_string();
     for (table, sql) in [
-        ("pg_constraint", "DELETE FROM pg_constraint WHERE conrelid = ?1 OR confrelid = ?1"),
+        ("pg_constraint", "DELETE FROM pg_constraint WHERE conrelid = ?1"),
         ("pg_index", "DELETE FROM pg_index WHERE indrelid = ?1 OR indexrelid = ?1"),
         ("pg_attrdef", "DELETE FROM pg_attrdef WHERE adrelid = ?1"),
         ("pg_depend", "DELETE FROM pg_depend WHERE refobjid = ?1 OR objid = ?1"),
