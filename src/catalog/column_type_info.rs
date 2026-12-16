@@ -244,20 +244,44 @@ pub fn pg_column_info(pg_type: &str) -> PgColumnInfo {
             PgColumnInfo::plain("timestamp with time zone", "timestamptz")
         }
 
-        // Unknown types, including ENUMs, report text; their internal name is
-        // the declared type name, matching PostgreSQL's enum udt_name.
-        _ => PgColumnInfo {
-            data_type: "text".to_string(),
-            character_maximum_length: None,
-            character_octet_length: None,
-            numeric_precision: None,
-            numeric_scale: None,
-            udt_name: if pg_type.trim().is_empty() {
-                "text".to_string()
+        // External SQLite declarations fall back to affinity before treating
+        // the unknown type as a UDT/enum.
+        _ => {
+            if base.contains("INT") {
+                PgColumnInfo::integral("integer", "int4", 32)
+            } else if base.contains("CHAR") || base.contains("TEXT") || base.contains("CLOB") {
+                PgColumnInfo {
+                    data_type: "text".to_string(),
+                    character_maximum_length: None,
+                    character_octet_length: Some(UNBOUNDED_TEXT_OCTETS),
+                    numeric_precision: None,
+                    numeric_scale: None,
+                    udt_name: "text".to_string(),
+                }
+            } else if base.contains("REAL") || base.contains("FLOA") || base.contains("DOUB") {
+                PgColumnInfo {
+                    data_type: "real".to_string(),
+                    character_maximum_length: None,
+                    character_octet_length: None,
+                    numeric_precision: Some(24),
+                    numeric_scale: None,
+                    udt_name: "float4".to_string(),
+                }
             } else {
-                pg_type.trim().to_lowercase()
-            },
-        },
+                PgColumnInfo {
+                    data_type: "text".to_string(),
+                    character_maximum_length: None,
+                    character_octet_length: None,
+                    numeric_precision: None,
+                    numeric_scale: None,
+                    udt_name: if pg_type.trim().is_empty() {
+                        "text".to_string()
+                    } else {
+                        pg_type.trim().to_lowercase()
+                    },
+                }
+            }
+        }
     }
 }
 
@@ -402,6 +426,16 @@ mod tests {
     fn unknown_types_fall_back_to_text() {
         assert_eq!(dt("my_enum_type"), "text");
         assert_eq!(dt(""), "text");
+    }
+
+    #[test]
+    fn external_declarations_keep_sqlite_affinity_fallback() {
+        let tinyint = pg_column_info("TINYINT");
+        assert_eq!(tinyint.data_type, "integer");
+        assert_eq!(tinyint.numeric_precision, Some(32));
+        assert_eq!(tinyint.udt_name, "int4");
+        assert_eq!(dt("TINYTEXT"), "text");
+        assert_eq!(pg_column_info("MYFLOAT").data_type, "real");
     }
 
     #[test]

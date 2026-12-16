@@ -1441,6 +1441,16 @@ impl CatalogInterceptor {
                                 Some(_) => "public",
                                 None => "pg_catalog",
                             };
+                            let enum_is_array = pg_data_type == "ARRAY";
+                            let udt_name = if enum_namespace.is_some() {
+                                if enum_is_array {
+                                    format!("_{}", enum_type.to_lowercase())
+                                } else {
+                                    enum_type.to_lowercase()
+                                }
+                            } else {
+                                udt_name
+                            };
                             let pg_data_type = if enum_namespace.is_some() && pg_data_type != "ARRAY" {
                                 "USER-DEFINED".to_string()
                             } else {

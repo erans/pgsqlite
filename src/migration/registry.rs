@@ -4124,7 +4124,12 @@ CREATE VIEW information_schema_columns AS
                         ELSE 'public'
                     END
                 ELSE 'pg_catalog' END as udt_schema,
-                __pgsqlite_udt_name(COALESCE(s.pg_type, p.type)) as udt_name,
+                CASE WHEN e.type_oid IS NOT NULL THEN
+                    CASE WHEN __pgsqlite_pg_data_type(COALESCE(s.pg_type, p.type)) = 'ARRAY'
+                         THEN '_' || lower(e.type_name)
+                         ELSE lower(e.type_name) END
+                ELSE __pgsqlite_udt_name(COALESCE(s.pg_type, p.type))
+                END as udt_name,
                 NULL as scope_catalog,
                 NULL as scope_schema,
                 NULL as scope_name,
