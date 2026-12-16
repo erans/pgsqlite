@@ -28,6 +28,49 @@ static SET_CONFIG_PATTERN: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?i)set_config\(\s*'([^']+)'\s*,\s*'([^']*)'\s*,\s*(true|false)\s*\)").unwrap()
 });
 
+fn split_sql_statements(query: &str) -> Vec<&str> {
+    let bytes = query.as_bytes();
+    let mut statements = Vec::new();
+    let mut start = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' if in_single => {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            b'\'' if !in_double => in_single = true,
+            b'"' if in_double => {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                    i += 2;
+                    continue;
+                }
+                in_double = false;
+            }
+            b'"' if !in_single => in_double = true,
+            b';' if !in_single && !in_double => {
+                let stmt = query[start..i].trim();
+                if !stmt.is_empty() {
+                    statements.push(stmt);
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let tail = query[start..].trim();
+    if !tail.is_empty() {
+        statements.push(tail);
+    }
+    statements
+}
+
 fn preprocess_query(query: &str) -> String {
     let query: Cow<'_, str> = if PG_SHOW_ALL_SETTINGS_PATTERN.is_match(query) {
         Cow::Owned(PG_SHOW_ALL_SETTINGS_PATTERN.replace_all(query, "pg_settings").to_string())
@@ -209,36 +252,26 @@ impl QueryExecutor {
             return Err(PgSqliteError::Protocol(error_msg));
         }
         
-        // Check if query contains multiple statements
+        // Check if query contains multiple statements (quote-aware)
         let trimmed = query_to_execute.trim();
-        if trimmed.contains(';') {
-            // Split by semicolon and execute each statement
-            let statements: Vec<&str> = trimmed.split(';')
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .collect();
-            
-            // Handle empty query case (just semicolon) - SQLAlchemy uses ";" for ping
-            if statements.is_empty() {
-                debug!("Empty query (just semicolon) - treating as successful no-op");
-                // Send CommandComplete for successful empty query
-                let msg = BackendMessage::CommandComplete { tag: global_string_optimizer().get_command_tag("SELECT", 0).into_owned() };
-                framed.send(msg).await.map_err(PgSqliteError::Io)?;
-                return Ok(());
+        let statements = split_sql_statements(trimmed);
+        if statements.is_empty() {
+            debug!("Empty query (just semicolon) - treating as successful no-op");
+            let msg = BackendMessage::CommandComplete { tag: global_string_optimizer().get_command_tag("SELECT", 0).into_owned() };
+            framed.send(msg).await.map_err(PgSqliteError::Io)?;
+            return Ok(());
+        }
+        if statements.len() > 1 {
+            debug!("Query contains {} statements", statements.len());
+            for (i, stmt) in statements.iter().enumerate() {
+                debug!("Executing statement {}: {}", i + 1, stmt);
+                Self::execute_single_statement(framed, db, session, stmt, query_router).await?;
             }
-            
-            if statements.len() > 1 {
-                debug!("Query contains {} statements", statements.len());
-                for (i, stmt) in statements.iter().enumerate() {
-                    debug!("Executing statement {}: {}", i + 1, stmt);
-                    Self::execute_single_statement(framed, db, session, stmt, query_router).await?;
-                }
-                return Ok(());
-            }
+            return Ok(());
         }
         
         // Single statement execution
-        Self::execute_single_statement(framed, db, session, query_to_execute, query_router).await
+        Self::execute_single_statement(framed, db, session, statements[0], query_router).await
     }
     
     async fn execute_single_statement<T>(
@@ -265,6 +298,13 @@ impl QueryExecutor {
                     "current transaction is aborted, commands ignored until end of transaction block".to_string()
                 ));
             }
+        }
+        if crate::ddl::CommentDdlHandler::is_comment_ddl(query) {
+            let _ = db.execute_with_session(query, &session.id).await?;
+            framed.send(BackendMessage::CommandComplete {
+                tag: "COMMENT".to_string(),
+            }).await.map_err(PgSqliteError::Io)?;
+            return Ok(());
         }
         // Preprocess query: rewrite pg_show_all_settings() → pg_settings
         let query = preprocess_query(query);
@@ -956,6 +996,13 @@ impl QueryExecutor {
             }
             QueryType::Begin | QueryType::Commit | QueryType::Rollback => {
                 Self::execute_transaction(framed, db, session, query_to_execute, query_router).await
+            }
+            QueryType::Comment => {
+                let _ = db.execute_with_session(query_to_execute, &session.id).await?;
+                framed.send(BackendMessage::CommandComplete {
+                    tag: "COMMENT".to_string(),
+                }).await.map_err(PgSqliteError::Io)?;
+                Ok(())
             }
             _ => {
                 // Check if it's a SET command

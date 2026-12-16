@@ -528,6 +528,27 @@ impl DbHandler {
         self.validate_sql_security(query)?;
         debug!("execute_with_params called with query: {}", query);
         debug!("execute_with_params params count: {}", params.len());
+        if CommentDdlHandler::is_comment_ddl(query) {
+            self.connection_manager.execute_with_session_mut(session_id, |conn| {
+                match CommentDdlHandler::handle_comment_ddl(conn, query) {
+                    Ok(()) => Ok(()),
+                    Err(PgSqliteError::Sqlite(e)) => Err(e),
+                    Err(PgSqliteError::Protocol(msg)) => Err(rusqlite::Error::SqliteFailure(
+                        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+                        Some(msg),
+                    )),
+                    Err(_) => Err(rusqlite::Error::SqliteFailure(
+                        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+                        Some("Comment operation failed".to_string()),
+                    )),
+                }
+            })?;
+            return Ok(DbResponse {
+                columns: vec![],
+                rows: vec![],
+                rows_affected: 0,
+            });
+        }
         let result = self.connection_manager.execute_with_session(session_id, |conn| {
             // Process query with fast path optimization
             let processed_query = process_query(query, conn, &self.schema_cache)?;
@@ -1979,6 +2000,26 @@ impl DbHandler {
         cached_conn: Option<&Arc<parking_lot::Mutex<rusqlite::Connection>>>
     ) -> Result<DbResponse, PgSqliteError> {
         eprintln!("🗂️ execute_with_session_cached called, cached_conn: {}", cached_conn.is_some());
+        if CommentDdlHandler::is_comment_ddl(query) {
+            return self.connection_manager.execute_with_session_mut(session_id, |conn| {
+                match CommentDdlHandler::handle_comment_ddl(conn, query) {
+                    Ok(()) => Ok(DbResponse {
+                        columns: vec![],
+                        rows: vec![],
+                        rows_affected: 0,
+                    }),
+                    Err(PgSqliteError::Sqlite(e)) => Err(e),
+                    Err(PgSqliteError::Protocol(msg)) => Err(rusqlite::Error::SqliteFailure(
+                        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+                        Some(msg),
+                    )),
+                    Err(_) => Err(rusqlite::Error::SqliteFailure(
+                        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+                        Some("Comment operation failed".to_string()),
+                    )),
+                }
+            });
+        }
         match cached_conn {
             Some(conn) => {
                 self.connection_manager.execute_with_cached_connection(conn, |conn| {

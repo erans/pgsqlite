@@ -39,6 +39,7 @@ lazy_static! {
         register_v30_multi_database_registry(&mut registry);
         register_v31_pg_class_exact_namespace(&mut registry);
         register_v32_canonical_relation_oids(&mut registry);
+        register_v33_pg_proc_comment_oids(&mut registry);
 
         registry
     };
@@ -3864,6 +3865,206 @@ fn legacy_default_hash_bytes(bytes: &[u8]) -> u32 {
 /// Legacy ObjectResolver comment OID, retained only to migrate old comments.
 fn legacy_default_hash_oid(name: &str) -> u32 {
     legacy_default_hash_bytes(name.as_bytes())
+}
+
+/// Version 33: pg_proc OIDs match the function-comment storage keys and
+/// existing comment text is normalized to decoded SQL string values.
+fn register_v33_pg_proc_comment_oids(registry: &mut BTreeMap<u32, Migration>) {
+    registry.insert(33, Migration {
+        version: 33,
+        name: "pg_proc_comment_oids",
+        description: "Use stable function OIDs in pg_proc so obj_description works for function comments",
+        up: MigrationAction::Function(migrate_v33_pg_proc_comment_oids),
+        down: None,
+        dependencies: vec![32],
+    });
+}
+
+fn migrate_v33_pg_proc_comment_oids(conn: &rusqlite::Connection) -> anyhow::Result<()> {
+    let comments_exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '__pgsqlite_comments')",
+        [],
+        |row| row.get(0),
+    )?;
+    if comments_exists {
+        let rows: Vec<(i64, Option<String>)> = {
+            let mut stmt = conn.prepare("SELECT rowid, comment_text FROM __pgsqlite_comments")?;
+            stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<std::result::Result<Vec<_>, rusqlite::Error>>()?
+        };
+        for (rowid, text) in rows {
+            if let Some(text) = text
+                && text.contains("''")
+            {
+                conn.execute(
+                    "UPDATE __pgsqlite_comments SET comment_text = ?1 WHERE rowid = ?2",
+                    rusqlite::params![text.replace("''", "'"), rowid],
+                )?;
+            }
+        }
+
+        let has_pg_proc: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'view' AND name = 'pg_proc')",
+            [],
+            |row| row.get(0),
+        )?;
+        let names: Vec<String> = if has_pg_proc {
+            let mut stmt = conn.prepare("SELECT DISTINCT proname FROM pg_proc")?;
+            stmt.query_map([], |row| row.get(0))?
+                .collect::<std::result::Result<Vec<String>, rusqlite::Error>>()?
+        } else {
+            Vec::new()
+        };
+        let pg_rows: Vec<(i64, i64, Option<String>)> = {
+            let mut stmt = conn.prepare(
+                "SELECT object_oid, subobject_id, comment_text
+                 FROM __pgsqlite_comments WHERE catalog_name = 'pg_proc'",
+            )?;
+            stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                .collect::<std::result::Result<Vec<_>, rusqlite::Error>>()?
+        };
+        if !pg_rows.is_empty() {
+            conn.execute("DELETE FROM __pgsqlite_comments WHERE catalog_name = 'pg_proc'", [])?;
+            for (old_oid, subobject_id, comment_text) in pg_rows {
+                let old_oid_u32 = old_oid as u32;
+                let mut matched = Vec::new();
+                for name in &names {
+                    let lower = format!("function_{}", name.to_ascii_lowercase());
+                    let upper = format!("function_{}", name.to_ascii_uppercase());
+                    if legacy_default_hash_oid(&lower) == old_oid_u32
+                        || legacy_default_hash_oid(&upper) == old_oid_u32
+                    {
+                        matched.push(i64::from(
+                            crate::metadata::ObjectResolver::resolve_function_oid(name),
+                        ));
+                    }
+                }
+                if matched.is_empty() {
+                    for name in &names {
+                        if legacy_case_variant_matches(&format!("function_{name}"), old_oid)
+                            .is_some()
+                        {
+                            matched.push(i64::from(
+                                crate::metadata::ObjectResolver::resolve_function_oid(name),
+                            ));
+                        }
+                    }
+                }
+                matched.sort_unstable();
+                matched.dedup();
+                let final_oid = if matched.len() == 1 {
+                    matched[0]
+                } else {
+                    old_oid
+                };
+                conn.execute(
+                    "INSERT OR REPLACE INTO __pgsqlite_comments
+                     (object_oid, catalog_name, subobject_id, comment_text)
+                     VALUES (?1, 'pg_proc', ?2, ?3)",
+                    rusqlite::params![final_oid, subobject_id, comment_text],
+                )?;
+            }
+        }
+    }
+
+    conn.execute_batch("DROP VIEW IF EXISTS pg_proc;")?;
+    conn.execute_batch(r#"
+CREATE VIEW pg_proc AS
+            SELECT
+                __pgsqlite_function_oid(func_name) as oid,       -- Stable OID matching comment storage
+                func_name as proname,                           -- Function name
+                11 as pronamespace,                             -- pg_catalog namespace
+                10 as proowner,                                 -- postgres user OID
+                12 as prolang,                                  -- SQL language OID
+                1 as procost,                                   -- Cost estimate
+                0 as prorows,                                   -- Estimated result rows
+                0 as provariadic,                               -- Variadic argument OID
+                0 as prosupport,                                -- Support function OID
+                CAST(func_kind AS TEXT) as prokind,             -- Function kind ('f', 'a', 'p')
+                CAST('f' AS TEXT) as prosecdef,                 -- Security definer
+                CAST('f' AS TEXT) as proleakproof,              -- Leak proof
+                CAST(func_strict AS TEXT) as proisstrict,       -- Strict (returns null on null input)
+                CAST(func_retset AS TEXT) as proretset,         -- Returns set
+                CAST(func_volatile AS TEXT) as provolatile,     -- Volatility ('i', 's', 'v')
+                CAST('s' AS TEXT) as proparallel,               -- Parallel safety
+                0 as pronargs,                                  -- Number of arguments (simplified)
+                0 as pronargdefaults,                           -- Number of default arguments
+                func_rettype as prorettype,                     -- Return type OID
+                '' as proargtypes,                              -- Argument types (simplified)
+                NULL as proallargtypes,                         -- All argument types
+                NULL as proargmodes,                            -- Argument modes
+                NULL as proargnames,                            -- Argument names
+                NULL as proargdefaults,                         -- Default expressions
+                NULL as protrftypes,                            -- Transform types
+                '' as prosrc,                                   -- Source code
+                NULL as probin,                                 -- Binary location
+                NULL as prosqlbody,                             -- SQL body
+                NULL as proconfig,                              -- Configuration
+                NULL as proacl                                  -- Access privileges
+            FROM (
+                -- String functions
+                SELECT 'length' as func_name, 'f' as func_kind, 't' as func_strict, 'f' as func_retset, 'i' as func_volatile, 23 as func_rettype
+                UNION ALL SELECT 'lower', 'f', 't', 'f', 'i', 25
+                UNION ALL SELECT 'upper', 'f', 't', 'f', 'i', 25
+                UNION ALL SELECT 'substr', 'f', 't', 'f', 'i', 25
+                UNION ALL SELECT 'replace', 'f', 't', 'f', 'i', 25
+                UNION ALL SELECT 'trim', 'f', 't', 'f', 'i', 25
+                UNION ALL SELECT 'ltrim', 'f', 't', 'f', 'i', 25
+                UNION ALL SELECT 'rtrim', 'f', 't', 'f', 'i', 25
+
+                -- Math functions
+                UNION ALL SELECT 'abs', 'f', 't', 'f', 'i', 23
+                UNION ALL SELECT 'round', 'f', 't', 'f', 'i', 1700
+                UNION ALL SELECT 'ceil', 'f', 't', 'f', 'i', 1700
+                UNION ALL SELECT 'floor', 'f', 't', 'f', 'i', 1700
+                UNION ALL SELECT 'sqrt', 'f', 't', 'f', 'i', 701
+                UNION ALL SELECT 'power', 'f', 't', 'f', 'i', 701
+
+                -- Aggregate functions
+                UNION ALL SELECT 'count', 'a', 'f', 't', 'v', 20  -- bigint
+                UNION ALL SELECT 'sum', 'a', 'f', 't', 'v', 1700  -- numeric
+                UNION ALL SELECT 'avg', 'a', 'f', 't', 'v', 1700  -- numeric
+                UNION ALL SELECT 'max', 'a', 'f', 't', 'v', 2283  -- any
+                UNION ALL SELECT 'min', 'a', 'f', 't', 'v', 2283  -- any
+
+                -- Date/time functions
+                UNION ALL SELECT 'now', 'f', 'f', 'f', 'v', 1184  -- timestamptz
+                UNION ALL SELECT 'date', 'f', 't', 'f', 'i', 1082  -- date
+                UNION ALL SELECT 'extract', 'f', 't', 'f', 'i', 701  -- float8
+
+                -- JSON functions
+                UNION ALL SELECT 'json_agg', 'a', 'f', 't', 'v', 114     -- json
+                UNION ALL SELECT 'jsonb_agg', 'a', 'f', 't', 'v', 3802   -- jsonb
+                UNION ALL SELECT 'json_object_agg', 'a', 'f', 't', 'v', 114  -- json
+                UNION ALL SELECT 'json_extract', 'f', 't', 'f', 'i', 25   -- text
+                UNION ALL SELECT 'jsonb_set', 'f', 't', 'f', 'i', 3802    -- jsonb
+
+                -- Array functions
+                UNION ALL SELECT 'array_agg', 'a', 'f', 't', 'v', 2277    -- anyarray
+                UNION ALL SELECT 'unnest', 'f', 'f', 't', 'i', 2283       -- setof any
+                UNION ALL SELECT 'array_length', 'f', 't', 'f', 'i', 23   -- int4
+
+                -- UUID functions
+                UNION ALL SELECT 'uuid_generate_v4', 'f', 'f', 'f', 'v', 2950  -- uuid
+
+                -- System functions
+                UNION ALL SELECT 'version', 'f', 'f', 'f', 's', 25         -- text
+                UNION ALL SELECT 'current_database', 'f', 'f', 'f', 's', 19  -- name
+                UNION ALL SELECT 'current_user', 'f', 'f', 'f', 's', 19      -- name
+                UNION ALL SELECT 'session_user', 'f', 'f', 'f', 's', 19      -- name
+                UNION ALL SELECT 'current_schema', 'f', 'f', 'f', 's', 19    -- name
+
+                -- PostgreSQL system functions
+                UNION ALL SELECT 'pg_has_role', 'f', 'f', 'f', 's', 16       -- boolean
+                UNION ALL SELECT 'has_table_privilege', 'f', 'f', 'f', 's', 16  -- boolean
+
+                -- Full-text search
+                UNION ALL SELECT 'to_tsvector', 'f', 't', 'f', 'i', 3614     -- tsvector
+                UNION ALL SELECT 'to_tsquery', 'f', 't', 'f', 'i', 3615      -- tsquery
+                UNION ALL SELECT 'plainto_tsquery', 'f', 't', 'f', 'i', 3615 -- tsquery
+            )
+    "#)?;
+    Ok(())
 }
 
 #[cfg(test)]

@@ -18,15 +18,8 @@ static COMMENT_ON_FUNCTION_REGEX: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?i)COMMENT\s+ON\s+FUNCTION\s+(\w+)\s*\([^)]*\)\s+IS\s+(?:'((?:''|[^'])*)'|NULL)").unwrap()
 });
 
-/// Function comments predate canonical relation OIDs and are keyed by the legacy
-/// name hash. Keep that key scheme for pg_proc rows so existing comments remain
-/// findable and removable after the relation-OID migration.
 fn function_comment_oid(function_name: &str) -> i32 {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    let mut hasher = DefaultHasher::new();
-    format!("function_{function_name}").hash(&mut hasher);
-    ((hasher.finish() & 0x7FFFFFFF) % 1_000_000 + 16_384) as i32
+    ObjectResolver::resolve_function_oid(function_name)
 }
 
 pub struct CommentDdlHandler;
@@ -135,6 +128,7 @@ impl CommentDdlHandler {
         info!("Setting comment on function '{}': {:?}", function_name, comment_text);
         
         let function_oid = function_comment_oid(function_name);
+        let legacy_oid = ObjectResolver::legacy_function_oid(function_name);
         
         if let Some(comment) = comment_text {
             // Set or update comment
@@ -142,6 +136,9 @@ impl CommentDdlHandler {
         } else {
             // Remove comment (IS NULL)  
             Self::set_comment(conn, function_oid, "pg_proc", 0, None)?;
+        }
+        if legacy_oid != function_oid {
+            Self::set_comment(conn, legacy_oid, "pg_proc", 0, None)?;
         }
         
         Ok(())
@@ -156,13 +153,14 @@ impl CommentDdlHandler {
         comment_text: Option<&str>,
     ) -> Result<(), PgSqliteError> {
         if let Some(comment) = comment_text {
+            let normalized = comment.replace("''", "'");
             // Insert or update comment
-            debug!("Setting comment for OID {} in catalog {}: '{}'", object_oid, catalog_name, comment);
+            debug!("Setting comment for OID {} in catalog {}: '{}'", object_oid, catalog_name, normalized);
             conn.execute(
                 "INSERT OR REPLACE INTO __pgsqlite_comments 
                  (object_oid, catalog_name, subobject_id, comment_text, updated_at) 
                  VALUES (?1, ?2, ?3, ?4, CURRENT_TIMESTAMP)",
-                rusqlite::params![object_oid, catalog_name, subobject_id, comment],
+                rusqlite::params![object_oid, catalog_name, subobject_id, normalized],
             )?;
         } else {
             // Remove comment

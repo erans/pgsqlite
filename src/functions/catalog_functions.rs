@@ -75,6 +75,17 @@ pub fn register_catalog_functions(conn: &Connection) -> Result<()> {
         },
     )?;
 
+    // __pgsqlite_function_oid(name) - shared function-comment OID for pg_proc.
+    conn.create_scalar_function(
+        "__pgsqlite_function_oid",
+        1,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            let name: Option<String> = ctx.get(0)?;
+            Ok(name.map(|n| i64::from(crate::metadata::ObjectResolver::resolve_function_oid(&n))))
+        },
+    )?;
+
     // __pgsqlite_relnamespace(name) - namespace OID for a relation.
     // Lets catalog views ask "is this relation ours?" by exact name rather than
     // by prefix. Returns NULL for NULL input so a view row degrades rather than

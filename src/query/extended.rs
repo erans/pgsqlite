@@ -1342,6 +1342,14 @@ impl ExtendedQueryHandler {
             ));
         }
 
+        if crate::ddl::CommentDdlHandler::is_comment_ddl(&query) {
+            let _ = db.execute_with_session(&query, &session.id).await?;
+            framed.send(BackendMessage::CommandComplete {
+                tag: "COMMENT".to_string(),
+            }).await.map_err(PgSqliteError::Io)?;
+            return Ok(());
+        }
+
         // Special logging for orders queries
         if query.contains("orders") && query.contains("customer_id") {
             info!("EXECUTE: Orders query detected!");

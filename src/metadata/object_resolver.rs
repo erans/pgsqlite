@@ -22,6 +22,24 @@ impl ObjectResolver {
         .ok_or_else(|| PgSqliteError::Protocol(format!("Table '{}' does not exist", table_name)))
     }
 
+    /// Stable function-comment OID shared with the pg_proc view.
+    pub fn resolve_function_oid(function_name: &str) -> i32 {
+        crate::utils::generate_oid(&format!(
+            "function_{}",
+            function_name.to_ascii_lowercase()
+        )) as i32
+    }
+
+    /// Legacy DefaultHasher key for function comments, used only to clean up
+    /// rows persisted before the stable function OID migration.
+    pub(crate) fn legacy_function_oid(function_name: &str) -> i32 {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        let mut hasher = DefaultHasher::new();
+        format!("function_{function_name}").hash(&mut hasher);
+        ((hasher.finish() & 0x7FFFFFFF) % 1_000_000 + 16_384) as i32
+    }
+
     /// Resolve a possibly differently-cased table name to the OID of its sqlite_master name.
     pub fn resolve_table_oid_for_connection(
         conn: &Connection,
@@ -120,6 +138,16 @@ mod tests {
         assert!(oid1 < i32::MAX);
     }
     
+    #[test]
+    fn function_oid_is_stable_and_case_insensitive() {
+        assert_eq!(ObjectResolver::resolve_function_oid("length"), 981_922_550);
+        assert_eq!(ObjectResolver::resolve_function_oid("LENGTH"), 981_922_550);
+        assert_eq!(
+            ObjectResolver::resolve_function_oid("calculate_age"),
+            1_930_396_518
+        );
+    }
+
     #[test]
     fn test_table_exists() {
         let conn = Connection::open_in_memory().unwrap();
