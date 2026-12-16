@@ -98,6 +98,10 @@ async fn setup_view_server() -> common::TestServer {
                 "CREATE VIEW v_using_qualified_star AS SELECT r.* FROM join_left l JOIN join_right r USING (id)",
             )
             .await?;
+            db.execute("CREATE TABLE reused (x UUID)").await?;
+            db.execute("DROP TABLE reused").await?;
+            db.execute("CREATE VIEW reused AS SELECT id AS x FROM base")
+                .await?;
             Ok(())
         })
     })
@@ -441,6 +445,17 @@ async fn information_schema_columns_reports_view_columns_with_pg_types() {
             ("by_col".to_string(), "text".to_string()),
         ]
     );
+
+    let reused_info = client
+        .query(
+            "SELECT data_type FROM information_schema.columns \
+             WHERE table_name = 'reused' AND column_name = 'x'",
+            &[],
+        )
+        .await
+        .expect("view reusing a dropped table name should use view type");
+    assert_eq!(reused_info.len(), 1);
+    assert_eq!(reused_info[0].get::<_, String>(0), "integer");
 }
 
 #[tokio::test]
@@ -501,6 +516,19 @@ async fn pg_attribute_reports_view_columns() {
     assert_eq!(quoted_view.len(), 1);
     assert_eq!(quoted_view[0].get::<_, String>(0), "ts");
     assert_eq!(quoted_view[0].get::<_, String>(1), "1184");
+
+    let reused_view = client
+        .query(
+            "SELECT attname, CAST(atttypid AS TEXT) FROM pg_attribute \
+             WHERE attrelid = (SELECT oid FROM pg_class WHERE relname = 'reused') \
+             ORDER BY attnum",
+            &[],
+        )
+        .await
+        .expect("direct pg_attribute query for reused-name view should succeed");
+    assert_eq!(reused_view.len(), 1);
+    assert_eq!(reused_view[0].get::<_, String>(0), "x");
+    assert_eq!(reused_view[0].get::<_, String>(1), "23");
 }
 
 #[tokio::test]

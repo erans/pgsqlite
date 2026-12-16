@@ -4278,7 +4278,8 @@ WITH cols AS (
     FROM sqlite_master m
     JOIN pragma_table_info(m.name) p
     LEFT JOIN __pgsqlite_schema s
-        ON s.table_name = m.name AND s.column_name = p.name
+        ON m.type = 'table'
+       AND s.table_name = m.name AND s.column_name = p.name
     WHERE m.type IN ('table', 'view')
       AND m.name NOT LIKE 'sqlite_%'
       AND substr(m.name, 1, 11) <> '__pgsqlite_'
@@ -4376,7 +4377,8 @@ WITH attrs AS (
     FROM sqlite_master m
     JOIN pragma_table_info(m.name) p
     LEFT JOIN __pgsqlite_schema s
-        ON s.table_name = m.name AND s.column_name = p.name
+        ON m.type = 'table'
+       AND s.table_name = m.name AND s.column_name = p.name
     WHERE m.type IN ('table', 'view')
       AND m.name NOT LIKE 'sqlite_%'
       AND substr(m.name, 1, 11) <> '__pgsqlite_'

@@ -265,11 +265,30 @@ async fn add_table_attributes(
     
     debug!("PRAGMA table_info returned {} columns for table {}", col_info.rows.len(), table_name);
     
-    // Also check if we have type info in __pgsqlite_schema
-    let schema_query = format!(
-        "SELECT column_name, pg_type FROM __pgsqlite_schema WHERE table_name = '{escaped_table}'"
-    );
-    let schema_info = db.query(&schema_query).await.ok();
+    // Also check if we have type info in __pgsqlite_schema. Views have no
+    // schema rows, and a stale table row must not shadow the view definition.
+    let object_type_query =
+        format!("SELECT type FROM sqlite_master WHERE name = '{escaped_table}' LIMIT 1");
+    let object_type = db
+        .query(&object_type_query)
+        .await
+        .ok()
+        .and_then(|response| {
+            response
+                .rows
+                .first()
+                .and_then(|row| row.first())
+                .and_then(|value| value.as_ref())
+                .map(|bytes| String::from_utf8_lossy(bytes).to_string())
+        });
+    let schema_info = if object_type.as_deref() == Some("view") {
+        None
+    } else {
+        let schema_query = format!(
+            "SELECT column_name, pg_type FROM __pgsqlite_schema WHERE table_name = '{escaped_table}'"
+        );
+        db.query(&schema_query).await.ok()
+    };
     
     // Build a map of column name to pg_type
     let mut type_map = std::collections::HashMap::new();
