@@ -130,32 +130,52 @@ impl SchemaTypeMapper {
             array_base = trimmed[..open].trim_end();
         }
         if is_array {
-            // Remove any parameters like (50) from VARCHAR(50)
-            let base_without_params = if let Some(paren_pos) = array_base.find('(') {
-                &array_base[..paren_pos]
-            } else {
-                array_base
-            };
-            return match base_without_params.to_lowercase().as_str() {
-                "boolean" | "bool" => 1000,       // BOOLEAN[]
-                "integer" | "int4" | "int" => 1007, // INTEGER[]
-                "bigint" | "int8" => 1016,        // BIGINT[]
-                "smallint" | "int2" => 1005,      // SMALLINT[]
-                "text" => 1009,                   // TEXT[]
-                "varchar" => 1015,                // VARCHAR[]
-                "real" | "float4" => 1021,        // REAL[]
-                "double precision" | "float8" => 1022, // FLOAT8[]
-                "numeric" | "decimal" => 1231,    // NUMERIC[]
-                "char" => 1002,                   // CHAR[]
-                "bytea" => 1001,                  // BYTEA[]
-                "date" => 1182,                   // DATE[]
-                "time" => 1183,                   // TIME[]
-                "timestamp" => 1115,              // TIMESTAMP[]
-                "timestamptz" => 1185,            // TIMESTAMPTZ[]
-                "timetz" => 1270,                 // TIMETZ[]
-                "interval" => 1187,               // INTERVAL[]
-                "uuid" => 2951,                   // UUID[]
-                _ => PgType::Text.to_oid(),       // Unknown array type, default to TEXT
+            let lowered = array_base.to_lowercase();
+            let float_is_real = lowered.strip_prefix("float").is_some_and(|rest| {
+                rest.trim()
+                    .strip_prefix('(')
+                    .and_then(|inner| inner.split(')').next())
+                    .and_then(|n| n.trim().parse::<i32>().ok())
+                    .is_some_and(|p| p <= 24)
+            });
+            // Remove parenthesized modifiers but keep trailing qualifiers
+            // such as WITH TIME ZONE.
+            let mut without_modifiers = String::with_capacity(array_base.len());
+            let mut depth = 0usize;
+            for ch in array_base.chars() {
+                match ch {
+                    '(' => depth += 1,
+                    ')' => depth = depth.saturating_sub(1),
+                    _ if depth == 0 => without_modifiers.push(ch),
+                    _ => {}
+                }
+            }
+            let normalized = without_modifiers
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase();
+            return match normalized.as_str() {
+                "boolean" | "bool" => 1000,
+                "integer" | "int4" | "int" => 1007,
+                "bigint" | "int8" => 1016,
+                "smallint" | "int2" => 1005,
+                "text" => 1009,
+                "varchar" | "character varying" => 1015,
+                "char" | "character" | "bpchar" => 1002,
+                "real" | "float4" => 1021,
+                "float" => if float_is_real { 1021 } else { 1022 },
+                "double precision" | "float8" => 1022,
+                "numeric" | "decimal" => 1231,
+                "bytea" => 1001,
+                "date" => 1182,
+                "time" | "time without time zone" => 1183,
+                "timetz" | "time with time zone" => 1270,
+                "timestamp" | "timestamp without time zone" | "datetime" => 1115,
+                "timestamptz" | "timestamp with time zone" => 1185,
+                "interval" => 1187,
+                "uuid" => 2951,
+                _ => PgType::Text.to_oid(),
             };
         }
 
