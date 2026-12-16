@@ -128,6 +128,7 @@ impl CommentDdlHandler {
         info!("Setting comment on function '{}': {:?}", function_name, comment_text);
         
         let function_oid = function_comment_oid(function_name);
+        let legacy_oid = ObjectResolver::legacy_function_oid(function_name);
         
         if let Some(comment) = comment_text {
             // Set or update comment
@@ -135,6 +136,9 @@ impl CommentDdlHandler {
         } else {
             // Remove comment (IS NULL)  
             Self::set_comment(conn, function_oid, "pg_proc", 0, None)?;
+        }
+        if legacy_oid != function_oid {
+            Self::set_comment(conn, legacy_oid, "pg_proc", 0, None)?;
         }
         
         Ok(())
