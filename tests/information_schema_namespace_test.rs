@@ -585,7 +585,9 @@ async fn character_octet_length_and_udt_name_match_postgresql() {
                 tags TEXT[],
                 nums INTEGER[],
                 amount NUMERIC(10,2),
-                flag BOOLEAN
+                flag BOOLEAN,
+                code CHAR,
+                matrix INTEGER[][]
             )",
         )
         .await
@@ -623,6 +625,8 @@ async fn character_octet_length_and_udt_name_match_postgresql() {
             ("nums".to_string(), None, None, "_int4".to_string()),
             ("amount".to_string(), None, None, "numeric".to_string()),
             ("flag".to_string(), None, None, "bool".to_string()),
+            ("code".to_string(), Some(1), Some(4), "bpchar".to_string()),
+            ("matrix".to_string(), None, None, "_int4".to_string()),
         ]
     );
 }

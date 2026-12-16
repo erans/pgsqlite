@@ -93,8 +93,12 @@ pub fn pg_column_info(pg_type: &str) -> PgColumnInfo {
 
     // Array types report `ARRAY`, with the element type in udt_name in real
     // PostgreSQL. Checked before modifiers so `NUMERIC(10,2)[]` is an array.
-    if let Some(element) = upper.strip_suffix("[]") {
-        let (element_base, _) = split_modifier(element.trim());
+    if upper.ends_with("[]") {
+        let mut element = upper.trim();
+        while let Some(stripped) = element.strip_suffix("[]") {
+            element = stripped.trim();
+        }
+        let (element_base, _) = split_modifier(element);
         let udt_name = udt_name_for_base(element_base)
             .map(|name| format!("_{name}"))
             .unwrap_or_else(|| {
@@ -130,18 +134,17 @@ pub fn pg_column_info(pg_type: &str) -> PgColumnInfo {
             numeric_scale: None,
             udt_name: "varchar".to_string(),
         },
-        "CHAR" | "CHARACTER" | "BPCHAR" => PgColumnInfo {
-            data_type: "character".to_string(),
-            character_maximum_length: param(0),
-            character_octet_length: Some(
-                param(0)
-                    .map(|length| length.saturating_mul(4))
-                    .unwrap_or(UNBOUNDED_TEXT_OCTETS),
-            ),
-            numeric_precision: None,
-            numeric_scale: None,
-            udt_name: "bpchar".to_string(),
-        },
+        "CHAR" | "CHARACTER" | "BPCHAR" => {
+            let length = param(0).unwrap_or(1);
+            PgColumnInfo {
+                data_type: "character".to_string(),
+                character_maximum_length: Some(length),
+                character_octet_length: Some(length.saturating_mul(4)),
+                numeric_precision: None,
+                numeric_scale: None,
+                udt_name: "bpchar".to_string(),
+            }
+        }
         "NUMERIC" | "DECIMAL" => PgColumnInfo {
             data_type: "numeric".to_string(),
             character_maximum_length: None,
@@ -267,6 +270,7 @@ mod tests {
         assert_eq!(dt("NUMERIC(10,2)[]"), "ARRAY");
         assert_eq!(pg_column_info("TEXT[]").udt_name, "_text");
         assert_eq!(pg_column_info("INTEGER[]").udt_name, "_int4");
+        assert_eq!(pg_column_info("INTEGER[][]").udt_name, "_int4");
         assert_eq!(pg_column_info("NUMERIC(10,2)[]").udt_name, "_numeric");
     }
 
@@ -275,6 +279,11 @@ mod tests {
         let varchar = pg_column_info("VARCHAR(50)");
         assert_eq!(varchar.character_octet_length, Some(200));
         assert_eq!(varchar.udt_name, "varchar");
+
+        let char = pg_column_info("CHAR");
+        assert_eq!(char.character_maximum_length, Some(1));
+        assert_eq!(char.character_octet_length, Some(4));
+        assert_eq!(char.udt_name, "bpchar");
 
         let text = pg_column_info("TEXT");
         assert_eq!(text.character_octet_length, Some(1_073_741_824));
