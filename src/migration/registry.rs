@@ -4183,11 +4183,15 @@ fn register_v35_pg_attribute_full_view(registry: &mut BTreeMap<u32, Migration>) 
             CREATE VIEW pg_attribute AS
             SELECT
                 CAST(__pgsqlite_table_oid(m.name) AS TEXT) as attrelid,
-                p.cid + 1 as attnum,
                 p.name as attname,
-                __pgsqlite_pg_type_oid(COALESCE(s.pg_type, p.type)) as atttypid,
+                CASE WHEN e.type_oid IS NOT NULL
+                        AND COALESCE(s.pg_type, p.type) NOT LIKE '%]'
+                     THEN e.type_oid
+                     ELSE __pgsqlite_pg_type_oid(COALESCE(s.pg_type, p.type))
+                END as atttypid,
                 -1 as attstattarget,
                 __pgsqlite_attlen(COALESCE(s.pg_type, p.type)) as attlen,
+                p.cid + 1 as attnum,
                 0 as attndims,
                 -1 as attcacheoff,
                 __pgsqlite_atttypmod(COALESCE(s.pg_type, p.type)) as atttypmod,
@@ -4209,7 +4213,7 @@ fn register_v35_pg_attribute_full_view(registry: &mut BTreeMap<u32, Migration>) 
                 0 as attisdropped,
                 1 as attislocal,
                 0 as attinhcount,
-                '' as attcollation,
+                0 as attcollation,
                 NULL as attacl,
                 NULL as attoptions,
                 NULL as attfdwoptions,
@@ -4223,9 +4227,14 @@ fn register_v35_pg_attribute_full_view(registry: &mut BTreeMap<u32, Migration>) 
             JOIN sqlite_master m ON m.type = 'table'
             LEFT JOIN __pgsqlite_schema s
                 ON s.table_name = m.name AND s.column_name = p.name
+            LEFT JOIN __pgsqlite_enum_types e
+                ON lower(e.type_name) = lower(
+                    __pgsqlite_array_element_type(COALESCE(s.pg_type, p.type))
+                )
             WHERE m.type = 'table'
               AND m.name NOT LIKE 'sqlite_%'
               AND m.name NOT LIKE '__pgsqlite_%'
+
             "#,
             r#"
             UPDATE __pgsqlite_metadata

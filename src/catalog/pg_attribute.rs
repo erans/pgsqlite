@@ -406,7 +406,8 @@ async fn add_table_attributes(
             row_data.insert("attcollation".to_string(), "0".to_string());
 
             // Add the default expression if available (non-standard pg_attribute extension)
-            row_data.insert("adsrc".to_string(), default_expr.unwrap_or_else(|| "".to_string()));
+            let adsrc = default_expr.unwrap_or_default();
+            row_data.insert("adsrc".to_string(), adsrc.clone());
             
             let include_row = if let Some(selection) = &select.selection {
                 evaluate_attribute_where(selection, &row_data, column_mapping, table_name)
@@ -443,6 +444,7 @@ async fn add_table_attributes(
                     None,                                                  // 22: attoptions
                     None,                                                  // 23: attfdwoptions
                     None,                                                  // 24: attmissingval
+                    Some(adsrc.into_bytes()),                               // 25: adsrc
                 ];
                 
                 // Project only the selected columns

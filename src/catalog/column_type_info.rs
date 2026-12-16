@@ -119,6 +119,18 @@ pub fn pg_atttypmod(pg_type: &str) -> i32 {
         let scale = info.numeric_scale.unwrap_or(0);
         return ((precision << 16) | scale) + 4;
     }
+    if matches!(info.udt_name.as_str(), "time" | "timetz" | "timestamp" | "timestamptz") {
+        let upper = pg_type.to_uppercase();
+        if let Some(open) = upper.find('(') {
+            let precision = upper[open + 1..]
+                .split(')')
+                .next()
+                .and_then(|p| p.trim().parse::<i32>().ok());
+            if let Some(precision) = precision {
+                return precision + 4;
+            }
+        }
+    }
     -1
 }
 

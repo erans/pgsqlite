@@ -5,12 +5,15 @@ use common::setup_test_server_with_init;
 async fn test_pg_attribute_count_star() {
     let server = setup_test_server_with_init(|db| {
         Box::pin(async move {
-            db.execute("CREATE TABLE t1 (a INTEGER PRIMARY KEY, b TEXT NOT NULL)").await?;
+            db.execute("CREATE TABLE t1 (a INTEGER PRIMARY KEY, b TEXT NOT NULL DEFAULT 'x')").await?;
             db.execute("CREATE TABLE t2 (c INTEGER)").await?;
             db.execute("CREATE TABLE t3 (big BIGINT, flag BOOLEAN)").await?;
             Ok(())
         })
     }).await;
+
+    server.client.simple_query("CREATE TYPE mood AS ENUM ('happy', 'sad')").await.unwrap();
+    server.client.simple_query("CREATE TABLE t4 (m mood)").await.unwrap();
 
     let rows = server.client.query(
         "SELECT COUNT(*) FROM pg_attribute \
@@ -98,6 +101,31 @@ async fn test_pg_attribute_count_star() {
     ).await.expect("nullable metadata aggregate should work");
     assert_eq!(null_counts[0].get::<_, i64>(0), 0);
     assert_eq!(null_counts[0].get::<_, i64>(1), all[0].get::<_, i64>(0));
+
+    let enum_count = server.client.query(
+        "SELECT COUNT(*) FROM pg_attribute \
+         WHERE attrelid = (SELECT oid FROM pg_class WHERE relname = 't4') \
+           AND atttypid = (SELECT oid FROM pg_type WHERE typname = 'mood')",
+        &[],
+    ).await.expect("enum atttypid predicate should work in SQLite view");
+    assert_eq!(enum_count[0].get::<_, i64>(0), 1);
+
+    let coll = server.client.query(
+        "SELECT CAST(attcollation AS TEXT), COUNT(*) FROM pg_attribute \
+         WHERE attrelid = (SELECT oid FROM pg_class WHERE relname = 't1') \
+         GROUP BY attcollation",
+        &[],
+    ).await.expect("collation aggregate should work");
+    assert_eq!(coll.len(), 1);
+    assert_eq!(coll[0].get::<_, String>(0), "0");
+
+    let adsrc = server.client.query(
+        "SELECT adsrc FROM pg_attribute \
+         WHERE attrelid = (SELECT oid FROM pg_class WHERE relname = 't1') AND attname = 'b'",
+        &[],
+    ).await.expect("adsrc query should succeed");
+    assert_eq!(adsrc.len(), 1);
+    assert!(adsrc[0].get::<_, Option<String>>(0).unwrap_or_default().contains('x'));
 
     let json_agg = server.client.query(
         "SELECT json_object_agg(attname, attnum) FROM pg_attribute",
