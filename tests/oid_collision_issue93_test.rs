@@ -23,6 +23,12 @@ async fn test_colliding_table_names_have_distinct_oids_and_columns() {
             db.execute("CREATE TABLE fk_child (id INTEGER PRIMARY KEY, target_id INTEGER REFERENCES future_target(id))").await?;
             db.execute("CREATE TABLE source_table (id INTEGER PRIMARY KEY)").await?;
             db.execute("ALTER TABLE source_table RENAME TO future_target").await?;
+            db.execute("CREATE TABLE dropped_old (id INTEGER PRIMARY KEY, val TEXT DEFAULT 'x')").await?;
+            db.execute("COMMENT ON TABLE dropped_old IS 'stale dropped comment'").await?;
+            db.execute("DROP TABLE dropped_old").await?;
+            db.execute("CREATE TABLE rename_source (id INTEGER PRIMARY KEY, val TEXT DEFAULT 'y')").await?;
+            db.execute("COMMENT ON TABLE rename_source IS 'source comment'").await?;
+            db.execute("ALTER TABLE rename_source RENAME TO dropped_old").await?;
             Ok(())
         })
     }).await;
@@ -129,6 +135,16 @@ async fn test_colliding_table_names_have_distinct_oids_and_columns() {
         "SELECT CAST(oid AS TEXT) FROM pg_class WHERE relname = 'proto_renamed_2'", &[],
     ).await.unwrap()[0].get(0);
     assert_eq!(before, after, "prepared DDL rename must keep the registered OID");
+
+    let dropped_reuse = server.client.query(
+        "SELECT p.relname, c.comment_text FROM pg_class p \
+         LEFT JOIN __pgsqlite_comments c ON c.object_oid = CAST(p.oid AS INTEGER) \
+           AND c.catalog_name = 'pg_class' AND c.subobject_id = 0 \
+         WHERE p.relname = 'dropped_old'",
+        &[],
+    ).await.unwrap();
+    assert_eq!(dropped_reuse.len(), 1);
+    assert_eq!(dropped_reuse[0].get::<_, Option<String>>(1).as_deref(), Some("source comment"));
 
     let reg = server.client.query(
         "SELECT relname FROM pg_class WHERE oid = to_regclass('orders')",

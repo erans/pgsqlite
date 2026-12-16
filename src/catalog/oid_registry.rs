@@ -124,6 +124,60 @@ pub async fn relation_oid_for_db(
     }
 }
 
+fn parse_dropped_relations(query: &str) -> Vec<String> {
+    use sqlparser::ast::Statement;
+    use sqlparser::dialect::PostgreSqlDialect;
+    use sqlparser::parser::Parser;
+    let Ok(mut statements) = Parser::parse_sql(&PostgreSqlDialect {}, query) else {
+        return Vec::new();
+    };
+    if statements.len() != 1 {
+        return Vec::new();
+    }
+    match statements.pop() {
+        Some(Statement::Drop { names, .. }) => names
+            .into_iter()
+            .filter_map(|name| name.0.last().and_then(|part| part.as_ident()).map(|ident| ident.value.clone()))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn cleanup_relation_state(conn: &Connection, name: &str) -> rusqlite::Result<()> {
+    let Some(oid) = lookup_relation_oid(conn, name)? else {
+        return Ok(());
+    };
+    let oid_text = oid.to_string();
+    for (table, sql) in [
+        ("pg_constraint", "DELETE FROM pg_constraint WHERE conrelid = ?1 OR confrelid = ?1"),
+        ("pg_index", "DELETE FROM pg_index WHERE indrelid = ?1 OR indexrelid = ?1"),
+        ("pg_attrdef", "DELETE FROM pg_attrdef WHERE adrelid = ?1"),
+        ("pg_depend", "DELETE FROM pg_depend WHERE refobjid = ?1 OR objid = ?1"),
+    ] {
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+            [table],
+            |row| row.get(0),
+        )?;
+        if exists {
+            conn.execute(sql, [&oid_text])?;
+        }
+    }
+    let comments_exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '__pgsqlite_comments')",
+        [],
+        |row| row.get(0),
+    )?;
+    if comments_exists {
+        conn.execute(
+            "DELETE FROM __pgsqlite_comments WHERE object_oid = ?1 AND catalog_name = 'pg_class'",
+            [i64::from(oid)],
+        )?;
+    }
+    conn.execute("DELETE FROM __pgsqlite_relation_oids WHERE oid = ?1", [i64::from(oid)])?;
+    Ok(())
+}
+
 fn parse_table_rename(query: &str) -> Option<(String, String)> {
     use sqlparser::ast::{AlterTableOperation, Statement};
     use sqlparser::dialect::PostgreSqlDialect;
@@ -261,7 +315,13 @@ pub fn sync_after_ddl(conn: &Connection, query: &str) -> rusqlite::Result<()> {
             }
             register_sqlite_relations(conn)?;
         }
-        Some("CREATE") | Some("DROP") => {
+        Some("CREATE") => {
+            register_sqlite_relations(conn)?;
+        }
+        Some("DROP") => {
+            for name in parse_dropped_relations(query) {
+                cleanup_relation_state(conn, &name)?;
+            }
             register_sqlite_relations(conn)?;
         }
         _ => {}
