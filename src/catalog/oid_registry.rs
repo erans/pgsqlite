@@ -124,12 +124,57 @@ pub async fn relation_oid_for_db(
     }
 }
 
+fn parse_table_rename(query: &str) -> Option<(String, String)> {
+    use sqlparser::ast::{AlterTableOperation, Statement};
+    use sqlparser::dialect::PostgreSqlDialect;
+    use sqlparser::parser::Parser;
+    let mut statements = Parser::parse_sql(&PostgreSqlDialect {}, query).ok()?;
+    if statements.len() != 1 {
+        return None;
+    }
+    let Statement::AlterTable { name, operations, .. } = statements.pop()? else {
+        return None;
+    };
+    if operations.len() != 1 {
+        return None;
+    }
+    match operations.into_iter().next()? {
+        AlterTableOperation::RenameTable { table_name } => {
+            let old = name.0.last()?.as_ident()?.value.clone();
+            let new = table_name.0.last()?.as_ident()?.value.clone();
+            Some((old, new))
+        }
+        _ => None,
+    }
+}
+
+fn rename_relation(conn: &Connection, old: &str, new: &str) -> rusqlite::Result<()> {
+    ensure_table(conn)?;
+    let old_oid: Option<i64> = conn
+        .query_row(
+            "SELECT oid FROM __pgsqlite_relation_oids WHERE name = ?1 COLLATE NOCASE LIMIT 1",
+            [old],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(oid) = old_oid {
+        let canonical_new = canonical_relation_name(conn, new)?.unwrap_or_else(|| new.to_string());
+        conn.execute(
+            "UPDATE OR REPLACE __pgsqlite_relation_oids SET name = ?1 WHERE oid = ?2",
+            params![canonical_new, oid],
+        )?;
+    }
+    Ok(())
+}
+
 pub fn sync_after_ddl(conn: &Connection, query: &str) -> rusqlite::Result<()> {
     let upper = query.trim_start().to_ascii_uppercase();
-    if upper.starts_with("CREATE ")
-        || upper.starts_with("ALTER ")
-        || upper.starts_with("DROP ")
-    {
+    if upper.starts_with("ALTER ") {
+        if let Some((old, new)) = parse_table_rename(query) {
+            rename_relation(conn, &old, &new)?;
+        }
+        register_sqlite_relations(conn)?;
+    } else if upper.starts_with("CREATE ") || upper.starts_with("DROP ") {
         register_sqlite_relations(conn)?;
     }
     Ok(())

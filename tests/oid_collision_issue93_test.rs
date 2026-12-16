@@ -17,6 +17,9 @@ async fn test_colliding_table_names_have_distinct_oids_and_columns() {
             db.execute("CREATE TABLE liquid (id INTEGER PRIMARY KEY, only_liquid TEXT)").await?;
             db.execute("CREATE TABLE Parent (id INTEGER PRIMARY KEY)").await?;
             db.execute("CREATE TABLE child (id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id))").await?;
+            db.execute("CREATE TABLE rename_old (id INTEGER PRIMARY KEY, val TEXT DEFAULT 'x')").await?;
+            db.execute("COMMENT ON TABLE rename_old IS 'kept through rename'").await?;
+            db.execute("ALTER TABLE rename_old RENAME TO rename_new").await?;
             Ok(())
         })
     }).await;
@@ -91,6 +94,20 @@ async fn test_colliding_table_names_have_distinct_oids_and_columns() {
         &[],
     ).await.unwrap();
     assert!(!fk_rows.is_empty(), "FK confrelid must resolve the mixed-case parent table");
+
+    let renamed_rows = server.client.query(
+        "SELECT p.relname, CAST(p.oid AS TEXT), d.adrelid, c.comment_text \
+         FROM pg_class p \
+         LEFT JOIN pg_attrdef d ON d.adrelid = p.oid \
+         LEFT JOIN __pgsqlite_comments c ON c.object_oid = CAST(p.oid AS INTEGER) \
+           AND c.catalog_name = 'pg_class' AND c.subobject_id = 0 \
+         WHERE p.relname IN ('rename_old', 'rename_new')",
+        &[],
+    ).await.unwrap();
+    assert!(!renamed_rows.is_empty(), "renamed table should remain visible");
+    assert_eq!(renamed_rows[0].get::<_, String>(0), "rename_new");
+    assert!(renamed_rows.iter().all(|r| r.get::<_, Option<String>>(1).is_some()));
+    assert!(renamed_rows.iter().any(|r| r.get::<_, Option<String>>(3).as_deref() == Some("kept through rename")));
 
     let reg = server.client.query(
         "SELECT relname FROM pg_class WHERE oid = to_regclass('orders')",
