@@ -317,10 +317,10 @@ Audit events include:
 Built-in rate limiting prevents abuse:
 
 ```bash
-# Configure rate limiting (default: 1000 req/sec per client)
-PGSQLITE_RATE_LIMIT_REQUESTS=1000 \
-PGSQLITE_RATE_LIMIT_WINDOW=1 \
-PGSQLITE_CIRCUIT_BREAKER_THRESHOLD=0.5 \
+# Configure rate limiting (default: 1000 requests per 60 seconds per client)
+PGSQLITE_RATE_LIMIT_MAX_REQUESTS=1000 \
+PGSQLITE_RATE_LIMIT_WINDOW_SECS=60 \
+PGSQLITE_CIRCUIT_BREAKER_FAILURE_THRESHOLD=50 \
 pgsqlite --database mydb.db
 ```
 

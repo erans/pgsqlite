@@ -168,16 +168,16 @@ Multi-layered protection against denial-of-service attacks:
 
 ```bash
 # Rate limiting
-PGSQLITE_RATE_LIMIT_ENABLED=true
-PGSQLITE_RATE_LIMIT_REQUESTS=1000    # Requests per window
-PGSQLITE_RATE_LIMIT_WINDOW=1         # Window in seconds
-PGSQLITE_RATE_LIMIT_BURST=100        # Burst capacity
+PGSQLITE_RATE_LIMIT_MAX_REQUESTS=1000   # Requests per window
+PGSQLITE_RATE_LIMIT_WINDOW_SECS=60      # Window in seconds
+PGSQLITE_RATE_LIMIT_PER_IP=true         # Enable per-IP limiting
+PGSQLITE_RATE_LIMIT_MAX_IPS=10000       # Maximum tracked IP addresses
 
 # Circuit breaker
 PGSQLITE_CIRCUIT_BREAKER_ENABLED=true
-PGSQLITE_CIRCUIT_BREAKER_THRESHOLD=0.5  # Failure rate threshold
-PGSQLITE_CIRCUIT_BREAKER_WINDOW=60      # Evaluation window (seconds)
-PGSQLITE_CIRCUIT_BREAKER_COOLDOWN=300   # Recovery time (seconds)
+PGSQLITE_CIRCUIT_BREAKER_FAILURE_THRESHOLD=50  # Consecutive failures before opening
+PGSQLITE_CIRCUIT_BREAKER_TIMEOUT_SECS=60       # Open duration before retry
+PGSQLITE_CIRCUIT_BREAKER_SUCCESS_THRESHOLD=10  # Successes to close half-open
 
 # Resource limits
 PGSQLITE_MAX_QUERY_SIZE=1048576         # 1MB max query
@@ -187,7 +187,7 @@ PGSQLITE_MAX_STATEMENTS=10              # Max statements per query
 
 ### Implementation
 
-Location: `/src/security/rate_limiter.rs`
+Location: `/src/protocol/rate_limiter.rs`
 
 Features:
 - Lock-free atomic operations for performance
@@ -318,9 +318,8 @@ export PGSQLITE_AUDIT_LOG_AUTH=true
 export PGSQLITE_AUDIT_LOG_QUERIES=false  # Only for debugging
 
 # Rate limiting
-export PGSQLITE_RATE_LIMIT_ENABLED=true
-export PGSQLITE_RATE_LIMIT_REQUESTS=100
-export PGSQLITE_RATE_LIMIT_WINDOW=1
+export PGSQLITE_RATE_LIMIT_MAX_REQUESTS=100
+export PGSQLITE_RATE_LIMIT_WINDOW_SECS=60
 
 # Resource limits
 export PGSQLITE_MAX_CONNECTIONS=100
