@@ -40,6 +40,7 @@ lazy_static! {
         register_v31_pg_class_exact_namespace(&mut registry);
         register_v32_canonical_relation_oids(&mut registry);
         register_v33_pg_proc_comment_oids(&mut registry);
+        register_v34_info_schema_column_lengths(&mut registry);
 
         registry
     };
@@ -4065,6 +4066,89 @@ CREATE VIEW pg_proc AS
             )
     "#)?;
     Ok(())
+}
+
+/// Version 34: information_schema.columns octet length and internal udt_name.
+fn register_v34_info_schema_column_lengths(registry: &mut BTreeMap<u32, Migration>) {
+    registry.insert(34, Migration {
+        version: 34,
+        name: "info_schema_column_lengths",
+        description: "Report PostgreSQL character_octet_length and udt_name in information_schema.columns",
+        up: MigrationAction::SqlBatch(&[
+            r#"DROP VIEW IF EXISTS information_schema_columns"#,
+            r#"
+CREATE VIEW information_schema_columns AS
+            SELECT
+                'main' as table_catalog,
+                n.nspname as table_schema,
+                m.name as table_name,
+                p.name as column_name,
+                p.cid + 1 as ordinal_position,
+                p.dflt_value as column_default,
+                CASE WHEN p."notnull" = 1 OR p.pk > 0 THEN 'NO' ELSE 'YES' END as is_nullable,
+                __pgsqlite_pg_data_type(COALESCE(s.pg_type, p.type)) as data_type,
+                __pgsqlite_char_max_length(COALESCE(s.pg_type, p.type)) as character_maximum_length,
+                __pgsqlite_char_octet_length(COALESCE(s.pg_type, p.type)) as character_octet_length,
+                __pgsqlite_numeric_precision(COALESCE(s.pg_type, p.type)) as numeric_precision,
+                CASE __pgsqlite_pg_data_type(COALESCE(s.pg_type, p.type))
+                    WHEN 'smallint' THEN 2
+                    WHEN 'integer' THEN 2
+                    WHEN 'bigint' THEN 2
+                    WHEN 'real' THEN 2
+                    WHEN 'double precision' THEN 2
+                    WHEN 'numeric' THEN 10
+                    ELSE NULL
+                END as numeric_precision_radix,
+                __pgsqlite_numeric_scale(COALESCE(s.pg_type, p.type)) as numeric_scale,
+                NULL as datetime_precision,
+                NULL as interval_type,
+                NULL as interval_precision,
+                NULL as character_set_catalog,
+                NULL as character_set_schema,
+                NULL as character_set_name,
+                NULL as collation_catalog,
+                NULL as collation_schema,
+                NULL as collation_name,
+                NULL as domain_catalog,
+                NULL as domain_schema,
+                NULL as domain_name,
+                'main' as udt_catalog,
+                'pg_catalog' as udt_schema,
+                __pgsqlite_udt_name(COALESCE(s.pg_type, p.type)) as udt_name,
+                NULL as scope_catalog,
+                NULL as scope_schema,
+                NULL as scope_name,
+                NULL as maximum_cardinality,
+                p.cid + 1 as dtd_identifier,
+                'NO' as is_self_referencing,
+                'NO' as is_identity,
+                NULL as identity_generation,
+                NULL as identity_start,
+                NULL as identity_increment,
+                NULL as identity_maximum,
+                NULL as identity_minimum,
+                'NO' as identity_cycle,
+                'NEVER' as is_generated,
+                NULL as generation_expression,
+                'YES' as is_updatable
+            FROM sqlite_master m
+            JOIN pragma_table_info(m.name) p
+            LEFT JOIN __pgsqlite_schema s
+                ON s.table_name = m.name AND s.column_name = p.name
+            JOIN pg_namespace n ON n.oid = __pgsqlite_relnamespace(m.name)
+            WHERE m.type = 'table'
+              AND m.name NOT LIKE 'sqlite_%'
+              AND substr(m.name, 1, 11) <> '__pgsqlite_'
+            "#,
+            r#"
+            UPDATE __pgsqlite_metadata
+            SET value = '34', updated_at = strftime('%s', 'now')
+            WHERE key = 'schema_version';
+            "#,
+        ]),
+        down: None,
+        dependencies: vec![33],
+    });
 }
 
 #[cfg(test)]

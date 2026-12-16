@@ -571,6 +571,62 @@ async fn string_literals_containing_schema_qualifiers_survive() {
     assert_eq!(row.get::<_, &str>(0), "it's information_schema.tables");
 }
 
+#[tokio::test]
+async fn character_octet_length_and_udt_name_match_postgresql() {
+    let server = setup_test_server().await;
+    let client = &server.client;
+
+    client
+        .simple_query(
+            "CREATE TABLE udt_probe (
+                id INTEGER,
+                nick VARCHAR(50),
+                note TEXT,
+                tags TEXT[],
+                nums INTEGER[],
+                amount NUMERIC(10,2),
+                flag BOOLEAN
+            )",
+        )
+        .await
+        .unwrap();
+
+    let rows = client
+        .query(
+            "SELECT column_name, character_maximum_length, character_octet_length, udt_name \
+             FROM information_schema.columns WHERE table_name = 'udt_probe' \
+             ORDER BY ordinal_position",
+            &[],
+        )
+        .await
+        .unwrap();
+
+    let got: Vec<(String, Option<i32>, Option<i32>, String)> = rows
+        .iter()
+        .map(|r| {
+            (
+                r.get::<_, String>(0),
+                r.get::<_, Option<i32>>(1),
+                r.get::<_, Option<i32>>(2),
+                r.get::<_, String>(3),
+            )
+        })
+        .collect();
+
+    assert_eq!(
+        got,
+        vec![
+            ("id".to_string(), None, None, "int4".to_string()),
+            ("nick".to_string(), Some(50), Some(200), "varchar".to_string()),
+            ("note".to_string(), None, Some(1_073_741_824), "text".to_string()),
+            ("tags".to_string(), None, None, "_text".to_string()),
+            ("nums".to_string(), None, None, "_int4".to_string()),
+            ("amount".to_string(), None, None, "numeric".to_string()),
+            ("flag".to_string(), None, None, "bool".to_string()),
+        ]
+    );
+}
+
 /// PostgreSQL reports radix 2 for the binary-precision numeric types and 10
 /// only for numeric/decimal. v29 first reported 10 for every typed precision.
 #[tokio::test]

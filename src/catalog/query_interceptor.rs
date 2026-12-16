@@ -1412,8 +1412,14 @@ impl CatalogInterceptor {
                             };
 
                             // Map type to PostgreSQL type
-                            let (pg_data_type, char_max_length, numeric_precision, numeric_scale) =
-                                Self::map_sqlite_type_to_pg_column_info(&pg_type);
+                            let column_info =
+                                crate::catalog::column_type_info::pg_column_info(&pg_type);
+                            let pg_data_type = column_info.data_type;
+                            let char_max_length = column_info.character_maximum_length;
+                            let char_octet_length = column_info.character_octet_length;
+                            let numeric_precision = column_info.numeric_precision;
+                            let numeric_scale = column_info.numeric_scale;
+                            let udt_name = column_info.udt_name;
 
                             // Determine nullability
                             let is_nullable = if not_null || is_primary_key { "NO" } else { "YES" };
@@ -1435,9 +1441,14 @@ impl CatalogInterceptor {
                                 Some(is_nullable.to_string().into_bytes()),             // is_nullable
                                 Some(pg_data_type.clone().into_bytes()),                // data_type
                                 char_max_length.map(|v| v.to_string().into_bytes()),    // character_maximum_length
-                                char_max_length.map(|v| v.to_string().into_bytes()),    // character_octet_length
+                                char_octet_length.map(|v| v.to_string().into_bytes()),  // character_octet_length
                                 numeric_precision.map(|v| v.to_string().into_bytes()),  // numeric_precision
-                                numeric_precision.map(|_| "10".to_string().into_bytes()), // numeric_precision_radix
+                                numeric_precision.map(|_| {
+                                    match pg_data_type.as_str() {
+                                        "numeric" => "10".to_string(),
+                                        _ => "2".to_string(),
+                                    }.into_bytes()
+                                }), // numeric_precision_radix
                                 numeric_scale.map(|v| v.to_string().into_bytes()),      // numeric_scale
                                 None,                                                    // datetime_precision
                                 None,                                                    // interval_type
@@ -1453,7 +1464,7 @@ impl CatalogInterceptor {
                                 None,                                                    // domain_name
                                 Some("main".to_string().into_bytes()),                  // udt_catalog
                                 Some("pg_catalog".to_string().into_bytes()),            // udt_schema
-                                Some(pg_data_type.clone().into_bytes()),                // udt_name
+                                Some(udt_name.clone().into_bytes()),                    // udt_name
                                 None,                                                    // scope_catalog
                                 None,                                                    // scope_schema
                                 None,                                                    // scope_name
@@ -1585,64 +1596,7 @@ impl CatalogInterceptor {
             rows_affected: rows_count,
         }
     }
-    fn map_sqlite_type_to_pg_column_info(sqlite_type: &str) -> (String, Option<i32>, Option<i32>, Option<i32>) {
-        let sqlite_type_upper = sqlite_type.to_uppercase();
 
-        // Handle parametric types like VARCHAR(255), DECIMAL(10,2)
-        if let Some(paren_pos) = sqlite_type_upper.find('(') {
-            let base_type = &sqlite_type_upper[..paren_pos];
-            let params_str = &sqlite_type_upper[paren_pos+1..];
-            if let Some(close_paren) = params_str.find(')') {
-                let params_str = &params_str[..close_paren];
-                let params: Vec<&str> = params_str.split(',').map(|s| s.trim()).collect();
-
-                match base_type {
-                    "VARCHAR" | "CHAR" | "CHARACTER VARYING" => {
-                        let length = params.first().and_then(|p| p.parse().ok()).unwrap_or(255);
-                        return ("character varying".to_string(), Some(length), None, None);
-                    },
-                    "DECIMAL" | "NUMERIC" => {
-                        let precision = params.first().and_then(|p| p.parse().ok()).unwrap_or(10);
-                        let scale = params.get(1).and_then(|p| p.parse().ok()).unwrap_or(0);
-                        return ("numeric".to_string(), None, Some(precision), Some(scale));
-                    },
-                    _ => {}
-                }
-            }
-        }
-
-        // Handle base types
-        match sqlite_type_upper.as_str() {
-            "INTEGER" | "INT" => ("integer".to_string(), None, Some(32), Some(0)),
-            "BIGINT" => ("bigint".to_string(), None, Some(64), Some(0)),
-            "SMALLINT" => ("smallint".to_string(), None, Some(16), Some(0)),
-            "REAL" | "FLOAT" => ("real".to_string(), None, Some(24), None),
-            "DOUBLE" | "DOUBLE PRECISION" => ("double precision".to_string(), None, Some(53), None),
-            "TEXT" => ("text".to_string(), None, None, None),
-            "BLOB" => ("bytea".to_string(), None, None, None),
-            "BOOLEAN" | "BOOL" => ("boolean".to_string(), None, None, None),
-            "DATE" => ("date".to_string(), None, None, None),
-            "TIME" => ("time without time zone".to_string(), None, None, None),
-            "TIMESTAMP" | "DATETIME" => ("timestamp without time zone".to_string(), None, None, None),
-            "UUID" => ("uuid".to_string(), None, None, None),
-            "JSON" => ("json".to_string(), None, None, None),
-            "JSONB" => ("jsonb".to_string(), None, None, None),
-            "VARCHAR" | "CHARACTER VARYING" => ("character varying".to_string(), None, None, None),
-            "CHAR" | "CHARACTER" => ("character".to_string(), None, None, None),
-            _ => {
-                // Default fallback for unknown types
-                if sqlite_type_upper.contains("CHAR") || sqlite_type_upper.contains("TEXT") {
-                    ("text".to_string(), None, None, None)
-                } else if sqlite_type_upper.contains("INT") {
-                    ("integer".to_string(), None, Some(32), Some(0))
-                } else if sqlite_type_upper.contains("REAL") || sqlite_type_upper.contains("FLOAT") {
-                    ("real".to_string(), None, Some(24), None)
-                } else {
-                    ("text".to_string(), None, None, None)
-                }
-            }
-        }
-    }
     fn from_is_sqlite_resolvable(select: &sqlparser::ast::Select) -> bool {
         use sqlparser::ast::{ObjectNamePart, TableFactor};
 

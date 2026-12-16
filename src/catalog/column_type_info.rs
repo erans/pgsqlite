@@ -14,27 +14,62 @@
 pub struct PgColumnInfo {
     pub data_type: String,
     pub character_maximum_length: Option<i32>,
+    pub character_octet_length: Option<i32>,
     pub numeric_precision: Option<i32>,
     pub numeric_scale: Option<i32>,
+    pub udt_name: String,
 }
 
+const UNBOUNDED_TEXT_OCTETS: i32 = 1_073_741_824;
+
 impl PgColumnInfo {
-    fn plain(data_type: &str) -> Self {
+    fn plain(data_type: &str, udt_name: &str) -> Self {
         Self {
             data_type: data_type.to_string(),
             character_maximum_length: None,
+            character_octet_length: None,
             numeric_precision: None,
             numeric_scale: None,
+            udt_name: udt_name.to_string(),
         }
     }
 
-    fn integral(data_type: &str, precision: i32) -> Self {
+    fn integral(data_type: &str, udt_name: &str, precision: i32) -> Self {
         Self {
             data_type: data_type.to_string(),
             character_maximum_length: None,
+            character_octet_length: None,
             numeric_precision: Some(precision),
             numeric_scale: Some(0),
+            udt_name: udt_name.to_string(),
         }
+    }
+}
+
+fn udt_name_for_base(base: &str) -> Option<&'static str> {
+    match base {
+        "VARCHAR" | "CHARACTER VARYING" => Some("varchar"),
+        "CHAR" | "CHARACTER" | "BPCHAR" => Some("bpchar"),
+        "TEXT" => Some("text"),
+        "SMALLINT" | "INT2" | "SMALLSERIAL" => Some("int2"),
+        "INTEGER" | "INT" | "INT4" | "SERIAL" => Some("int4"),
+        "BIGINT" | "INT8" | "BIGSERIAL" => Some("int8"),
+        "REAL" | "FLOAT4" => Some("float4"),
+        "DOUBLE PRECISION" | "FLOAT8" | "FLOAT" | "DOUBLE" => Some("float8"),
+        "NUMERIC" | "DECIMAL" => Some("numeric"),
+        "BYTEA" | "BLOB" => Some("bytea"),
+        "BOOLEAN" | "BOOL" => Some("bool"),
+        "UUID" => Some("uuid"),
+        "JSON" => Some("json"),
+        "JSONB" => Some("jsonb"),
+        "MONEY" => Some("money"),
+        "INTERVAL" => Some("interval"),
+        "DATE" => Some("date"),
+        "TIME" | "TIME WITHOUT TIME ZONE" => Some("time"),
+        "TIMETZ" | "TIME WITH TIME ZONE" => Some("timetz"),
+        "TIMESTAMP" | "DATETIME" | "TIMESTAMP WITHOUT TIME ZONE" => Some("timestamp"),
+        "TIMESTAMPTZ" | "TIMESTAMP WITH TIME ZONE" => Some("timestamptz"),
+        _ => None,
     }
 }
 
@@ -58,8 +93,25 @@ pub fn pg_column_info(pg_type: &str) -> PgColumnInfo {
 
     // Array types report `ARRAY`, with the element type in udt_name in real
     // PostgreSQL. Checked before modifiers so `NUMERIC(10,2)[]` is an array.
-    if upper.ends_with("[]") {
-        return PgColumnInfo::plain("ARRAY");
+    if let Some(element) = upper.strip_suffix("[]") {
+        let (element_base, _) = split_modifier(element.trim());
+        let udt_name = udt_name_for_base(element_base)
+            .map(|name| format!("_{name}"))
+            .unwrap_or_else(|| {
+                if element_base.is_empty() {
+                    "_text".to_string()
+                } else {
+                    format!("_{}", element_base.to_lowercase())
+                }
+            });
+        return PgColumnInfo {
+            data_type: "ARRAY".to_string(),
+            character_maximum_length: None,
+            character_octet_length: None,
+            numeric_precision: None,
+            numeric_scale: None,
+            udt_name,
+        };
     }
 
     let (base, params) = split_modifier(&upper);
@@ -69,63 +121,107 @@ pub fn pg_column_info(pg_type: &str) -> PgColumnInfo {
         "VARCHAR" | "CHARACTER VARYING" => PgColumnInfo {
             data_type: "character varying".to_string(),
             character_maximum_length: param(0),
+            character_octet_length: Some(
+                param(0)
+                    .map(|length| length.saturating_mul(4))
+                    .unwrap_or(UNBOUNDED_TEXT_OCTETS),
+            ),
             numeric_precision: None,
             numeric_scale: None,
+            udt_name: "varchar".to_string(),
         },
         "CHAR" | "CHARACTER" | "BPCHAR" => PgColumnInfo {
             data_type: "character".to_string(),
             character_maximum_length: param(0),
+            character_octet_length: Some(
+                param(0)
+                    .map(|length| length.saturating_mul(4))
+                    .unwrap_or(UNBOUNDED_TEXT_OCTETS),
+            ),
             numeric_precision: None,
             numeric_scale: None,
+            udt_name: "bpchar".to_string(),
         },
         "NUMERIC" | "DECIMAL" => PgColumnInfo {
             data_type: "numeric".to_string(),
             character_maximum_length: None,
+            character_octet_length: None,
             numeric_precision: param(0),
             // A precision with no scale means scale 0; no precision means
             // unconstrained, where PostgreSQL reports NULL for both.
             numeric_scale: param(1).or(param(0).map(|_| 0)),
+            udt_name: "numeric".to_string(),
         },
 
-        "SMALLINT" | "INT2" | "SMALLSERIAL" => PgColumnInfo::integral("smallint", 16),
-        "INTEGER" | "INT" | "INT4" | "SERIAL" => PgColumnInfo::integral("integer", 32),
-        "BIGINT" | "INT8" | "BIGSERIAL" => PgColumnInfo::integral("bigint", 64),
+        "SMALLINT" | "INT2" | "SMALLSERIAL" => {
+            PgColumnInfo::integral("smallint", "int2", 16)
+        }
+        "INTEGER" | "INT" | "INT4" | "SERIAL" => {
+            PgColumnInfo::integral("integer", "int4", 32)
+        }
+        "BIGINT" | "INT8" | "BIGSERIAL" => PgColumnInfo::integral("bigint", "int8", 64),
 
         "REAL" | "FLOAT4" => PgColumnInfo {
             data_type: "real".to_string(),
             character_maximum_length: None,
+            character_octet_length: None,
             numeric_precision: Some(24),
             numeric_scale: None,
+            udt_name: "float4".to_string(),
         },
         "DOUBLE PRECISION" | "FLOAT8" | "FLOAT" | "DOUBLE" => PgColumnInfo {
             data_type: "double precision".to_string(),
             character_maximum_length: None,
+            character_octet_length: None,
             numeric_precision: Some(53),
             numeric_scale: None,
+            udt_name: "float8".to_string(),
         },
 
-        "TEXT" => PgColumnInfo::plain("text"),
-        "BYTEA" | "BLOB" => PgColumnInfo::plain("bytea"),
-        "BOOLEAN" | "BOOL" => PgColumnInfo::plain("boolean"),
-        "UUID" => PgColumnInfo::plain("uuid"),
-        "JSON" => PgColumnInfo::plain("json"),
-        "JSONB" => PgColumnInfo::plain("jsonb"),
-        "MONEY" => PgColumnInfo::plain("money"),
-        "INTERVAL" => PgColumnInfo::plain("interval"),
+        "TEXT" => PgColumnInfo {
+            data_type: "text".to_string(),
+            character_maximum_length: None,
+            character_octet_length: Some(UNBOUNDED_TEXT_OCTETS),
+            numeric_precision: None,
+            numeric_scale: None,
+            udt_name: "text".to_string(),
+        },
+        "BYTEA" | "BLOB" => PgColumnInfo::plain("bytea", "bytea"),
+        "BOOLEAN" | "BOOL" => PgColumnInfo::plain("boolean", "bool"),
+        "UUID" => PgColumnInfo::plain("uuid", "uuid"),
+        "JSON" => PgColumnInfo::plain("json", "json"),
+        "JSONB" => PgColumnInfo::plain("jsonb", "jsonb"),
+        "MONEY" => PgColumnInfo::plain("money", "money"),
+        "INTERVAL" => PgColumnInfo::plain("interval", "interval"),
 
-        "DATE" => PgColumnInfo::plain("date"),
-        "TIME" | "TIME WITHOUT TIME ZONE" => PgColumnInfo::plain("time without time zone"),
-        "TIMETZ" | "TIME WITH TIME ZONE" => PgColumnInfo::plain("time with time zone"),
+        "DATE" => PgColumnInfo::plain("date", "date"),
+        "TIME" | "TIME WITHOUT TIME ZONE" => {
+            PgColumnInfo::plain("time without time zone", "time")
+        }
+        "TIMETZ" | "TIME WITH TIME ZONE" => {
+            PgColumnInfo::plain("time with time zone", "timetz")
+        }
         "TIMESTAMP" | "DATETIME" | "TIMESTAMP WITHOUT TIME ZONE" => {
-            PgColumnInfo::plain("timestamp without time zone")
+            PgColumnInfo::plain("timestamp without time zone", "timestamp")
         }
         "TIMESTAMPTZ" | "TIMESTAMP WITH TIME ZONE" => {
-            PgColumnInfo::plain("timestamp with time zone")
+            PgColumnInfo::plain("timestamp with time zone", "timestamptz")
         }
 
-        // Unknown types, including ENUMs, report text. Matches the deleted
-        // handler's final branch and the view's previous `ELSE 'text'`.
-        _ => PgColumnInfo::plain("text"),
+        // Unknown types, including ENUMs, report text; their internal name is
+        // the declared type name, matching PostgreSQL's enum udt_name.
+        _ => PgColumnInfo {
+            data_type: "text".to_string(),
+            character_maximum_length: None,
+            character_octet_length: None,
+            numeric_precision: None,
+            numeric_scale: None,
+            udt_name: if pg_type.trim().is_empty() {
+                "text".to_string()
+            } else {
+                pg_type.trim().to_lowercase()
+            },
+        },
     }
 }
 
@@ -169,6 +265,25 @@ mod tests {
         assert_eq!(dt("TEXT[]"), "ARRAY");
         assert_eq!(dt("INTEGER[]"), "ARRAY");
         assert_eq!(dt("NUMERIC(10,2)[]"), "ARRAY");
+        assert_eq!(pg_column_info("TEXT[]").udt_name, "_text");
+        assert_eq!(pg_column_info("INTEGER[]").udt_name, "_int4");
+        assert_eq!(pg_column_info("NUMERIC(10,2)[]").udt_name, "_numeric");
+    }
+
+    #[test]
+    fn octet_length_and_udt_name_match_postgresql() {
+        let varchar = pg_column_info("VARCHAR(50)");
+        assert_eq!(varchar.character_octet_length, Some(200));
+        assert_eq!(varchar.udt_name, "varchar");
+
+        let text = pg_column_info("TEXT");
+        assert_eq!(text.character_octet_length, Some(1_073_741_824));
+        assert_eq!(text.udt_name, "text");
+
+        assert_eq!(pg_column_info("INTEGER").udt_name, "int4");
+        assert_eq!(pg_column_info("BIGINT").udt_name, "int8");
+        assert_eq!(pg_column_info("BOOLEAN").udt_name, "bool");
+        assert_eq!(pg_column_info("TIMESTAMPTZ").udt_name, "timestamptz");
     }
 
     #[test]
