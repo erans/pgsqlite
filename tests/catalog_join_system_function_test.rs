@@ -104,6 +104,16 @@ async fn test_pg_attrdef_join_with_pg_get_expr_is_not_shortcut() {
     assert_eq!(joined[0].get::<_, String>(0), "val");
     let _adnum: String = joined[0].get(1);
     let _expr: Option<String> = joined[0].get(2);
+
+    let nested = server.client.query(
+        "SELECT a.attname, d.adnum, pg_get_expr(d.adbin, d.adrelid) \
+         FROM (pg_attribute a JOIN pg_attrdef d \
+                 ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
+               JOIN pg_class c ON c.oid = a.attrelid AND 1 = 0) \
+         WHERE c.relname = 'defaults_table' AND a.attname = 'val' AND d.adsrc LIKE '%x%'",
+        &[],
+    ).await.expect("parenthesized join must reach SQLite and preserve join predicate");
+    assert!(nested.is_empty(), "false join predicate must produce no rows");
 }
 
 #[tokio::test]
@@ -255,6 +265,16 @@ async fn test_pg_attrdef_comma_join_with_relname_is_not_shortcut() {
     assert_eq!(joined[0].get::<_, String>(0), "val");
     let _adnum: String = joined[0].get(1);
     let _expr: Option<String> = joined[0].get(2);
+
+    let nested = server.client.query(
+        "SELECT a.attname, d.adnum, pg_get_expr(d.adbin, d.adrelid) \
+         FROM (pg_attribute a JOIN pg_attrdef d \
+                 ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
+               JOIN pg_class c ON c.oid = a.attrelid AND 1 = 0) \
+         WHERE c.relname = 'defaults_table' AND a.attname = 'val' AND d.adsrc LIKE '%x%'",
+        &[],
+    ).await.expect("parenthesized join must reach SQLite and preserve join predicate");
+    assert!(nested.is_empty(), "false join predicate must produce no rows");
 }
 
 #[tokio::test]

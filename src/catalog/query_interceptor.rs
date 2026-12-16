@@ -3659,6 +3659,19 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
 
     /// Check whether any query (including CTEs/subqueries) has a join or comma FROM.
     pub fn query_has_join_anywhere(query: &sqlparser::ast::Query) -> bool {
+        fn factor_has_join(factor: &TableFactor) -> bool {
+            match factor {
+                TableFactor::NestedJoin { table_with_joins, .. } => {
+                    !table_with_joins.joins.is_empty()
+                        || factor_has_join(&table_with_joins.relation)
+                        || table_with_joins
+                            .joins
+                            .iter()
+                            .any(|join| factor_has_join(&join.relation))
+                }
+                _ => false,
+            }
+        }
         struct JoinVisitor {
             found: bool,
         }
@@ -3667,7 +3680,14 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
             fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
                 if let SetExpr::Select(select) = &*query.body
                     && (select.from.len() > 1
-                        || select.from.iter().any(|twj| !twj.joins.is_empty()))
+                        || select.from.iter().any(|twj| {
+                            !twj.joins.is_empty()
+                                || factor_has_join(&twj.relation)
+                                || twj
+                                    .joins
+                                    .iter()
+                                    .any(|join| factor_has_join(&join.relation))
+                        }))
                 {
                     self.found = true;
                     return ControlFlow::Break(());
