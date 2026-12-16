@@ -52,7 +52,7 @@ async fn setup_view_server() -> common::TestServer {
             db.execute("CREATE VIEW v_unique_join AS SELECT id FROM v_name_only n JOIN base b ON true")
                 .await?;
             db.execute("CREATE TABLE join_left (id INTEGER, ax TEXT)").await?;
-            db.execute("CREATE TABLE join_right (id INTEGER, by_col TEXT)").await?;
+            db.execute("CREATE TABLE join_right (id BIGINT, by_col TEXT)").await?;
             db.execute(
                 "CREATE VIEW v_using (id, ax, by_col) AS \
                  SELECT * FROM join_left JOIN join_right USING (id)",
@@ -63,6 +63,13 @@ async fn setup_view_server() -> common::TestServer {
                  SELECT * FROM join_left NATURAL JOIN join_right",
             )
             .await?;
+            db.execute(
+                "CREATE VIEW v_dup AS \
+                 SELECT * FROM join_left JOIN join_right ON join_left.id = join_right.id",
+            )
+            .await?;
+            db.execute("CREATE VIEW IF NOT EXISTS v_if_not_exists AS SELECT ts FROM base")
+                .await?;
             Ok(())
         })
     })
@@ -292,6 +299,39 @@ async fn information_schema_columns_reports_view_columns_with_pg_types() {
             "wrong columns for {view_name}"
         );
     }
+
+    let dup_rows = client
+        .query(
+            "SELECT column_name, data_type FROM information_schema.columns \
+             WHERE table_name = 'v_dup' ORDER BY ordinal_position",
+            &[],
+        )
+        .await
+        .expect("unnamed duplicate wildcard join view should succeed");
+    let dup: Vec<(String, String)> = dup_rows
+        .iter()
+        .map(|r| (r.get::<_, String>(0), r.get::<_, String>(1)))
+        .collect();
+    assert_eq!(
+        dup,
+        vec![
+            ("id".to_string(), "integer".to_string()),
+            ("ax".to_string(), "text".to_string()),
+            ("id:1".to_string(), "bigint".to_string()),
+            ("by_col".to_string(), "text".to_string()),
+        ]
+    );
+
+    let if_not_exists = client
+        .query(
+            "SELECT data_type FROM information_schema.columns \
+             WHERE table_name = 'v_if_not_exists' AND column_name = 'ts'",
+            &[],
+        )
+        .await
+        .expect("CREATE VIEW IF NOT EXISTS metadata should succeed");
+    assert_eq!(if_not_exists.len(), 1);
+    assert_eq!(if_not_exists[0].get::<_, String>(0), "timestamp with time zone");
 }
 
 #[tokio::test]

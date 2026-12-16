@@ -4,7 +4,7 @@ use sqlparser::ast::{
     SelectItemQualifiedWildcardKind, Statement, TableFactor, TableWithJoins,
 };
 use std::collections::HashSet;
-use sqlparser::dialect::PostgreSqlDialect;
+use sqlparser::dialect::{PostgreSqlDialect, SQLiteDialect};
 use sqlparser::parser::Parser;
 
 /// Resolve the PostgreSQL type of a relation column. Tables use their
@@ -58,9 +58,12 @@ fn resolve_relation_column(
             .filter(|value| !value.trim().is_empty());
     }
 
+    let ordinal = relation_columns(connection, relation)
+        .iter()
+        .position(|name| name.eq_ignore_ascii_case(column))?;
     Some(
         sql.as_deref()
-            .and_then(|sql| resolve_view_column(connection, sql, column, depth + 1))
+            .and_then(|sql| resolve_view_column(connection, sql, column, ordinal, depth + 1))
             .unwrap_or_else(|| "text".to_string()),
     )
 }
@@ -88,36 +91,34 @@ fn resolve_view_column(
     connection: &Connection,
     sql: &str,
     target_column: &str,
+    view_ordinal: usize,
     depth: usize,
 ) -> Option<String> {
-    let statements = Parser::parse_sql(&PostgreSqlDialect {}, sql).ok()?;
+    let statements = Parser::parse_sql(&PostgreSqlDialect {}, sql)
+        .or_else(|_| Parser::parse_sql(&SQLiteDialect {}, sql))
+        .ok()?;
     let Statement::CreateView { query, columns, .. } = statements.first()? else {
         return None;
     };
     let select = query.body.as_select()?;
     let sources = collect_sources(select);
-
-    if let Some(index) = columns
+    let explicit_ordinal = columns
         .iter()
-        .position(|column| column.name.value.eq_ignore_ascii_case(target_column))
+        .position(|column| column.name.value.eq_ignore_ascii_case(target_column));
+    let target_ordinal = explicit_ordinal.unwrap_or(view_ordinal);
+
+    if let Some(projection_column) = expanded_projection_columns(connection, select, &sources)
+        .into_iter()
+        .nth(target_ordinal)
     {
-        for (ordinal, projection_column) in
-            expanded_projection_columns(connection, select, &sources).into_iter().enumerate()
-        {
-            if ordinal == index {
-                return match projection_column {
-                    ProjectionColumn::Expr(expr) => Some(
-                        resolve_expr(connection, expr, &sources, depth)
-                            .unwrap_or_else(|| "text".to_string()),
-                    ),
-                    ProjectionColumn::RelationColumn { relation, column } => Some(
-                        resolve_relation_column(connection, &relation, &column, depth)
-                            .unwrap_or_else(|| "text".to_string()),
-                    ),
-                };
+        return Some(match projection_column {
+            ProjectionColumn::Expr(expr) => resolve_expr(connection, expr, &sources, depth)
+                .unwrap_or_else(|| "text".to_string()),
+            ProjectionColumn::RelationColumn { relation, column } => {
+                resolve_relation_column(connection, &relation, &column, depth)
+                    .unwrap_or_else(|| "text".to_string())
             }
-        }
-        return Some("text".to_string());
+        });
     }
 
     resolve_select_column(connection, select, target_column, depth)
