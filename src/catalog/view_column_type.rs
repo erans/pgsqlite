@@ -1,8 +1,9 @@
 use rusqlite::{Connection, OptionalExtension};
 use sqlparser::ast::{
-    DataType, Expr, ObjectName, ObjectNamePart, Select, SelectItem,
+    DataType, Expr, JoinConstraint, JoinOperator, ObjectName, ObjectNamePart, Select, SelectItem,
     SelectItemQualifiedWildcardKind, Statement, TableFactor, TableWithJoins,
 };
+use std::collections::HashSet;
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 
@@ -54,8 +55,7 @@ fn resolve_relation_column(
             .ok()
             .flatten()
             .flatten()
-            .filter(|value| !value.trim().is_empty())
-            .or_else(|| Some("text".to_string()));
+            .filter(|value| !value.trim().is_empty());
     }
 
     Some(
@@ -106,9 +106,10 @@ fn resolve_view_column(
         {
             if ordinal == index {
                 return match projection_column {
-                    ProjectionColumn::Expr(expr) => {
-                        Some(resolve_expr(connection, expr, &sources, depth).unwrap_or_else(|| "text".to_string()))
-                    }
+                    ProjectionColumn::Expr(expr) => Some(
+                        resolve_expr(connection, expr, &sources, depth)
+                            .unwrap_or_else(|| "text".to_string()),
+                    ),
                     ProjectionColumn::RelationColumn { relation, column } => Some(
                         resolve_relation_column(connection, &relation, &column, depth)
                             .unwrap_or_else(|| "text".to_string()),
@@ -140,10 +141,22 @@ fn expanded_projection_columns<'a>(
                 columns.push(ProjectionColumn::Expr(expr));
             }
             SelectItem::Wildcard(_) => {
-                for source in sources {
-                    for column in relation_columns(connection, &source.relation) {
+                let mut seen = HashSet::new();
+                for entry in collect_wildcard_sources(select) {
+                    for column in relation_columns(connection, &entry.source.relation) {
+                        let lower = column.to_lowercase();
+                        let duplicate = matches!(entry.suppress, Suppress::Natural)
+                            && seen.contains(&lower);
+                        let suppressed = match &entry.suppress {
+                            Suppress::Using(names) => names.contains(&lower),
+                            _ => false,
+                        };
+                        seen.insert(lower);
+                        if duplicate || suppressed {
+                            continue;
+                        }
                         columns.push(ProjectionColumn::RelationColumn {
-                            relation: source.relation.clone(),
+                            relation: entry.source.relation.clone(),
                             column,
                         });
                     }
@@ -173,6 +186,97 @@ fn expanded_projection_columns<'a>(
 struct Source {
     qualifier: String,
     relation: String,
+}
+
+#[derive(Debug, Clone)]
+enum Suppress {
+    None,
+    Using(Vec<String>),
+    Natural,
+}
+
+#[derive(Debug, Clone)]
+struct WildcardSource {
+    source: Source,
+    suppress: Suppress,
+}
+
+fn collect_wildcard_sources(select: &Select) -> Vec<WildcardSource> {
+    let mut sources = Vec::new();
+    for table in &select.from {
+        collect_wildcard_table(&table.relation, Suppress::None, &mut sources);
+        for join in &table.joins {
+            collect_wildcard_table(
+                &join.relation,
+                suppress_for_join(&join.join_operator),
+                &mut sources,
+            );
+        }
+    }
+    sources
+}
+
+fn collect_wildcard_table(
+    factor: &TableFactor,
+    suppress: Suppress,
+    sources: &mut Vec<WildcardSource>,
+) {
+    match factor {
+        TableFactor::Table { name, alias, .. } => {
+            if let Some(relation) = object_name_last_part(name) {
+                let qualifier = alias
+                    .as_ref()
+                    .map(|alias| alias.name.value.clone())
+                    .unwrap_or_else(|| relation.clone());
+                sources.push(WildcardSource {
+                    source: Source { qualifier, relation },
+                    suppress,
+                });
+            }
+        }
+        TableFactor::NestedJoin { table_with_joins, .. } => {
+            collect_wildcard_table(&table_with_joins.relation, suppress, sources);
+            for join in &table_with_joins.joins {
+                collect_wildcard_table(
+                    &join.relation,
+                    suppress_for_join(&join.join_operator),
+                    sources,
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+fn suppress_for_join(operator: &JoinOperator) -> Suppress {
+    let constraint = match operator {
+        JoinOperator::Join(constraint)
+        | JoinOperator::Inner(constraint)
+        | JoinOperator::Left(constraint)
+        | JoinOperator::LeftOuter(constraint)
+        | JoinOperator::Right(constraint)
+        | JoinOperator::RightOuter(constraint)
+        | JoinOperator::FullOuter(constraint)
+        | JoinOperator::Semi(constraint)
+        | JoinOperator::LeftSemi(constraint)
+        | JoinOperator::RightSemi(constraint)
+        | JoinOperator::Anti(constraint)
+        | JoinOperator::LeftAnti(constraint)
+        | JoinOperator::RightAnti(constraint)
+        | JoinOperator::StraightJoin(constraint) => constraint,
+        _ => return Suppress::None,
+    };
+    match constraint {
+        JoinConstraint::Natural => Suppress::Natural,
+        JoinConstraint::Using(columns) => Suppress::Using(
+            columns
+                .iter()
+                .filter_map(|name| object_name_last_part(name))
+                .map(|name| name.to_lowercase())
+                .collect(),
+        ),
+        _ => Suppress::None,
+    }
 }
 
 fn resolve_select_column(

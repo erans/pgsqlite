@@ -4262,6 +4262,7 @@ CREATE VIEW information_schema_columns AS
 WITH cols AS (
     SELECT
         m.name AS relation_name,
+        m.type AS object_type,
         p.cid,
         p.name,
         p.type,
@@ -4349,7 +4350,7 @@ SELECT
     'NO' as identity_cycle,
     'NEVER' as is_generated,
     NULL as generation_expression,
-    'YES' as is_updatable
+    CASE WHEN p.object_type = 'view' THEN 'NO' ELSE 'YES' END as is_updatable
 FROM cols p
 LEFT JOIN __pgsqlite_enum_types e
     ON lower(e.type_name) = lower(__pgsqlite_array_element_type(p.pg_type))

@@ -51,6 +51,18 @@ async fn setup_view_server() -> common::TestServer {
             db.execute("CREATE VIEW v_name_only AS SELECT name FROM base").await?;
             db.execute("CREATE VIEW v_unique_join AS SELECT id FROM v_name_only n JOIN base b ON true")
                 .await?;
+            db.execute("CREATE TABLE join_left (id INTEGER, ax TEXT)").await?;
+            db.execute("CREATE TABLE join_right (id INTEGER, by_col TEXT)").await?;
+            db.execute(
+                "CREATE VIEW v_using (id, ax, by_col) AS \
+                 SELECT * FROM join_left JOIN join_right USING (id)",
+            )
+            .await?;
+            db.execute(
+                "CREATE VIEW v_natural (id, ax, by_col) AS \
+                 SELECT * FROM join_left NATURAL JOIN join_right",
+            )
+            .await?;
             Ok(())
         })
     })
@@ -230,6 +242,20 @@ async fn information_schema_columns_reports_view_columns_with_pg_types() {
         ]
     );
 
+    let updatable_rows = client
+        .query(
+            "SELECT table_name, is_updatable FROM information_schema.columns \
+             WHERE table_name IN ('base', 'v') AND column_name = 'id' ORDER BY table_name",
+            &[],
+        )
+        .await
+        .expect("is_updatable query should succeed");
+    assert_eq!(updatable_rows.len(), 2);
+    assert_eq!(updatable_rows[0].get::<_, String>(0), "base");
+    assert_eq!(updatable_rows[0].get::<_, String>(1), "YES");
+    assert_eq!(updatable_rows[1].get::<_, String>(0), "v");
+    assert_eq!(updatable_rows[1].get::<_, String>(1), "NO");
+
     let unique_join_rows = client
         .query(
             "SELECT column_name, data_type FROM information_schema.columns \
@@ -240,6 +266,32 @@ async fn information_schema_columns_reports_view_columns_with_pg_types() {
         .expect("unqualified join column should resolve from the source that has it");
     assert_eq!(unique_join_rows.len(), 1);
     assert_eq!(unique_join_rows[0].get::<_, String>(1), "integer");
+
+    for view_name in ["v_using", "v_natural"] {
+        let rows = client
+            .query(
+                &format!(
+                    "SELECT column_name, data_type FROM information_schema.columns \
+                     WHERE table_name = '{view_name}' ORDER BY ordinal_position"
+                ),
+                &[],
+            )
+            .await
+            .expect("explicitly named wildcard join view should succeed");
+        let got: Vec<(String, String)> = rows
+            .iter()
+            .map(|r| (r.get::<_, String>(0), r.get::<_, String>(1)))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("id".to_string(), "integer".to_string()),
+                ("ax".to_string(), "text".to_string()),
+                ("by_col".to_string(), "text".to_string()),
+            ],
+            "wrong columns for {view_name}"
+        );
+    }
 }
 
 #[tokio::test]
