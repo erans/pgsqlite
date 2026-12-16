@@ -289,20 +289,8 @@ fn expanded_projection_columns<'a>(
                 if let SelectItemQualifiedWildcardKind::ObjectName(name) = kind
                     && let Some(qualifier) = object_name_last_part(name)
                 {
-                    let mut seen = HashSet::new();
                     for source in matching_sources(sources, &qualifier) {
                         for column in source_output_columns(connection, source, ctes, depth) {
-                            let lower = column.to_lowercase();
-                            let duplicate = matches!(source.suppress, Suppress::Natural)
-                                && seen.contains(&lower);
-                            let suppressed = match &source.suppress {
-                                Suppress::Using(names) => names.contains(&lower),
-                                _ => false,
-                            };
-                            seen.insert(lower);
-                            if duplicate || suppressed {
-                                continue;
-                            }
                             columns.push(ProjectionColumn::SourceColumn {
                                 source: source.clone(),
                                 column,
@@ -379,22 +367,8 @@ fn set_expr_output_columns(
                 if let SelectItemQualifiedWildcardKind::ObjectName(name) = kind
                     && let Some(qualifier) = object_name_last_part(name)
                 {
-                    let mut seen = HashSet::new();
                     for source in matching_sources(&sources, &qualifier) {
-                        for column in source_output_columns(connection, source, ctes, depth) {
-                            let lower = column.to_lowercase();
-                            let duplicate = matches!(source.suppress, Suppress::Natural)
-                                && seen.contains(&lower);
-                            let suppressed = match &source.suppress {
-                                Suppress::Using(names) => names.contains(&lower),
-                                _ => false,
-                            };
-                            seen.insert(lower);
-                            if duplicate || suppressed {
-                                continue;
-                            }
-                            names.push(column);
-                        }
+                        names.extend(source_output_columns(connection, source, ctes, depth));
                     }
                 }
             }
@@ -764,6 +738,9 @@ fn resolve_among_sources(
 ) -> Option<String> {
     if let Some(qualifier) = qualifier {
         let matching = matching_sources(sources, qualifier);
+        if matching.len() == 1 {
+            return resolve_source_column(connection, matching[0], column, ctes, depth);
+        }
         return resolve_among_source_group(connection, &matching, ctes, column, depth);
     }
     let all: Vec<&Source> = sources.iter().collect();

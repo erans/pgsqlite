@@ -90,6 +90,14 @@ async fn setup_view_server() -> common::TestServer {
                  SELECT j.ts FROM (base b JOIN base o ON b.id = o.id) AS j",
             )
             .await?;
+            db.execute(
+                "CREATE VIEW v_using_qualified AS SELECT r.id FROM join_left l JOIN join_right r USING (id)",
+            )
+            .await?;
+            db.execute(
+                "CREATE VIEW v_using_qualified_star AS SELECT r.* FROM join_left l JOIN join_right r USING (id)",
+            )
+            .await?;
             Ok(())
         })
     })
@@ -403,6 +411,36 @@ async fn information_schema_columns_reports_view_columns_with_pg_types() {
         assert_eq!(rows.len(), 1, "missing column for {view_name}");
         assert_eq!(rows[0].get::<_, String>(0), "timestamp with time zone");
     }
+
+    let qualified_using = client
+        .query(
+            "SELECT data_type FROM information_schema.columns \
+             WHERE table_name = 'v_using_qualified' AND column_name = 'id'",
+            &[],
+        )
+        .await
+        .expect("qualified USING join column should resolve right type");
+    assert_eq!(qualified_using[0].get::<_, String>(0), "bigint");
+
+    let qualified_star = client
+        .query(
+            "SELECT column_name, data_type FROM information_schema.columns \
+             WHERE table_name = 'v_using_qualified_star' ORDER BY ordinal_position",
+            &[],
+        )
+        .await
+        .expect("qualified wildcard USING join should succeed");
+    let got: Vec<(String, String)> = qualified_star
+        .iter()
+        .map(|r| (r.get::<_, String>(0), r.get::<_, String>(1)))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            ("id".to_string(), "bigint".to_string()),
+            ("by_col".to_string(), "text".to_string()),
+        ]
+    );
 }
 
 #[tokio::test]
