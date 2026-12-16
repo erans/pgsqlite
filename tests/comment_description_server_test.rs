@@ -46,6 +46,16 @@ async fn test_obj_and_col_description_use_canonical_comment_oids() {
         Some("name column comment")
     );
 
+    server.client.execute("COMMENT ON TABLE users IS 'owner''s table'", &[]).await.unwrap();
+    let apostrophe = server.client.query(
+        "SELECT obj_description(c.oid, 'pg_class') FROM pg_class c WHERE c.relname = 'users'",
+        &[],
+    ).await.unwrap();
+    assert_eq!(
+        apostrophe[0].get::<_, Option<String>>(0).as_deref(),
+        Some("owner's table")
+    );
+
     server.client.execute("COMMENT ON TABLE users IS 'updated via extended'", &[]).await.unwrap();
     let updated = server.client.query(
         "SELECT obj_description(c.oid, 'pg_class') FROM pg_class c WHERE c.relname = 'users'",
