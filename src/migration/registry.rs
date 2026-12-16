@@ -3717,7 +3717,7 @@ fn migrate_v32_comment_oids(conn: &rusqlite::Connection) -> anyhow::Result<()> {
 
     let mut stmt = conn.prepare(
         "SELECT name FROM sqlite_master
-         WHERE type IN ('table', 'view', 'index')
+         WHERE type = 'table'
            AND name NOT LIKE 'sqlite_%'
            AND name NOT LIKE '__pgsqlite_%'",
     )?;
@@ -3727,28 +3727,23 @@ fn migrate_v32_comment_oids(conn: &rusqlite::Connection) -> anyhow::Result<()> {
     drop(stmt);
 
     use std::collections::{HashMap, HashSet};
-    let mut old_to_new: HashMap<i64, i64> = HashMap::new();
+    let mut exact_to_new: HashMap<i64, i64> = HashMap::new();
     let mut ambiguous: HashSet<i64> = HashSet::new();
     for name in &names {
         let new_oid = crate::utils::generate_table_oid(name) as i64;
-        // Old ObjectResolver hashed the spelling typed in COMMENT, which could differ
-        // in case from sqlite_master. Cover the common case variants as well.
-        let candidates = [name.clone(), name.to_lowercase(), name.to_uppercase()];
-        for candidate in candidates {
-            let old_oid = legacy_default_hash_oid(&candidate) as i64;
-            match old_to_new.get(&old_oid) {
-                Some(existing) if *existing != new_oid => {
-                    ambiguous.insert(old_oid);
-                }
-                None => {
-                    old_to_new.insert(old_oid, new_oid);
-                }
-                _ => {}
+        let old_oid = legacy_default_hash_oid(name) as i64;
+        match exact_to_new.get(&old_oid) {
+            Some(existing) if *existing != new_oid => {
+                ambiguous.insert(old_oid);
             }
+            None => {
+                exact_to_new.insert(old_oid, new_oid);
+            }
+            _ => {}
         }
     }
     for old_oid in ambiguous {
-        old_to_new.remove(&old_oid);
+        exact_to_new.remove(&old_oid);
     }
 
     let rows: Vec<(i64, i64)> = {
@@ -3758,19 +3753,76 @@ fn migrate_v32_comment_oids(conn: &rusqlite::Connection) -> anyhow::Result<()> {
         stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<std::result::Result<Vec<_>, rusqlite::Error>>()?
     };
+    let mut case_resolution: HashMap<i64, Option<i64>> = HashMap::new();
     for (old_oid, subobject_id) in rows {
-        if let Some(&new_oid) = old_to_new.get(&old_oid)
-            && new_oid != old_oid
-        {
-            conn.execute(
-                "UPDATE OR REPLACE __pgsqlite_comments SET object_oid = ?1
-                 WHERE object_oid = ?2 AND catalog_name = 'pg_class' AND subobject_id = ?3",
-                rusqlite::params![new_oid, old_oid, subobject_id],
-            )?;
+        let new_oid = if let Some(&new_oid) = exact_to_new.get(&old_oid) {
+            Some(new_oid)
+        } else {
+            *case_resolution.entry(old_oid).or_insert_with(|| {
+                let matches: Vec<i64> = names
+                    .iter()
+                    .filter_map(|name| {
+                        legacy_case_variant_matches(name, old_oid)
+                            .map(|_| crate::utils::generate_table_oid(name) as i64)
+                    })
+                    .collect();
+                if matches.len() == 1 {
+                    Some(matches[0])
+                } else {
+                    None
+                }
+            })
+        };
+        match new_oid {
+            Some(new_oid) if new_oid != old_oid => {
+                conn.execute(
+                    "UPDATE OR REPLACE __pgsqlite_comments SET object_oid = ?1
+                     WHERE object_oid = ?2 AND catalog_name = 'pg_class' AND subobject_id = ?3",
+                    rusqlite::params![new_oid, old_oid, subobject_id],
+                )?;
+            }
+            Some(_) => {}
+            None => {
+                tracing::warn!(
+                    "v32: could not resolve legacy pg_class comment OID {} (subobject {}); leaving it unchanged",
+                    old_oid,
+                    subobject_id
+                );
+            }
         }
     }
 
     Ok(())
+}
+
+/// Find a case variant of `name` that reproduces a legacy DefaultHasher comment key.
+/// Case-insensitive COMMENT could store any ASCII-case spelling of a relation name.
+fn legacy_case_variant_matches(name: &str, target_oid: i64) -> Option<String> {
+    let chars: Vec<char> = name.chars().collect();
+    let alpha_positions: Vec<usize> = chars
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| c.is_ascii_alphabetic().then_some(i))
+        .collect();
+    if alpha_positions.len() > 16 {
+        return None;
+    }
+    for mask in 0..(1u32 << alpha_positions.len()) {
+        let mut variant = chars.clone();
+        for (bit, &pos) in alpha_positions.iter().enumerate() {
+            let c = variant[pos];
+            variant[pos] = if (mask >> bit) & 1 == 1 {
+                c.to_ascii_uppercase()
+            } else {
+                c.to_ascii_lowercase()
+            };
+        }
+        let candidate: String = variant.into_iter().collect();
+        if i64::from(legacy_default_hash_oid(&candidate)) == target_oid {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 /// Legacy ObjectResolver comment OID, retained only to migrate old comments.

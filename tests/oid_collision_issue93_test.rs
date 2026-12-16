@@ -90,7 +90,7 @@ fn test_v32_migration_rewrites_colliding_persisted_oids() {
          CREATE INDEX idx_orders_only ON orders(only_orders);\
          CREATE TABLE \"weird table\" (id INTEGER PRIMARY KEY, val TEXT);\
          CREATE INDEX \"idx order\" ON \"weird table\"(val);\
-         CREATE TABLE MixedCase (id INTEGER PRIMARY KEY);",
+         CREATE TABLE MiXeDcAsE (id INTEGER PRIMARY KEY);",
     ).unwrap();
 
     // Simulate the pre-v32 persisted catalog: both colliding names share 166426.
@@ -122,7 +122,7 @@ fn test_v32_migration_rewrites_colliding_persisted_oids() {
         use std::collections::hash_map::DefaultHasher;
         use std::hash::{Hash, Hasher};
         let mut h = DefaultHasher::new();
-        "mixedcase".hash(&mut h);
+        "mIxEdCaSe".hash(&mut h);
         ((h.finish() & 0x7FFFFFFF) % 1_000_000 + 16_384) as i64
     };
     conn.execute(
@@ -228,5 +228,5 @@ fn test_v32_migration_rewrites_colliding_persisted_oids() {
          WHERE catalog_name = 'pg_class' AND subobject_id = 0 AND comment_text = 'mixed case legacy comment'",
         [], |r| r.get(0),
     ).unwrap();
-    assert_eq!(mixed_case_comment_oid, generate_table_oid("MixedCase") as i64);
+    assert_eq!(mixed_case_comment_oid, generate_table_oid("MiXeDcAsE") as i64);
 }
