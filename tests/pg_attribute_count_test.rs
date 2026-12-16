@@ -7,7 +7,7 @@ async fn test_pg_attribute_count_star() {
         Box::pin(async move {
             db.execute("CREATE TABLE t1 (a INTEGER PRIMARY KEY, b TEXT NOT NULL DEFAULT 'x')").await?;
             db.execute("CREATE TABLE t2 (c INTEGER)").await?;
-            db.execute("CREATE TABLE t3 (big BIGINT, flag BOOLEAN)").await?;
+            db.execute("CREATE TABLE t3 (big BIGINT, flag BOOLEAN, span INTERVAL, note TEXT)").await?;
             Ok(())
         })
     }).await;
@@ -118,6 +118,33 @@ async fn test_pg_attribute_count_star() {
     ).await.expect("collation aggregate should work");
     assert_eq!(coll.len(), 1);
     assert_eq!(coll[0].get::<_, String>(0), "0");
+
+    let t1_oid: String = server.client.query(
+        "SELECT CAST(oid AS TEXT) FROM pg_class WHERE relname = 't1'",
+        &[],
+    ).await.unwrap()[0].get(0);
+    let literal_oid_rows = server.client.query(
+        &format!("SELECT attname FROM pg_attribute WHERE attrelid = '{t1_oid}' ORDER BY attnum"),
+        &[],
+    ).await.expect("literal OID attrelid query should succeed");
+    let literal_names: Vec<String> = literal_oid_rows.iter().map(|r| r.get(0)).collect();
+    assert_eq!(literal_names, vec!["a", "b"]);
+
+    let interval_len = server.client.query(
+        "SELECT COUNT(*) FROM pg_attribute \
+         WHERE attrelid = (SELECT oid FROM pg_class WHERE relname = 't3') AND attlen = 16",
+        &[],
+    ).await.expect("interval attlen predicate should succeed");
+    assert_eq!(interval_len[0].get::<_, i64>(0), 1);
+
+    let layout = server.client.query(
+        "SELECT attstorage, attalign, attbyval FROM pg_attribute \
+         WHERE attrelid = (SELECT oid FROM pg_class WHERE relname = 't3') AND attname = 'note'",
+        &[],
+    ).await.expect("layout query should succeed");
+    assert_eq!(layout[0].get::<_, String>(0), "x");
+    assert_eq!(layout[0].get::<_, String>(1), "i");
+    assert!(!layout[0].get::<_, bool>(2));
 
     let adsrc = server.client.query(
         "SELECT adsrc FROM pg_attribute \

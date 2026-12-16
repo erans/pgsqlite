@@ -4195,9 +4195,9 @@ fn register_v35_pg_attribute_full_view(registry: &mut BTreeMap<u32, Migration>) 
                 0 as attndims,
                 -1 as attcacheoff,
                 __pgsqlite_atttypmod(COALESCE(s.pg_type, p.type)) as atttypmod,
-                0 as attbyval,
-                'p' as attstorage,
-                'i' as attalign,
+                __pgsqlite_attbyval(COALESCE(s.pg_type, p.type)) as attbyval,
+                __pgsqlite_attstorage(COALESCE(s.pg_type, p.type)) as attstorage,
+                __pgsqlite_attalign(COALESCE(s.pg_type, p.type)) as attalign,
                 CASE WHEN p."notnull" = 1 OR p.pk > 0 THEN 1 ELSE 0 END as attnotnull,
                 CASE
                     WHEN EXISTS (

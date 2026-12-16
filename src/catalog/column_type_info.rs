@@ -91,20 +91,50 @@ fn split_modifier(upper: &str) -> (&str, Vec<&str>, &str) {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct PgTypeLayout {
+    pub attlen: i32,
+    pub attbyval: bool,
+    pub attstorage: &'static str,
+    pub attalign: &'static str,
+}
+
+pub fn pg_type_layout(pg_type: &str) -> PgTypeLayout {
+    let udt = pg_column_info(pg_type).udt_name;
+    let layout = |attlen, attbyval, attstorage, attalign| PgTypeLayout {
+        attlen,
+        attbyval,
+        attstorage,
+        attalign,
+    };
+    if udt.starts_with('_') {
+        return layout(-1, false, "x", "d");
+    }
+    match udt.as_str() {
+        "bool" => layout(1, true, "p", "c"),
+        "int2" => layout(2, true, "p", "s"),
+        "int4" => layout(4, true, "p", "i"),
+        "int8" => layout(8, true, "p", "d"),
+        "float4" => layout(4, true, "p", "i"),
+        "float8" => layout(8, true, "p", "d"),
+        "money" => layout(8, true, "p", "d"),
+        "date" => layout(4, true, "p", "i"),
+        "time" => layout(8, true, "p", "d"),
+        "timetz" => layout(12, false, "p", "d"),
+        "timestamp" | "timestamptz" => layout(8, true, "p", "d"),
+        "interval" => layout(16, false, "p", "d"),
+        "uuid" => layout(16, false, "p", "c"),
+        "text" | "varchar" | "bpchar" | "bytea" | "json" | "jsonb" | "bit" | "varbit" => {
+            layout(-1, false, "x", "i")
+        }
+        "numeric" => layout(-1, false, "m", "i"),
+        _ => layout(4, true, "p", "i"),
+    }
+}
+
 /// PostgreSQL `pg_attribute.attlen` for a declared type (handler-compatible).
 pub fn pg_attlen(pg_type: &str) -> i32 {
-    match pg_column_info(pg_type).udt_name.as_str() {
-        "int2" => 2,
-        "int4" => 4,
-        "int8" => 8,
-        "float4" => 4,
-        "float8" => 8,
-        "bool" => 1,
-        "date" => 4,
-        "time" | "timetz" | "timestamp" | "timestamptz" => 8,
-        "uuid" => 16,
-        _ => -1,
-    }
+    pg_type_layout(pg_type).attlen
 }
 
 /// PostgreSQL `pg_attribute.atttypmod` for a declared type (handler-compatible).

@@ -327,6 +327,11 @@ async fn add_table_attributes(
             }
             
             // Determine PostgreSQL type
+            let declared_type_for_layout = type_map
+                .get(col_name.as_ref())
+                .cloned()
+                .unwrap_or_else(|| sqlite_type.clone());
+            let layout = crate::catalog::column_type_info::pg_type_layout(&declared_type_for_layout);
             let (pg_type_oid, attlen, atttypmod) = if let Some(pg_type_str) = type_map.get(col_name.as_ref()) {
                 // Check if this is an ENUM type
                 let type_upper = pg_type_str.to_uppercase();
@@ -381,6 +386,9 @@ async fn add_table_attributes(
                 map_sqlite_to_pg_type(&sqlite_type)
             };
             
+            let attlen = layout.attlen;
+            let atttypmod = crate::catalog::column_type_info::pg_atttypmod(&declared_type_for_layout);
+
             // Build row data for WHERE evaluation
             let mut row_data = HashMap::new();
             row_data.insert("attrelid".to_string(), table_oid.to_string());
@@ -392,9 +400,9 @@ async fn add_table_attributes(
             row_data.insert("attndims".to_string(), "0".to_string());
             row_data.insert("attcacheoff".to_string(), "-1".to_string());
             row_data.insert("atttypmod".to_string(), atttypmod.to_string());
-            row_data.insert("attbyval".to_string(), "f".to_string());
-            row_data.insert("attstorage".to_string(), "p".to_string());
-            row_data.insert("attalign".to_string(), "i".to_string());
+            row_data.insert("attbyval".to_string(), if layout.attbyval { "t" } else { "f" }.to_string());
+            row_data.insert("attstorage".to_string(), layout.attstorage.to_string());
+            row_data.insert("attalign".to_string(), layout.attalign.to_string());
             row_data.insert("attnotnull".to_string(), if notnull { "t" } else { "f" }.to_string());
             row_data.insert("atthasdef".to_string(), if has_default { "t" } else { "f" }.to_string());
             row_data.insert("atthasmissing".to_string(), "f".to_string());
@@ -428,9 +436,9 @@ async fn add_table_attributes(
                     Some("0".to_string().into_bytes()),                    // 6: attndims
                     Some("-1".to_string().into_bytes()),                   // 7: attcacheoff
                     Some(atttypmod.to_string().into_bytes()),              // 8: atttypmod
-                    Some(b"f".to_vec()),                                // 9: attbyval
-                    Some(b"p".to_vec()),                                // 10: attstorage (plain)
-                    Some(b"i".to_vec()),                                // 11: attalign
+                    Some(if layout.attbyval { b"t".to_vec() } else { b"f".to_vec() }), // 9: attbyval
+                    Some(layout.attstorage.as_bytes().to_vec()),        // 10: attstorage
+                    Some(layout.attalign.as_bytes().to_vec()),          // 11: attalign
                     Some(if notnull { b"t".to_vec() } else { b"f".to_vec() }),   // 12: attnotnull
                     Some(if has_default { b"t".to_vec() } else { b"f".to_vec() }), // 13: atthasdef
                     Some(b"f".to_vec()),                                // 14: atthasmissing
@@ -475,18 +483,23 @@ fn is_attrelid_expr(expr: &Expr) -> bool {
 fn table_name_from_attrelid_rhs(expr: &Expr) -> Option<String> {
     match expr {
         Expr::Nested(expr) => table_name_from_attrelid_rhs(expr),
-        Expr::Cast { expr, .. } => table_name_from_attrelid_rhs(expr),
-        Expr::Value(sqlparser::ast::ValueWithSpan {
-            value: SqlValue::SingleQuotedString(s), ..
-        }) => {
-            let name = s.split('.').next_back().unwrap_or(s);
-            (!name.is_empty()).then(|| name.to_string())
+        Expr::Cast { expr, data_type, .. }
+            if matches!(data_type, sqlparser::ast::DataType::Regclass) =>
+        {
+            if let Expr::Value(sqlparser::ast::ValueWithSpan {
+                value: SqlValue::SingleQuotedString(s), ..
+            }) = expr.as_ref()
+            {
+                let name = s.split('.').next_back().unwrap_or(s);
+                return (!name.is_empty()).then(|| name.to_string());
+            }
+            None
         }
         Expr::Subquery(query) => query
             .body
             .as_select()
             .and_then(|select| select.selection.as_ref())
-            .and_then(extract_table_from_expr),
+            .and_then(extract_table_where_unique),
         _ => None,
     }
 }
@@ -565,14 +578,14 @@ fn is_relname_expr(expr: &Expr) -> bool {
     }
 }
 
-fn extract_table_from_where(expr: &Expr) -> Option<String> {
+fn extract_table_where_unique(expr: &Expr) -> Option<String> {
     use sqlparser::ast::BinaryOperator;
     match expr {
-        Expr::Nested(inner) => extract_table_from_where(inner),
+        Expr::Nested(inner) => extract_table_where_unique(inner),
         Expr::BinaryOp { left, op: BinaryOperator::And, right } => {
             let candidates = [
-                extract_table_from_where(left),
-                extract_table_from_where(right),
+                extract_table_where_unique(left),
+                extract_table_where_unique(right),
             ];
             let mut unique: Option<String> = None;
             for candidate in candidates.into_iter().flatten() {
@@ -638,7 +651,7 @@ fn extract_table_from_expr(expr: &Expr) -> Option<String> {    match expr {
                             if let Some(select) = subquery.body.as_select() {
                                 debug!("extract_table_from_expr: processing subquery SELECT");
                                 if let Some(subquery_where) = &select.selection {
-                                    return extract_table_from_where(subquery_where);
+                                    return extract_table_where_unique(subquery_where);
                                 }
                             }
                         }
@@ -650,7 +663,7 @@ fn extract_table_from_expr(expr: &Expr) -> Option<String> {    match expr {
                         if let Some(select) = subquery.body.as_select() {
                             debug!("extract_table_from_expr: processing direct subquery SELECT");
                             if let Some(subquery_where) = &select.selection {
-                                return extract_table_from_where(subquery_where);
+                                return extract_table_where_unique(subquery_where);
                             }
                         }
                     }

@@ -160,6 +160,33 @@ pub fn register_catalog_functions(conn: &Connection) -> Result<()> {
             },
         )?;
     }
+    conn.create_scalar_function(
+        "__pgsqlite_attbyval",
+        1,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            let pg_type: Option<String> = ctx.get(0)?;
+            Ok(pg_type.map(|t| if crate::catalog::column_type_info::pg_type_layout(&t).attbyval { 1 } else { 0 }))
+        },
+    )?;
+    conn.create_scalar_function(
+        "__pgsqlite_attstorage",
+        1,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            let pg_type: Option<String> = ctx.get(0)?;
+            Ok(pg_type.map(|t| crate::catalog::column_type_info::pg_type_layout(&t).attstorage))
+        },
+    )?;
+    conn.create_scalar_function(
+        "__pgsqlite_attalign",
+        1,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            let pg_type: Option<String> = ctx.get(0)?;
+            Ok(pg_type.map(|t| crate::catalog::column_type_info::pg_type_layout(&t).attalign))
+        },
+    )?;
 
     conn.create_scalar_function(
         "__pgsqlite_array_element_type",
