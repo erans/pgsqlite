@@ -1,4 +1,4 @@
-use rusqlite::{Connection, Result, functions::FunctionFlags};
+use rusqlite::{Connection, OptionalExtension, Result, functions::FunctionFlags};
 use tracing::debug;
 
 /// Register PostgreSQL system information functions
@@ -89,6 +89,54 @@ fn regtype_to_oid(name: &str) -> Option<String> {
         _ => return None,
     };
     Some(oid.to_string())
+}
+
+fn comment_oid_arg(ctx: &rusqlite::functions::Context<'_>, index: usize) -> Option<i64> {
+    match ctx.get_raw(index).data_type() {
+        rusqlite::types::Type::Integer => ctx.get::<i64>(index).ok(),
+        rusqlite::types::Type::Text => ctx
+            .get::<String>(index)
+            .ok()
+            .and_then(|value| value.trim().parse::<i64>().ok()),
+        _ => None,
+    }
+}
+
+fn comment_text(
+    ctx: &rusqlite::functions::Context<'_>,
+    oid: i64,
+    catalog: Option<&str>,
+    subobject: i64,
+) -> Option<String> {
+    let conn = unsafe { ctx.get_connection() }.ok()?;
+    if let Some(catalog) = catalog {
+        conn.query_row(
+            "SELECT comment_text FROM __pgsqlite_comments
+             WHERE object_oid = ?1 AND catalog_name = ?2 COLLATE NOCASE
+               AND subobject_id = ?3 AND comment_text IS NOT NULL
+             LIMIT 1",
+            rusqlite::params![oid, catalog, subobject],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .flatten()
+    } else {
+        conn.query_row(
+            "SELECT comment_text FROM __pgsqlite_comments
+             WHERE object_oid = ?1 AND subobject_id = 0 AND comment_text IS NOT NULL
+               AND catalog_name IN ('pg_class', 'pg_proc')
+             ORDER BY CASE catalog_name WHEN 'pg_class' THEN 0 ELSE 1 END
+             LIMIT 1",
+            [oid],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .flatten()
+    }
 }
 
 pub fn register_system_functions(conn: &Connection) -> Result<()> {
@@ -478,15 +526,14 @@ pub fn register_system_functions(conn: &Connection) -> Result<()> {
         "obj_description",
         2,
         FunctionFlags::SQLITE_UTF8,
-        |_ctx| {
-            // PATCH v12: arguments are deliberately not bound. Catalog views hand us
-            // TEXT oids, and ctx.get::<i64>() would abort the whole query with
-            // "Invalid function parameter type Text at index 0". The values were
-            // already unused -- this function has no way to reach the connection.
-            // For SQLite functions, we can't easily access the connection
-            // So we return NULL for now - this will be handled by query interceptor
-            // or comment function processor
-            Ok(Option::<String>::None)
+        |ctx| {
+            let Some(oid) = comment_oid_arg(ctx, 0) else {
+                return Ok(Option::<String>::None);
+            };
+            let Ok(catalog) = ctx.get::<String>(1) else {
+                return Ok(Option::<String>::None);
+            };
+            Ok(comment_text(ctx, oid, Some(&catalog), 0))
         },
     )?;
     
@@ -495,14 +542,11 @@ pub fn register_system_functions(conn: &Connection) -> Result<()> {
         "obj_description",
         1,
         FunctionFlags::SQLITE_UTF8,
-        |_ctx| {
-            // PATCH v12: arguments are deliberately not bound. Catalog views hand us
-            // TEXT oids, and ctx.get::<i64>() would abort the whole query with
-            // "Invalid function parameter type Text at index 0". The values were
-            // already unused -- this function has no way to reach the connection.
-            // Use the two-parameter version with default catalog
-            // For now, return NULL - will be handled by query interceptor for real queries
-            Ok(Option::<String>::None)
+        |ctx| {
+            let Some(oid) = comment_oid_arg(ctx, 0) else {
+                return Ok(Option::<String>::None);
+            };
+            Ok(comment_text(ctx, oid, None, 0))
         },
     )?;
     
@@ -511,14 +555,14 @@ pub fn register_system_functions(conn: &Connection) -> Result<()> {
         "col_description",
         2,
         FunctionFlags::SQLITE_UTF8,
-        |_ctx| {
-            // PATCH v12: arguments are deliberately not bound. Catalog views hand us
-            // TEXT oids, and ctx.get::<i64>() would abort the whole query with
-            // "Invalid function parameter type Text at index 0". The values were
-            // already unused -- this function has no way to reach the connection.
-            // Query __pgsqlite_comments table for column comment
-            // For now, return NULL - will be handled by query interceptor
-            Ok(Option::<String>::None)
+        |ctx| {
+            let Some(oid) = comment_oid_arg(ctx, 0) else {
+                return Ok(Option::<String>::None);
+            };
+            let Some(column) = comment_oid_arg(ctx, 1) else {
+                return Ok(Option::<String>::None);
+            };
+            Ok(comment_text(ctx, oid, Some("pg_class"), column))
         },
     )?;
 

@@ -957,6 +957,13 @@ impl QueryExecutor {
             QueryType::Begin | QueryType::Commit | QueryType::Rollback => {
                 Self::execute_transaction(framed, db, session, query_to_execute, query_router).await
             }
+            QueryType::Comment => {
+                let _ = db.execute_with_session(query_to_execute, &session.id).await?;
+                framed.send(BackendMessage::CommandComplete {
+                    tag: "COMMENT".to_string(),
+                }).await.map_err(PgSqliteError::Io)?;
+                Ok(())
+            }
             _ => {
                 // Check if it's a SET command
                 if crate::query::SetHandler::is_set_command(query_to_execute) {
