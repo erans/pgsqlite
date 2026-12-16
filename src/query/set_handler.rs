@@ -9,11 +9,11 @@ use once_cell::sync::Lazy;
 use tracing::{debug, info};
 
 static SET_TIMEZONE_PATTERN: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)^\s*SET\s+TIME\s*ZONE\s+(.+)$").unwrap()
+    Regex::new(r"(?i)^\s*SET\s+(?:(?:LOCAL|SESSION)\s+)?TIME\s*ZONE\s+(.+)$").unwrap()
 });
 
 static SET_PARAMETER_PATTERN: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)^\s*SET\s+([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)(?:\s*=\s*|\s+TO\s+)(.+)$").unwrap()
+    Regex::new(r"(?i)^\s*SET\s+(?:(?:LOCAL|SESSION)\s+)?([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)(?:\s*=\s*|\s+TO\s+)(.+)$").unwrap()
 });
 
 static SHOW_PARAMETER_PATTERN: Lazy<Regex> = Lazy::new(|| {
@@ -224,6 +224,23 @@ mod tests {
         assert!(!SetHandler::is_set_command("INSERT INTO test VALUES (1)"));
     }
     
+    #[test]
+    fn test_set_local_and_session_forms() {
+        let caps = SET_PARAMETER_PATTERN
+            .captures("SET LOCAL search_path = pg_catalog, pg_temp")
+            .unwrap();
+        assert_eq!(&caps[1], "search_path");
+        assert_eq!(&caps[2], "pg_catalog, pg_temp");
+
+        let caps = SET_PARAMETER_PATTERN
+            .captures("SET SESSION client_encoding TO 'UTF8'")
+            .unwrap();
+        assert_eq!(&caps[1], "client_encoding");
+        assert_eq!(&caps[2], "'UTF8'");
+
+        assert!(SET_TIMEZONE_PATTERN.is_match("SET LOCAL TIME ZONE 'UTC'"));
+    }
+
     #[test]
     fn test_set_timezone_pattern() {
         let query = "SET TIME ZONE 'America/New_York'";
