@@ -110,34 +110,74 @@ impl SchemaTypeMapper {
     
     /// Map PostgreSQL type string to OID
     pub fn pg_type_string_to_oid(pg_type: &str) -> i32 {
-        // Handle array types first (before basic types)
-        if let Some(base_type) = pg_type.strip_suffix("[]") {
-            // Remove any parameters like (50) from VARCHAR(50)
-            let base_without_params = if let Some(paren_pos) = base_type.find('(') {
-                &base_type[..paren_pos]
-            } else {
-                base_type
+        // Handle array types first, stripping any number of trailing
+        // dimensions, empty (`[]`) or bounded (`[3]`).
+        let mut array_base = pg_type.trim();
+        let mut is_array = false;
+        loop {
+            let trimmed = array_base.trim_end();
+            if !trimmed.ends_with(']') {
+                break;
+            }
+            let Some(open) = trimmed.rfind('[') else {
+                break;
             };
-            return match base_without_params.to_lowercase().as_str() {
-                "boolean" | "bool" => 1000,       // BOOLEAN[]
-                "integer" | "int4" | "int" => 1007, // INTEGER[]
-                "bigint" | "int8" => 1016,        // BIGINT[]
-                "smallint" | "int2" => 1005,      // SMALLINT[]
-                "text" => 1009,                   // TEXT[]
-                "varchar" => 1015,                // VARCHAR[]
-                "real" | "float4" => 1021,        // REAL[]
-                "double precision" | "float8" => 1022, // FLOAT8[]
-                "numeric" | "decimal" => 1231,    // NUMERIC[]
-                "char" => 1002,                   // CHAR[]
-                "bytea" => 1001,                  // BYTEA[]
-                "date" => 1182,                   // DATE[]
-                "time" => 1183,                   // TIME[]
-                "timestamp" => 1115,              // TIMESTAMP[]
-                "timestamptz" => 1185,            // TIMESTAMPTZ[]
-                "timetz" => 1270,                 // TIMETZ[]
-                "interval" => 1187,               // INTERVAL[]
-                "uuid" => 2951,                   // UUID[]
-                _ => PgType::Text.to_oid(),       // Unknown array type, default to TEXT
+            let inside = &trimmed[open + 1..trimmed.len() - 1];
+            if !inside.is_empty() && !inside.chars().all(|c| c.is_ascii_digit()) {
+                break;
+            }
+            is_array = true;
+            array_base = trimmed[..open].trim_end();
+        }
+        if is_array {
+            let lowered = array_base.to_lowercase();
+            let float_is_real = lowered.strip_prefix("float").is_some_and(|rest| {
+                rest.trim()
+                    .strip_prefix('(')
+                    .and_then(|inner| inner.split(')').next())
+                    .and_then(|n| n.trim().parse::<i32>().ok())
+                    .is_some_and(|p| p <= 24)
+            });
+            // Remove parenthesized modifiers but keep trailing qualifiers
+            // such as WITH TIME ZONE.
+            let mut without_modifiers = String::with_capacity(array_base.len());
+            let mut depth = 0usize;
+            for ch in array_base.chars() {
+                match ch {
+                    '(' => depth += 1,
+                    ')' => depth = depth.saturating_sub(1),
+                    _ if depth == 0 => without_modifiers.push(ch),
+                    _ => {}
+                }
+            }
+            let normalized = without_modifiers
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase();
+            return match normalized.as_str() {
+                "boolean" | "bool" => 1000,
+                "integer" | "int4" | "int" => 1007,
+                "bigint" | "int8" => 1016,
+                "smallint" | "int2" => 1005,
+                "text" => 1009,
+                "varchar" | "character varying" => 1015,
+                "char" | "character" | "bpchar" => PgType::CharArray.to_oid(),
+                "real" | "float4" => 1021,
+                "float" => if float_is_real { 1021 } else { 1022 },
+                "double precision" | "float8" => 1022,
+                "numeric" | "decimal" => 1231,
+                "bytea" => 1001,
+                "date" => 1182,
+                "time" | "time without time zone" => 1183,
+                "timetz" | "time with time zone" => 1270,
+                "timestamp" | "timestamp without time zone" | "datetime" => 1115,
+                "timestamptz" | "timestamp with time zone" => 1185,
+                "interval" => 1187,
+                "uuid" => 2951,
+                "bit" => PgType::BitArray.to_oid(),
+                "bit varying" | "varbit" => PgType::VarbitArray.to_oid(),
+                _ => PgType::Text.to_oid(),
             };
         }
 
@@ -167,15 +207,37 @@ impl SchemaTypeMapper {
         }
         
         let upper_type = pg_type.to_uppercase();
-        
-        // Handle parametric types by removing parameters
-        let base_type = if let Some(paren_pos) = upper_type.find('(') {
-            upper_type[..paren_pos].trim()
-        } else {
-            upper_type.as_str()
-        };
-        
-        match base_type {
+
+        // Remove parenthesized modifiers but retain trailing qualifiers such as
+        // WITH TIME ZONE, then collapse whitespace.
+        let mut without_modifiers = String::with_capacity(upper_type.len());
+        let mut depth = 0usize;
+        for ch in upper_type.chars() {
+            match ch {
+                '(' => depth += 1,
+                ')' => depth = depth.saturating_sub(1),
+                _ if depth == 0 => without_modifiers.push(ch),
+                _ => {}
+            }
+        }
+        let normalized_upper = without_modifiers
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        if normalized_upper == "FLOAT" {
+            let precision = upper_type
+                .find('(')
+                .and_then(|open| upper_type[open + 1..].split(')').next())
+                .and_then(|p| p.trim().parse::<i32>().ok());
+            return if precision.is_some_and(|p| p <= 24) {
+                PgType::Float4.to_oid()
+            } else {
+                PgType::Float8.to_oid()
+            };
+        }
+
+        match normalized_upper.as_str() {
             // Integer types
             "SMALLINT" | "INT2" => PgType::Int2.to_oid(),
             "INTEGER" | "INT" | "INT4" => PgType::Int4.to_oid(),

@@ -769,17 +769,32 @@ impl CreateTableTranslator {
         // Extract the PostgreSQL type (handle multi-word types and parametric types)
         let mut pg_type = parts[1].to_uppercase();
         let mut type_end_idx = 2;
+
+        // Consume a separated modifier before multi-word type detection so
+        // `TIMESTAMP (6) WITH TIME ZONE` sees the `WITH` qualifier.
+        if parts.len() > type_end_idx && parts[type_end_idx].starts_with('(') {
+            let mut combined = pg_type.clone();
+            for (i, part) in parts[type_end_idx..].iter().enumerate() {
+                combined.push_str(part);
+                if part.contains(')') {
+                    type_end_idx = type_end_idx + i + 1;
+                    break;
+                }
+            }
+            pg_type = combined;
+        }
         
         // Handle multi-word types like "TIMESTAMP WITH TIME ZONE", "DOUBLE PRECISION", etc.
-        if parts.len() > 2 {
+        if parts.len() > type_end_idx {
             // Check for known multi-word type patterns
-            let potential_multiword = format!("{} {}", pg_type, parts[2].to_uppercase());
+            let potential_multiword = format!("{} {}", pg_type, parts[type_end_idx].to_uppercase());
             if Self::is_multiword_type_start(&potential_multiword) {
                 let mut combined = pg_type.clone();
-                for (i, part) in parts[2..].iter().enumerate() {
+                let start_idx = type_end_idx;
+                for (i, part) in parts[start_idx..].iter().enumerate() {
                     combined.push(' ');
                     combined.push_str(&part.to_uppercase());
-                    type_end_idx = 2 + i + 1;
+                    type_end_idx = start_idx + i + 1;
                     
                     // Check if we've completed a known multi-word type
                     if Self::is_complete_multiword_type(&combined) {
@@ -855,8 +870,17 @@ impl CreateTableTranslator {
             // 2. INSERT translator converts PostgreSQL syntax to JSON format
             // 3. The conversion happens after constraint validation
             // 4. Array parsing provides sufficient validation
-            
-            (sqlite_type, pg_type.clone())
+
+            let array_pg_type = if pg_type.trim_end().ends_with(']') {
+                pg_type.clone()
+            } else {
+                format!(
+                    "{}{}",
+                    pg_type.trim_end(),
+                    "[]".repeat(dimensions.max(1) as usize)
+                )
+            };
+            (sqlite_type, array_pg_type)
         } else if let Some(conn) = conn {
             // Check if the type is an ENUM
             match EnumMetadata::get_enum_type(conn, &pg_type.to_lowercase()) {
@@ -997,21 +1021,37 @@ impl CreateTableTranslator {
         Ok(result)
     }
     
+    fn strip_type_params_for_match(type_str: &str) -> String {
+        let mut out = String::with_capacity(type_str.len());
+        let mut depth = 0usize;
+        for ch in type_str.chars() {
+            match ch {
+                '(' => depth += 1,
+                ')' if depth > 0 => depth -= 1,
+                _ if depth == 0 => out.push(ch),
+                _ => {}
+            }
+        }
+        out.trim().to_string()
+    }
+
     fn is_multiword_type_start(type_str: &str) -> bool {
+        let normalized = Self::strip_type_params_for_match(type_str);
         let start_patterns = [
             "TIMESTAMP WITH", "TIMESTAMP WITHOUT", "TIME WITH", "TIME WITHOUT",
             "DOUBLE PRECISION", "CHARACTER VARYING", "BIT VARYING"
         ];
-        start_patterns.iter().any(|pattern| type_str.starts_with(pattern))
+        start_patterns.iter().any(|pattern| normalized.starts_with(pattern))
     }
     
     fn is_complete_multiword_type(type_str: &str) -> bool {
+        let normalized = Self::strip_type_params_for_match(type_str);
         let complete_types = [
             "TIMESTAMP WITH TIME ZONE", "TIMESTAMP WITHOUT TIME ZONE",
             "TIME WITH TIME ZONE", "TIME WITHOUT TIME ZONE",
             "DOUBLE PRECISION", "CHARACTER VARYING", "BIT VARYING"
         ];
-        complete_types.contains(&type_str)
+        complete_types.contains(&normalized.as_str())
     }
     
     fn is_constraint_keyword(word: &str) -> bool {

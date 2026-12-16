@@ -126,6 +126,187 @@ impl ArrayTranslator {
         false
     }
     
+    fn find_matching_close_paren(sql: &str, open: usize) -> Option<usize> {
+        let bytes = sql.as_bytes();
+        let mut depth = 0usize;
+        let mut quote: Option<u8> = None;
+        let mut i = open;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if let Some(q) = quote {
+                if b == q {
+                    if i + 1 < bytes.len() && bytes[i + 1] == q {
+                        i += 2;
+                        continue;
+                    }
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            match b {
+                b'\'' | b'"' => quote = Some(b),
+                b'(' => depth += 1,
+                b')' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return Some(i);
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn create_table_column_list(sql: &str) -> Option<(usize, usize)> {
+        let bytes = sql.as_bytes();
+        let mut quote: Option<u8> = None;
+        let mut word = String::new();
+        let mut i = 0usize;
+        let mut depth = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if let Some(q) = quote {
+                if b == q {
+                    if i + 1 < bytes.len() && bytes[i + 1] == q {
+                        i += 2;
+                        continue;
+                    }
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            match b {
+                b'\'' | b'"' => {
+                    if word.eq_ignore_ascii_case("AS") && depth == 0 {
+                        return None;
+                    }
+                    word.clear();
+                    quote = Some(b);
+                }
+                b'(' if depth == 0 => {
+                    if word.eq_ignore_ascii_case("AS") {
+                        return None;
+                    }
+                    let close = Self::find_matching_close_paren(sql, i)?;
+                    return Some((i, close));
+                }
+                _ if b.is_ascii_alphanumeric() || b == b'_' => {
+                    word.push(b as char);
+                }
+                _ => {
+                    if depth == 0 && word.eq_ignore_ascii_case("AS") {
+                        return None;
+                    }
+                    word.clear();
+                }
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn instance_type_position(sql: &str, start: usize, base_depth: usize) -> bool {
+        let bytes = sql.as_bytes();
+        let mut depth = 0usize;
+        let mut segment_start = 0usize;
+        let mut quote: Option<u8> = None;
+        let mut i = 0usize;
+        while i < start && i < bytes.len() {
+            let b = bytes[i];
+            if let Some(q) = quote {
+                if b == q {
+                    if i + 1 < bytes.len() && bytes[i + 1] == q {
+                        i += 2;
+                        continue;
+                    }
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            match b {
+                b'\'' | b'"' => quote = Some(b),
+                b'(' => depth += 1,
+                b')' => depth = depth.saturating_sub(1),
+                b',' if depth == base_depth => segment_start = i + 1,
+                _ => {}
+            }
+            i += 1;
+        }
+
+        const EXPR_KEYWORDS: &[&str] = &[
+            "CHECK", "DEFAULT", "GENERATED", "COLLATE", "REFERENCES",
+            "PRIMARY", "UNIQUE", "CONSTRAINT",
+        ];
+        let prefix = &sql[segment_start..start];
+        let bytes = prefix.as_bytes();
+        let mut quote: Option<u8> = None;
+        let mut word = String::new();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if let Some(q) = quote {
+                if b == q {
+                    if i + 1 < bytes.len() && bytes[i + 1] == q {
+                        i += 2;
+                        continue;
+                    }
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'\'' || b == b'"' {
+                if EXPR_KEYWORDS.contains(&word.as_str()) {
+                    return false;
+                }
+                word.clear();
+                quote = Some(b);
+                i += 1;
+                continue;
+            }
+            if b.is_ascii_alphanumeric() || b == b'_' {
+                word.push((b as char).to_ascii_uppercase());
+            } else {
+                if EXPR_KEYWORDS.contains(&word.as_str()) {
+                    return false;
+                }
+                word.clear();
+            }
+            i += 1;
+        }
+        !EXPR_KEYWORDS.contains(&word.as_str())
+    }
+
+    pub(crate) fn is_type_position(sql: &str, start: usize) -> bool {
+        let prefix = sql
+            .trim_start()
+            .chars()
+            .take(32)
+            .collect::<String>()
+            .to_ascii_lowercase();
+        if prefix.starts_with("create temp table")
+            || prefix.starts_with("create temporary table")
+            || prefix.starts_with("create table")
+        {
+            let Some((open, close)) = Self::create_table_column_list(sql) else {
+                return false;
+            };
+            if start < open || start > close {
+                return false;
+            }
+            Self::instance_type_position(sql, start, 1)
+        } else if prefix.starts_with("alter table") {
+            Self::instance_type_position(sql, start, 0)
+        } else {
+            false
+        }
+    }
+
     /// Translate array operators in SQL statement
     pub fn translate_array_operators(sql: &str) -> Result<String, PgSqliteError> {
         // Early exit: if no array functions/operators detected, return unchanged
@@ -251,35 +432,87 @@ impl ArrayTranslator {
     }
     
     /// Translate array subscript access: array[1] -> json_extract(array, '$[0]')
+    fn is_in_quoted_literal(sql: &str, position: usize) -> bool {
+        let bytes = sql.as_bytes();
+        let mut in_single = false;
+        let mut in_double = false;
+        let mut i = 0;
+        while i < position && i < bytes.len() {
+            match bytes[i] {
+                b'\'' if in_single => {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                        i += 1;
+                    } else {
+                        in_single = false;
+                    }
+                }
+                b'\'' if !in_double => in_single = true,
+                b'"' if in_double => {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                        i += 1;
+                    } else {
+                        in_double = false;
+                    }
+                }
+                b'"' if !in_single => in_double = true,
+                _ => {}
+            }
+            i += 1;
+        }
+        in_single || in_double
+    }
+
     fn translate_array_subscript(sql: &str) -> Result<String, PgSqliteError> {
-        let mut result = sql.to_string();
-        
-        while let Some(captures) = ARRAY_SUBSCRIPT_REGEX.captures(&result) {
+        let mut replacements = Vec::new();
+        for captures in ARRAY_SUBSCRIPT_REGEX.captures_iter(sql) {
+            let Some(full) = captures.get(0) else { continue };
+            if Self::is_in_quoted_literal(sql, full.start()) {
+                continue;
+            }
+            if Self::is_type_position(sql, full.start()) {
+                continue;
+            }
             let array_col = &captures[1];
             let index: usize = captures[2].parse().unwrap_or(1);
             // PostgreSQL arrays are 1-based, JSON arrays are 0-based
             let json_index = if index > 0 { index - 1 } else { 0 };
-            
-            let replacement = format!("json_extract({array_col}, '$[{json_index}]')");
-            result = result.replace(&captures[0], &replacement);
+            replacements.push((
+                full.start(),
+                full.end(),
+                format!("json_extract({array_col}, '$[{json_index}]')"),
+            ));
         }
-        
+        let mut result = sql.to_string();
+        for (start, end, replacement) in replacements.into_iter().rev() {
+            result.replace_range(start..end, &replacement);
+        }
         Ok(result)
     }
     
     /// Translate array slice access: array[1:3] -> array_slice(array, 1, 3)
     fn translate_array_slice(sql: &str) -> Result<String, PgSqliteError> {
-        let mut result = sql.to_string();
-        
-        while let Some(captures) = ARRAY_SLICE_REGEX.captures(&result) {
+        let mut replacements = Vec::new();
+        for captures in ARRAY_SLICE_REGEX.captures_iter(sql) {
+            let Some(full) = captures.get(0) else { continue };
+            if Self::is_in_quoted_literal(sql, full.start()) {
+                continue;
+            }
+            if Self::is_type_position(sql, full.start()) {
+                continue;
+            }
             let array_col = &captures[1];
             let start = &captures[2];
             let end = &captures[3];
-            
-            let replacement = format!("array_slice({array_col}, {start}, {end})");
-            result = result.replace(&captures[0], &replacement);
+            replacements.push((
+                full.start(),
+                full.end(),
+                format!("array_slice({array_col}, {start}, {end})"),
+            ));
         }
-        
+        let mut result = sql.to_string();
+        for (start, end, replacement) in replacements.into_iter().rev() {
+            result.replace_range(start..end, &replacement);
+        }
         Ok(result)
     }
     
@@ -1009,5 +1242,42 @@ mod tests {
         let sql = "SELECT ARRAY['new'] || tags AS extended";
         let result = ArrayTranslator::translate_array_operators(sql).unwrap();
         assert!(result.contains("[\"new\"]"));
+    }
+}
+#[cfg(test)]
+mod issue107_tests {
+    use super::*;
+
+    #[test]
+    fn bounded_array_types_are_not_subscripts() {
+        let ddl = "CREATE TABLE t (a INTEGER[3], b TEXT[2][4])";
+        assert_eq!(
+            ArrayTranslator::translate_array_operators(ddl).unwrap(),
+            ddl
+        );
+
+        let insert = "INSERT INTO __pgsqlite_schema VALUES ('t', 'a', 'INTEGER[3]', 'TEXT')";
+        assert_eq!(
+            ArrayTranslator::translate_array_operators(insert).unwrap(),
+            insert
+        );
+
+        let view = "CREATE TEMP VIEW v AS SELECT tags[1] FROM t";
+        let translated = ArrayTranslator::translate_array_operators(view).unwrap();
+        assert!(translated.contains("json_extract(tags, '$[0]')"));
+
+        let alter = "ALTER TABLE t ADD COLUMN b INTEGER[] CHECK (b[1] > 0)";
+        let translated = ArrayTranslator::translate_array_operators(alter).unwrap();
+        assert!(translated.contains("json_extract(b, '$[0]')"), "{translated}");
+
+        let quoted_paren = "CREATE TEMP TABLE t (note TEXT DEFAULT ')', b INTEGER[3])";
+        assert_eq!(
+            ArrayTranslator::translate_array_operators(quoted_paren).unwrap(),
+            quoted_paren
+        );
+
+        let ctas = "CREATE TABLE copy AS SELECT tags[1] FROM source";
+        let translated = ArrayTranslator::translate_array_operators(ctas).unwrap();
+        assert!(translated.contains("json_extract(tags, '$[0]')"), "{translated}");
     }
 }

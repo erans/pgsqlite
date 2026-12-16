@@ -571,6 +571,153 @@ async fn string_literals_containing_schema_qualifiers_survive() {
     assert_eq!(row.get::<_, &str>(0), "it's information_schema.tables");
 }
 
+#[tokio::test]
+async fn character_octet_length_and_udt_name_match_postgresql() {
+    let server = setup_test_server().await;
+    let client = &server.client;
+
+    client
+        .simple_query(
+            "CREATE TABLE udt_probe (
+                id INTEGER,
+                nick VARCHAR(50),
+                note TEXT,
+                tags TEXT[],
+                nums INTEGER[],
+                amount NUMERIC(10,2),
+                flag BOOLEAN,
+                code CHAR,
+                matrix INTEGER[][],
+                bits BIT(8),
+                bitflags BIT VARYING(32),
+                bitarr BIT VARYING(4)[],
+                bounded INTEGER[3],
+                bounded2 INTEGER[3][4],
+                ts6 TIMESTAMP(6) WITH TIME ZONE,
+                time6 TIME(6) WITH TIME ZONE,
+                ts_space TIMESTAMP (6) WITH TIME ZONE,
+                time_space TIME (6) WITH TIME ZONE,
+                f24 FLOAT(24),
+                f25 FLOAT(25),
+                f24arr FLOAT(24)[],
+                tsarr TIMESTAMP(6) WITH TIME ZONE[],
+                charr CHARACTER[],
+                spaced_ts TIMESTAMP (6) WITH TIME ZONE [],
+                spaced_int INTEGER [3],
+                spaced_text TEXT [][]
+            )",
+        )
+        .await
+        .unwrap();
+
+    let rows = client
+        .query(
+            "SELECT column_name, character_maximum_length, character_octet_length, udt_name \
+             FROM information_schema.columns WHERE table_name = 'udt_probe' \
+             ORDER BY ordinal_position",
+            &[],
+        )
+        .await
+        .unwrap();
+
+    let got: Vec<(String, Option<i32>, Option<i32>, String)> = rows
+        .iter()
+        .map(|r| {
+            (
+                r.get::<_, String>(0),
+                r.get::<_, Option<i32>>(1),
+                r.get::<_, Option<i32>>(2),
+                r.get::<_, String>(3),
+            )
+        })
+        .collect();
+
+    assert_eq!(
+        got,
+        vec![
+            ("id".to_string(), None, None, "int4".to_string()),
+            ("nick".to_string(), Some(50), Some(200), "varchar".to_string()),
+            ("note".to_string(), None, Some(1_073_741_824), "text".to_string()),
+            ("tags".to_string(), None, None, "_text".to_string()),
+            ("nums".to_string(), None, None, "_int4".to_string()),
+            ("amount".to_string(), None, None, "numeric".to_string()),
+            ("flag".to_string(), None, None, "bool".to_string()),
+            ("code".to_string(), Some(1), Some(4), "bpchar".to_string()),
+            ("matrix".to_string(), None, None, "_int4".to_string()),
+            ("bits".to_string(), None, None, "bit".to_string()),
+            ("bitflags".to_string(), None, None, "varbit".to_string()),
+            ("bitarr".to_string(), None, None, "_varbit".to_string()),
+            ("bounded".to_string(), None, None, "_int4".to_string()),
+            ("bounded2".to_string(), None, None, "_int4".to_string()),
+            ("ts6".to_string(), None, None, "timestamptz".to_string()),
+            ("time6".to_string(), None, None, "timetz".to_string()),
+            ("ts_space".to_string(), None, None, "timestamptz".to_string()),
+            ("time_space".to_string(), None, None, "timetz".to_string()),
+            ("f24".to_string(), None, None, "float4".to_string()),
+            ("f25".to_string(), None, None, "float8".to_string()),
+            ("f24arr".to_string(), None, None, "_float4".to_string()),
+            ("tsarr".to_string(), None, None, "_timestamptz".to_string()),
+            ("charr".to_string(), None, None, "_bpchar".to_string()),
+            ("spaced_ts".to_string(), None, None, "_timestamptz".to_string()),
+            ("spaced_int".to_string(), None, None, "_int4".to_string()),
+            ("spaced_text".to_string(), None, None, "_text".to_string()),
+        ]
+    );
+
+    let stmt = client
+        .prepare("SELECT bounded, bounded2, matrix, f24arr, tsarr, f24, bits, bitflags, bitarr, charr, spaced_ts, spaced_int, spaced_text, ts6, time6 FROM udt_probe")
+        .await
+        .unwrap();
+    assert_eq!(stmt.columns()[0].type_().oid(), 1007);
+    assert_eq!(stmt.columns()[1].type_().oid(), 1007);
+    assert_eq!(stmt.columns()[2].type_().oid(), 1007);
+    assert_eq!(stmt.columns()[3].type_().oid(), 1021);
+    assert_eq!(stmt.columns()[4].type_().oid(), 1185);
+    assert_eq!(stmt.columns()[5].type_().oid(), 700);
+    assert_eq!(stmt.columns()[6].type_().oid(), 1560);
+    assert_eq!(stmt.columns()[7].type_().oid(), 1562);
+    assert_eq!(stmt.columns()[8].type_().oid(), 1563);
+    assert_eq!(stmt.columns()[9].type_().oid(), 1014);
+    assert_eq!(stmt.columns()[10].type_().oid(), 1185);
+    assert_eq!(stmt.columns()[11].type_().oid(), 1007);
+    assert_eq!(stmt.columns()[12].type_().oid(), 1009);
+    assert_eq!(stmt.columns()[13].type_().oid(), 1184);
+    assert_eq!(stmt.columns()[14].type_().oid(), 1266);
+
+    let time_storage: String = client
+        .query_one(
+            "SELECT type FROM pragma_table_info('udt_probe') WHERE name = 'time6'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(time_storage, "INTEGER");
+}
+
+#[tokio::test]
+async fn enum_udt_schema_and_name_use_enum_namespace() {
+    let server = setup_test_server().await;
+    let client = &server.client;
+
+    client.simple_query("CREATE TYPE mood AS ENUM ('happy', 'sad')").await.unwrap();
+    client.simple_query("CREATE TABLE enum_udt_probe (m mood, m2 mood[][], m3 mood[2])").await.unwrap();
+
+    let rows = client.query(
+        "SELECT column_name, data_type, udt_schema, udt_name FROM information_schema.columns \
+         WHERE table_name = 'enum_udt_probe' ORDER BY ordinal_position",
+        &[],
+    ).await.unwrap();
+    let got: Vec<(String, String, String, String)> = rows.iter().map(|row| {
+        (row.get::<_, String>(0), row.get::<_, String>(1), row.get::<_, String>(2), row.get::<_, String>(3))
+    }).collect();
+    assert_eq!(got, vec![
+        ("m".to_string(), "USER-DEFINED".to_string(), "public".to_string(), "mood".to_string()),
+        ("m2".to_string(), "ARRAY".to_string(), "public".to_string(), "_mood".to_string()),
+        ("m3".to_string(), "ARRAY".to_string(), "public".to_string(), "_mood".to_string()),
+    ]);
+}
+
 /// PostgreSQL reports radix 2 for the binary-precision numeric types and 10
 /// only for numeric/decimal. v29 first reported 10 for every typed precision.
 #[tokio::test]

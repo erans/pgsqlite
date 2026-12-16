@@ -120,6 +120,14 @@ impl DateTimeTranslator {
         // Wrap SQLite time() function to convert to microseconds since midnight (INTEGER)
         result = TIME_FUNCTION_PATTERN.replace_all(&result, |caps: &regex::Captures| {
             let args = &caps[1];
+            // TIME(6) in a column type declaration is a precision modifier, not a function call.
+            if args.trim().chars().all(|c| c.is_ascii_digit())
+                && caps.get(0).is_some_and(|m| {
+                    super::array_translator::ArrayTranslator::is_type_position(query, m.start())
+                })
+            {
+                return caps[0].to_string();
+            }
             format!("CAST((strftime('%s', '2000-01-01 ' || time({args})) - strftime('%s', '2000-01-01')) * 1000000 AS INTEGER)")
         }).to_string();
         
@@ -128,6 +136,13 @@ impl DateTimeTranslator {
         let is_create_table = query_upper.contains("CREATE TABLE");
         result = DATETIME_FUNCTION_PATTERN.replace_all(&result, |caps: &regex::Captures| {
             let args = &caps[1];
+            if args.trim().chars().all(|c| c.is_ascii_digit())
+                && caps.get(0).is_some_and(|m| {
+                    super::array_translator::ArrayTranslator::is_type_position(query, m.start())
+                })
+            {
+                return caps[0].to_string();
+            }
             // Don't process datetime('now') - leave it as-is for CREATE TABLE DEFAULT
             if args.trim() == "'now'" && is_create_table {
                 format!("datetime({args})")
@@ -362,5 +377,28 @@ mod tests {
         assert_eq!(DateTimeTranslator::parse_interval_to_seconds("1 week"), Some(604_800_000_000.0));
         assert_eq!(DateTimeTranslator::parse_interval_to_seconds("1 month"), Some(2_592_000_000_000.0));
         assert_eq!(DateTimeTranslator::parse_interval_to_seconds("1 year"), Some(31_536_000_000_000.0));
+    }
+}
+
+#[cfg(test)]
+mod issue107_tests {
+    use super::*;
+
+    #[test]
+    fn numeric_datetime_functions_still_translate_outside_type_declarations() {
+        assert!(DateTimeTranslator::translate_query("SELECT datetime(2451545)").contains("CAST"));
+        assert!(DateTimeTranslator::translate_query("SELECT time(2451545)").contains("CAST"));
+        assert_eq!(
+            DateTimeTranslator::translate_query("CREATE TABLE t (x TIME(6) WITH TIME ZONE)"),
+            "CREATE TABLE t (x TIME(6) WITH TIME ZONE)"
+        );
+        assert_eq!(
+            DateTimeTranslator::translate_query("ALTER TABLE t ADD COLUMN x DATETIME(6)"),
+            "ALTER TABLE t ADD COLUMN x DATETIME(6)"
+        );
+        assert!(
+            DateTimeTranslator::translate_query("CREATE TABLE c AS SELECT datetime(2451545)")
+                .contains("CAST")
+        );
     }
 }

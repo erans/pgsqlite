@@ -514,6 +514,20 @@ impl TypeMapper {
         }
         
         let normalized = pg_type.to_uppercase();
+
+        // Remove parenthesized precision/length modifiers for base-type matching,
+        // so TIMESTAMP(6) WITH TIME ZONE still matches the timestamp spelling.
+        let mut compact = String::with_capacity(normalized.len());
+        let mut depth = 0usize;
+        for ch in normalized.chars() {
+            match ch {
+                '(' => depth += 1,
+                ')' if depth > 0 => depth -= 1,
+                _ if depth == 0 => compact.push(ch),
+                _ => {}
+            }
+        }
+        let compact = compact.trim().to_string();
         
         // Handle parametric types
         if normalized.contains('(')
@@ -525,31 +539,39 @@ impl TypeMapper {
                     "NUMERIC" | "DECIMAL" | "BIT" => {
                         return Some(base_trimmed.to_lowercase());
                     }
+                    "FLOAT" => {
+                        let precision = normalized[normalized.find('(').unwrap() + 1..]
+                            .split(')')
+                            .next()
+                            .and_then(|p| p.trim().parse::<i32>().ok());
+                        return Some(if precision.is_some_and(|p| p <= 24) {
+                            "real".to_string()
+                        } else {
+                            "double precision".to_string()
+                        });
+                    }
                     _ => {}
                 }
             }
         
-        // Handle multi-word types
-        if normalized.starts_with("DOUBLE PRECISION") {
-            return Some("double precision".to_string());
-        }
-        if normalized.starts_with("TIME WITH TIME ZONE") {
-            return Some("time with time zone".to_string());
-        }
-        if normalized.starts_with("TIME WITHOUT TIME ZONE") {
-            return Some("time without time zone".to_string());
-        }
-        if normalized.starts_with("TIMESTAMP WITH TIME ZONE") {
-            return Some("timestamp with time zone".to_string());
-        }
-        if normalized.starts_with("TIMESTAMP WITHOUT TIME ZONE") {
-            return Some("timestamp without time zone".to_string());
-        }
-        if normalized.starts_with("CHARACTER VARYING") {
-            return Some("character varying".to_string());
-        }
-        if normalized.starts_with("BIT VARYING") {
-            return Some("bit varying".to_string());
+        // Handle multi-word and unqualified compact types
+        match compact.as_str() {
+            "DOUBLE PRECISION" => return Some("double precision".to_string()),
+            "TIME WITH TIME ZONE" | "TIMETZ" => {
+                return Some("time with time zone".to_string())
+            }
+            "TIME WITHOUT TIME ZONE" | "TIME" => {
+                return Some("time without time zone".to_string())
+            }
+            "TIMESTAMP WITH TIME ZONE" | "TIMESTAMPTZ" => {
+                return Some("timestamp with time zone".to_string())
+            }
+            "TIMESTAMP WITHOUT TIME ZONE" | "TIMESTAMP" | "DATETIME" => {
+                return Some("timestamp without time zone".to_string())
+            }
+            "CHARACTER VARYING" => return Some("character varying".to_string()),
+            "BIT VARYING" | "VARBIT" => return Some("bit varying".to_string()),
+            _ => {}
         }
         
         None
