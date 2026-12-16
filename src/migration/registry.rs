@@ -41,6 +41,7 @@ lazy_static! {
         register_v32_canonical_relation_oids(&mut registry);
         register_v33_pg_proc_comment_oids(&mut registry);
         register_v34_info_schema_column_lengths(&mut registry);
+        register_v35_pg_attribute_full_view(&mut registry);
 
         registry
     };
@@ -4167,6 +4168,84 @@ CREATE VIEW information_schema_columns AS
         ]),
         down: None,
         dependencies: vec![33],
+    });
+}
+
+/// Version 35: expose handler-compatible pg_attribute columns from SQLite.
+fn register_v35_pg_attribute_full_view(registry: &mut BTreeMap<u32, Migration>) {
+    registry.insert(35, Migration {
+        version: 35,
+        name: "pg_attribute_full_view",
+        description: "Expose atttypmod, attlen, attbyval, attstorage, attalign and adsrc in pg_attribute",
+        up: MigrationAction::SqlBatch(&[
+            r#"DROP VIEW IF EXISTS pg_attribute"#,
+            r#"
+            CREATE VIEW pg_attribute AS
+            SELECT
+                CAST(__pgsqlite_table_oid(m.name) AS TEXT) as attrelid,
+                p.cid + 1 as attnum,
+                p.name as attname,
+                CASE
+                    WHEN p.type LIKE '%INT%' THEN 23
+                    WHEN p.type = 'TEXT' THEN 25
+                    WHEN p.type = 'REAL' THEN 700
+                    WHEN p.type = 'BLOB' THEN 17
+                    WHEN p.type LIKE '%CHAR%' THEN 1043
+                    WHEN p.type = 'BOOLEAN' THEN 16
+                    WHEN p.type = 'DATE' THEN 1082
+                    WHEN p.type LIKE 'TIME%' THEN 1083
+                    WHEN p.type LIKE 'TIMESTAMP%' THEN 1114
+                    ELSE 25
+                END as atttypid,
+                -1 as attstattarget,
+                __pgsqlite_attlen(COALESCE(s.pg_type, p.type)) as attlen,
+                0 as attndims,
+                -1 as attcacheoff,
+                __pgsqlite_atttypmod(COALESCE(s.pg_type, p.type)) as atttypmod,
+                'f' as attbyval,
+                'p' as attstorage,
+                'i' as attalign,
+                CASE WHEN p."notnull" = 1 THEN 't' ELSE 'f' END as attnotnull,
+                CASE
+                    WHEN EXISTS (
+                        SELECT 1 FROM pg_attrdef def
+                        WHERE def.adrelid = CAST(__pgsqlite_table_oid(m.name) AS TEXT)
+                        AND def.adnum = CAST(p.cid + 1 AS TEXT)
+                    ) THEN 't'
+                    ELSE 'f'
+                END as atthasdef,
+                'f' as atthasmissing,
+                CASE WHEN p.type LIKE '%INT%' AND p.pk = 1 THEN 'd' ELSE '' END as attidentity,
+                '' as attgenerated,
+                'f' as attisdropped,
+                't' as attislocal,
+                0 as attinhcount,
+                '' as attcollation,
+                '' as attacl,
+                '' as attoptions,
+                '' as attfdwoptions,
+                '' as attmissingval,
+                COALESCE((
+                    SELECT def.adsrc FROM pg_attrdef def
+                    WHERE def.adrelid = CAST(__pgsqlite_table_oid(m.name) AS TEXT)
+                    AND def.adnum = CAST(p.cid + 1 AS TEXT)
+                ), '') as adsrc
+            FROM pragma_table_info(m.name) p
+            JOIN sqlite_master m ON m.type = 'table'
+            LEFT JOIN __pgsqlite_schema s
+                ON s.table_name = m.name AND s.column_name = p.name
+            WHERE m.type = 'table'
+              AND m.name NOT LIKE 'sqlite_%'
+              AND m.name NOT LIKE '__pgsqlite_%'
+            "#,
+            r#"
+            UPDATE __pgsqlite_metadata
+            SET value = '35', updated_at = strftime('%s', 'now')
+            WHERE key = 'schema_version';
+            "#,
+        ]),
+        down: None,
+        dependencies: vec![34],
     });
 }
 

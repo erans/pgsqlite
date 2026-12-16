@@ -23,7 +23,7 @@ fn test_fresh_database_migration() {
     
     // Should apply all migrations
     assert_eq!(applied.len(), MIGRATIONS.len());
-    assert_eq!(applied, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34]);
+    assert_eq!(applied, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35]);
 
     // Verify schema version
     let conn = runner.into_connection();
@@ -32,7 +32,7 @@ fn test_fresh_database_migration() {
         [],
         |row| row.get(0)
     ).unwrap();
-    assert_eq!(version, "34");
+    assert_eq!(version, "35");
 
     // Now check should pass
     let runner2 = MigrationRunner::new(conn);
@@ -68,7 +68,7 @@ fn test_idempotent_migrations() {
     let conn = Connection::open(&db_path).unwrap();
     let mut runner = MigrationRunner::new(conn);
     let applied = runner.run_pending_migrations().unwrap();
-    assert_eq!(applied.len(), 34);
+    assert_eq!(applied.len(), 35);
     drop(runner);
     
     // Second run - should apply nothing
@@ -109,8 +109,8 @@ fn test_existing_schema_detection() {
     let mut runner = MigrationRunner::new(conn);
     let applied = runner.run_pending_migrations().unwrap();
     
-    // Should recognize existing schema as version 1 and only apply versions 2-34
-    assert_eq!(applied.len(), 33);
+    // Should recognize existing schema as version 1 and only apply versions 2-35
+    assert_eq!(applied.len(), 34);
     assert_eq!(applied[0], 2);
     assert_eq!(applied[1], 3);
     assert_eq!(applied[2], 4);
@@ -130,6 +130,7 @@ fn test_existing_schema_detection() {
     assert_eq!(applied[30], 32);
     assert_eq!(applied[31], 33);
     assert_eq!(applied[32], 34);
+    assert_eq!(applied[33], 35);
 
     // Verify final version
     let conn = runner.into_connection();
@@ -138,7 +139,7 @@ fn test_existing_schema_detection() {
         [],
         |row| row.get(0)
     ).unwrap();
-    assert_eq!(version, "34");
+    assert_eq!(version, "35");
     
     // Now check should pass
     let runner2 = MigrationRunner::new(conn);
@@ -163,7 +164,7 @@ fn test_migration_history() {
     .unwrap()
     .collect::<Result<Vec<_>, _>>().unwrap();
     
-    assert_eq!(migrations.len(), 34);
+    assert_eq!(migrations.len(), 35);
     assert_eq!(migrations[0], (1, "initial_schema".to_string(), "completed".to_string()));
     assert_eq!(migrations[1], (2, "enum_type_support".to_string(), "completed".to_string()));
     assert_eq!(migrations[2], (3, "datetime_timezone_support".to_string(), "completed".to_string()));
@@ -181,6 +182,7 @@ fn test_migration_history() {
     assert_eq!(migrations[31], (32, "canonical_relation_oids".to_string(), "completed".to_string()));
     assert_eq!(migrations[32], (33, "pg_proc_comment_oids".to_string(), "completed".to_string()));
     assert_eq!(migrations[33], (34, "info_schema_column_lengths".to_string(), "completed".to_string()));
+    assert_eq!(migrations[34], (35, "pg_attribute_full_view".to_string(), "completed".to_string()));
 }
 
 #[test] 

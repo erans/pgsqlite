@@ -160,8 +160,9 @@ impl PgAttributeHandler {
         }
         const AGGREGATES: &[&str] = &[
             "count", "sum", "avg", "min", "max", "array_agg", "string_agg",
-            "json_agg", "jsonb_agg", "bool_and", "bool_or", "every",
-            "bit_and", "bit_or",
+            "json_agg", "jsonb_agg", "json_object_agg", "jsonb_object_agg",
+            "json_group_array", "json_group_object", "group_concat",
+            "bool_and", "bool_or", "every", "bit_and", "bit_or",
         ];
         fn expr_has_aggregate(expr: &Expr) -> bool {
             use sqlparser::ast::{CaseWhen, FunctionArg, FunctionArgExpr};
@@ -551,8 +552,50 @@ fn extract_table_filter(select: &Select) -> Option<String> {
     None
 }
 
-fn extract_table_from_expr(expr: &Expr) -> Option<String> {
+fn is_relname_expr(expr: &Expr) -> bool {
     match expr {
+        Expr::Identifier(ident) => ident.value.eq_ignore_ascii_case("relname"),
+        Expr::CompoundIdentifier(parts) => parts
+            .last()
+            .is_some_and(|p| p.value.eq_ignore_ascii_case("relname")),
+        Expr::Nested(expr) => is_relname_expr(expr),
+        _ => false,
+    }
+}
+
+fn extract_table_from_where(expr: &Expr) -> Option<String> {
+    use sqlparser::ast::BinaryOperator;
+    match expr {
+        Expr::Nested(inner) => extract_table_from_where(inner),
+        Expr::BinaryOp { left, op: BinaryOperator::And, right } => {
+            let candidates = [
+                extract_table_from_where(left),
+                extract_table_from_where(right),
+            ];
+            let mut unique: Option<String> = None;
+            for candidate in candidates.into_iter().flatten() {
+                match &unique {
+                    Some(existing) if !existing.eq_ignore_ascii_case(&candidate) => return None,
+                    None => unique = Some(candidate),
+                    _ => {}
+                }
+            }
+            unique
+        }
+        Expr::BinaryOp { op: BinaryOperator::Or, .. } => None,
+        Expr::BinaryOp { left, op: BinaryOperator::Eq, right } if is_relname_expr(left) => {
+            if let Expr::Value(sqlparser::ast::ValueWithSpan {
+                value: SqlValue::SingleQuotedString(s), ..
+            }) = right.as_ref() {
+                return Some(s.clone());
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn extract_table_from_expr(expr: &Expr) -> Option<String> {    match expr {
         Expr::BinaryOp { left, op, right } => {
             if matches!(op, sqlparser::ast::BinaryOperator::Eq) {
                 let is_attrelid = match left.as_ref() {
@@ -593,7 +636,7 @@ fn extract_table_from_expr(expr: &Expr) -> Option<String> {
                             if let Some(select) = subquery.body.as_select() {
                                 debug!("extract_table_from_expr: processing subquery SELECT");
                                 if let Some(subquery_where) = &select.selection {
-                                    return extract_table_from_expr(subquery_where);
+                                    return extract_table_from_where(subquery_where);
                                 }
                             }
                         }
@@ -605,7 +648,7 @@ fn extract_table_from_expr(expr: &Expr) -> Option<String> {
                         if let Some(select) = subquery.body.as_select() {
                             debug!("extract_table_from_expr: processing direct subquery SELECT");
                             if let Some(subquery_where) = &select.selection {
-                                return extract_table_from_expr(subquery_where);
+                                return extract_table_from_where(subquery_where);
                             }
                         }
                     }

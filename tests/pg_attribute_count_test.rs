@@ -70,6 +70,18 @@ async fn test_pg_attribute_count_star() {
         all[0].get::<_, i64>(0) - 2
     );
 
+    let typmod_count = server.client.query(
+        "SELECT COUNT(*) FROM pg_attribute WHERE atttypmod = -1 AND attlen = 4",
+        &[],
+    ).await.expect("atttypmod/attlen predicate count should succeed");
+    assert!(typmod_count[0].get::<_, i64>(0) > 0);
+
+    let json_agg = server.client.query(
+        "SELECT json_object_agg(attname, attnum) FROM pg_attribute",
+        &[],
+    ).await.expect("json_object_agg should fall back to SQLite view");
+    assert_eq!(json_agg.len(), 1);
+
     let aliased_stmt = server.client
         .prepare("SELECT COUNT(*) AS total FROM pg_attribute")
         .await.expect("aliased count prepare should succeed");

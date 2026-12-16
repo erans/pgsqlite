@@ -91,6 +91,37 @@ fn split_modifier(upper: &str) -> (&str, Vec<&str>, &str) {
     }
 }
 
+/// PostgreSQL `pg_attribute.attlen` for a declared type (handler-compatible).
+pub fn pg_attlen(pg_type: &str) -> i32 {
+    match pg_column_info(pg_type).udt_name.as_str() {
+        "int2" => 2,
+        "int4" => 4,
+        "int8" => 8,
+        "float4" => 4,
+        "float8" => 8,
+        "bool" => 1,
+        "date" => 4,
+        "time" | "timetz" | "timestamp" | "timestamptz" => 8,
+        "uuid" => 16,
+        _ => -1,
+    }
+}
+
+/// PostgreSQL `pg_attribute.atttypmod` for a declared type (handler-compatible).
+pub fn pg_atttypmod(pg_type: &str) -> i32 {
+    let info = pg_column_info(pg_type);
+    if matches!(info.udt_name.as_str(), "varchar" | "bpchar") {
+        return info.character_maximum_length.map_or(-1, |n| n + 4);
+    }
+    if info.udt_name == "numeric"
+        && let Some(precision) = info.numeric_precision
+    {
+        let scale = info.numeric_scale.unwrap_or(0);
+        return ((precision << 16) | scale) + 4;
+    }
+    -1
+}
+
 pub fn pg_column_info(pg_type: &str) -> PgColumnInfo {
     let upper = pg_type.trim().to_uppercase();
 
