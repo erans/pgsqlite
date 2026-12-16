@@ -679,7 +679,7 @@ pub fn register_system_functions(conn: &Connection) -> Result<()> {
             match ctx.get_raw(0).data_type() {
                 rusqlite::types::Type::Text => {
                     let raw: String = ctx.get(0)?;
-                    Ok(Some(relname_to_oid_string(&raw)))
+                    Ok(Some(relname_to_oid_string(ctx, &raw)))
                 }
                 _ => Ok(Option::<String>::None),
             }
@@ -698,7 +698,7 @@ pub fn register_system_functions(conn: &Connection) -> Result<()> {
             match ctx.get_raw(0).data_type() {
                 rusqlite::types::Type::Text => {
                     let raw: String = ctx.get(0)?;
-                    Ok(Some(relname_to_oid_string(&raw)))
+                    Ok(Some(relname_to_oid_string(ctx, &raw)))
                 }
                 _ => Ok(Option::<String>::None),
             }
@@ -715,7 +715,7 @@ pub fn register_system_functions(conn: &Connection) -> Result<()> {
             match ctx.get_raw(0).data_type() {
                 rusqlite::types::Type::Text => {
                     let raw: String = ctx.get(0)?;
-                    Ok(Some(relname_to_oid_string(&raw)))
+                    Ok(Some(relname_to_oid_string(ctx, &raw)))
                 }
                 _ => Ok(Option::<String>::None),
             }
@@ -740,7 +740,7 @@ pub fn register_system_functions(conn: &Connection) -> Result<()> {
                         "public" => "2200".to_string(),
                         "information_schema" => "13000".to_string(),
                         "pg_toast" => "99".to_string(),
-                        _ => relname_to_oid_string(&raw),
+                        _ => relname_to_oid_string(ctx, &raw),
                     };
                     Ok(Some(oid))
                 }
@@ -1276,9 +1276,19 @@ fn strip_relation_name(raw: &str) -> String {
 
 /// PATCH v16: `to_regclass()` must use the same canonical relation OID as the
 /// pg_class view, otherwise clients joining to pg_attribute get zero rows.
-fn relname_to_oid_string(raw: &str) -> String {
+fn relname_to_oid_string(ctx: &rusqlite::functions::Context<'_>, raw: &str) -> String {
     let name = strip_relation_name(raw);
-    crate::utils::generate_table_oid(&name).to_string()
+    let oid = unsafe {
+        ctx.get_connection()
+            .ok()
+            .and_then(|conn| {
+                crate::catalog::oid_registry::lookup_relation_oid(&conn, &name)
+                    .ok()
+                    .flatten()
+            })
+    }
+    .unwrap_or_else(|| crate::utils::generate_table_oid(&name));
+    oid.to_string()
 }
 
 /// PATCH v16: current_setting() 支持的 GUC。未知名字返回 None（-> SQL NULL），

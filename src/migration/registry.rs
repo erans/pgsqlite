@@ -3504,6 +3504,7 @@ fn register_v32_canonical_relation_oids(registry: &mut BTreeMap<u32, Migration>)
 }
 
 fn migrate_v32_canonical_relation_oids(conn: &rusqlite::Connection) -> anyhow::Result<()> {
+    crate::catalog::oid_registry::register_sqlite_relations(conn)?;
     let catalog_tables: i64 = conn.query_row(
         "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'
          AND name IN ('pg_constraint', 'pg_attrdef', 'pg_index', 'pg_depend')",
@@ -3548,8 +3549,8 @@ fn migrate_v32_canonical_relation_oids(conn: &rusqlite::Connection) -> anyhow::R
             rows.collect::<std::result::Result<Vec<_>, rusqlite::Error>>()?
         };
         for (index_name, table_name, create_sql) in internal_indexes {
-            let index_oid = crate::utils::generate_table_oid(&index_name).to_string();
-            let table_oid = crate::utils::generate_table_oid(&table_name).to_string();
+            let index_oid = crate::catalog::oid_registry::ensure_relation_oid(conn, &index_name)?.to_string();
+            let table_oid = crate::catalog::oid_registry::ensure_relation_oid(conn, &table_name)?.to_string();
             let is_unique = create_sql.to_uppercase().contains("UNIQUE") as i32;
             conn.execute(
                 "INSERT OR IGNORE INTO pg_index (
@@ -3730,8 +3731,11 @@ fn migrate_v32_comment_oids(conn: &rusqlite::Connection) -> anyhow::Result<()> {
     let mut exact_to_new: HashMap<i64, i64> = HashMap::new();
     let mut ambiguous: HashSet<i64> = HashSet::new();
     for name in &names {
-        let new_oid = crate::utils::generate_table_oid(name) as i64;
-        let old_oid = legacy_default_hash_oid(name) as i64;
+        let new_oid = i64::from(
+            crate::catalog::oid_registry::lookup_relation_oid(conn, name)?
+                .unwrap_or_else(|| crate::utils::generate_table_oid(name)),
+        );
+        let old_oid = i64::from(legacy_default_hash_oid(name));
         match exact_to_new.get(&old_oid) {
             Some(existing) if *existing != new_oid => {
                 ambiguous.insert(old_oid);
@@ -3762,8 +3766,14 @@ fn migrate_v32_comment_oids(conn: &rusqlite::Connection) -> anyhow::Result<()> {
                 let matches: Vec<i64> = names
                     .iter()
                     .filter_map(|name| {
-                        legacy_case_variant_matches(name, old_oid)
-                            .map(|_| crate::utils::generate_table_oid(name) as i64)
+                        legacy_case_variant_matches(name, old_oid).map(|_| {
+                            i64::from(
+                                crate::catalog::oid_registry::lookup_relation_oid(conn, name)
+                                    .ok()
+                                    .flatten()
+                                    .unwrap_or_else(|| crate::utils::generate_table_oid(name)),
+                            )
+                        })
                     })
                     .collect();
                 if matches.len() == 1 {

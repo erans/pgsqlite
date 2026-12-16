@@ -28,7 +28,9 @@ impl ObjectResolver {
         table_name: &str,
     ) -> Result<i32, PgSqliteError> {
         let canonical = Self::canonical_table_name(conn, table_name)?;
-        Ok(Self::resolve_table_oid(&canonical))
+        let oid = crate::catalog::oid_registry::lookup_relation_oid(conn, &canonical)?
+            .unwrap_or_else(|| crate::utils::generate_table_oid(&canonical));
+        Ok(oid as i32)
     }
     
     /// Resolve column to (table_oid, column_number)
@@ -38,7 +40,8 @@ impl ObjectResolver {
         column_name: &str
     ) -> Result<(i32, i32), PgSqliteError> {
         let canonical = Self::canonical_table_name(conn, table_name)?;
-        let table_oid = Self::resolve_table_oid(&canonical);
+        let table_oid = crate::catalog::oid_registry::lookup_relation_oid(conn, &canonical)?
+            .unwrap_or_else(|| crate::utils::generate_table_oid(&canonical)) as i32;
         let column_number = Self::get_column_number(conn, &canonical, column_name)?;
         Ok((table_oid, column_number))
     }

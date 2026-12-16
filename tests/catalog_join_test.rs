@@ -42,7 +42,7 @@ async fn test_pg_class_oid_matches_persisted_formula() {
     }).await;
 
     let rows = server.client.query(
-        "SELECT relname FROM pg_catalog.pg_class WHERE relname = 'customers' AND oid = '1230893278'",
+        "SELECT relname FROM pg_catalog.pg_class WHERE relname = 'customers' AND oid = '1345810366'",
         &[]
     ).await.expect("query should succeed");
 

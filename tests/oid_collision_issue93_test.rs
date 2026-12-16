@@ -13,6 +13,8 @@ async fn test_colliding_table_names_have_distinct_oids_and_columns() {
             db.execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, only_orders TEXT)").await?;
             db.execute("CREATE TABLE orderz (id INTEGER PRIMARY KEY, only_orderz TEXT)").await?;
             db.execute("CREATE INDEX idx_orders_only ON orders(only_orders)").await?;
+            db.execute("CREATE TABLE costarring (id INTEGER PRIMARY KEY, only_costarring TEXT)").await?;
+            db.execute("CREATE TABLE liquid (id INTEGER PRIMARY KEY, only_liquid TEXT)").await?;
             Ok(())
         })
     }).await;
@@ -55,6 +57,17 @@ async fn test_colliding_table_names_have_distinct_oids_and_columns() {
     assert_eq!(constraints[0].get::<_, String>(1), "orders_pkey");
     assert_eq!(constraints[1].get::<_, String>(0), "orderz");
     assert_eq!(constraints[1].get::<_, String>(1), "orderz_pkey");
+
+    let collision_rows = server.client.query(
+        "SELECT c.relname, CAST(c.oid AS TEXT), a.attname FROM pg_class c \
+         JOIN pg_attribute a ON a.attrelid = c.oid \
+         WHERE c.relname IN ('costarring', 'liquid') ORDER BY c.relname, a.attnum",
+        &[],
+    ).await.unwrap();
+    assert_eq!(collision_rows.len(), 4);
+    assert_ne!(collision_rows[0].get::<_, String>(1), collision_rows[2].get::<_, String>(1));
+    assert_eq!(collision_rows.iter().filter(|r| r.get::<_, String>(2) == "only_costarring").count(), 1);
+    assert_eq!(collision_rows.iter().filter(|r| r.get::<_, String>(2) == "only_liquid").count(), 1);
 
     let reg = server.client.query(
         "SELECT relname FROM pg_class WHERE oid = to_regclass('orders')",

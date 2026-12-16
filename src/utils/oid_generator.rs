@@ -4,16 +4,16 @@ const OID_MIN: u32 = 16_384;
 const OID_SPAN: u32 = 2_000_000_000;
 
 /// Deterministic FNV-1a hash mapped into the positive, i32-safe user OID range.
-/// Unlike `DefaultHasher`, this is stable across Rust releases. Every name-based
-/// OID producer (views, Rust catalog handlers, to_regclass, comments) uses this
-/// one function so joins on OIDs resolve to the same relation.
+/// Unlike `DefaultHasher`, this is stable across Rust releases. This is the
+/// starting candidate for the persisted relation-OID registry, which probes on
+/// any collision; relation identity is never a bare hash.
 fn stable_oid(name: &str) -> u32 {
-    let mut hash: u32 = 2_166_136_261;
+    let mut hash: u64 = 14_695_981_039_346_656_037;
     for byte in name.as_bytes() {
-        hash ^= u32::from(*byte);
-        hash = hash.wrapping_mul(16_777_619);
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(1_099_511_628_211);
     }
-    OID_MIN + (hash % OID_SPAN)
+    OID_MIN + ((hash % u64::from(OID_SPAN)) as u32)
 }
 
 /// Generate a stable, low-collision OID from a name.
@@ -54,12 +54,12 @@ mod tests {
 
     #[test]
     fn test_generate_oid_stable_values() {
-        assert_eq!(generate_oid("users"), 1_585_251_603);
-        assert_eq!(generate_oid("customers"), 1_230_893_278);
-        assert_eq!(generate_oid("orders"), 845_076_204);
-        assert_eq!(generate_oid("café"), 821_427_273);
-        assert_eq!(generate_oid("日本語"), 153_749_735);
-        assert_eq!(generate_oid("\u{10FFFF}x"), 1_321_600_998);
+        assert_eq!(generate_oid("users"), 91_212_595);
+        assert_eq!(generate_oid("customers"), 1_345_810_366);
+        assert_eq!(generate_oid("orders"), 582_081_356);
+        assert_eq!(generate_oid("café"), 431_049_097);
+        assert_eq!(generate_oid("日本語"), 1_725_116_295);
+        assert_eq!(generate_oid("\u{10FFFF}x"), 438_143_686);
     }
 
     #[test]
@@ -72,6 +72,7 @@ mod tests {
         assert_ne!(generate_table_oid("orders"), generate_table_oid("orderz"));
         assert_ne!(generate_table_oid("user_roles"), generate_table_oid("user_rolez"));
         assert_ne!(generate_table_oid("customers"), generate_table_oid("customerz"));
+        assert_ne!(generate_table_oid("costarring"), generate_table_oid("liquid"));
     }
 
     #[test]

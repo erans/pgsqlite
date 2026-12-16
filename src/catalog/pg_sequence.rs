@@ -118,7 +118,7 @@ impl PgSequenceHandler {
         for row_result in rows.flatten() {
             let (table_name, current_value) = row_result;
 
-            let table_oid = Self::generate_table_oid(&table_name);
+            let table_oid = crate::catalog::oid_registry::relation_oid_or_base(&conn, &table_name);
 
             let mut sequence = HashMap::new();
 
@@ -144,13 +144,6 @@ impl PgSequenceHandler {
         }
 
         Ok(sequences)
-    }
-
-    fn generate_table_oid(table_name: &str) -> u32 {
-        // Must match the formula used by the pg_class view (migration v28) and
-        // constraint_populator::generate_table_oid, so that seqrelid-adjacent joins to
-        // pg_class.oid resolve correctly.
-        crate::utils::generate_table_oid(table_name)
     }
 
     fn apply_where_filter(

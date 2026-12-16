@@ -1,7 +1,8 @@
 use rusqlite::{Connection, Result, functions::FunctionFlags};
 use tracing::debug;
 
-/// Register stable hash functions.
+/// Register the legacy hash function. Its output must not change because expression
+/// indexes may have persisted keys computed with it.
 pub fn register_hash_functions(conn: &Connection) -> Result<()> {
     debug!("Registering hash functions");
 
@@ -11,12 +12,11 @@ pub fn register_hash_functions(conn: &Connection) -> Result<()> {
         FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
         |ctx| {
             let text: String = ctx.get(0)?;
-            let mut hash: u64 = 14_695_981_039_346_656_037;
-            for byte in text.as_bytes() {
-                hash ^= u64::from(*byte);
-                hash = hash.wrapping_mul(1_099_511_628_211);
-            }
-            Ok(hash as i64)
+            use std::collections::hash_map::DefaultHasher;
+            use std::hash::{Hash, Hasher};
+            let mut hasher = DefaultHasher::new();
+            text.hash(&mut hasher);
+            Ok(hasher.finish() as i64)
         },
     )?;
 

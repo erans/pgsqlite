@@ -54,8 +54,8 @@ pub fn populate_constraints_for_table(conn: &Connection, table_name: &str) -> Re
     let create_sql = get_create_table_sql(conn, table_name)?;
     debug!("CREATE TABLE SQL: {}", create_sql);
     
-    // Generate table OID (consistent with pg_class view)
-    let table_oid = generate_table_oid(table_name);
+    // Generate table OID (persisted registry, collision-probed)
+    let table_oid = crate::catalog::oid_registry::ensure_relation_oid(conn, table_name)?.to_string();
 
     // Parse and populate constraints
     populate_table_constraints(conn, table_name, &create_sql, &table_oid)?;
@@ -80,12 +80,9 @@ fn get_create_table_sql(conn: &Connection, table_name: &str) -> Result<String> {
     Ok(sql)
 }
 
-/// Generate table OID using the same algorithm as the pg_class view
-fn generate_table_oid(name: &str) -> String {
-    // Must match the formula in pg_class view for JOIN compatibility. Delegates to the
-    // shared canonical implementation in crate::utils so every OID producer in the tree
-    // (views, catalog handlers, and this populator) agrees.
-    crate::utils::generate_table_oid(name).to_string()
+/// Generate table OID using the persisted relation registry.
+fn generate_table_oid_for_conn(conn: &Connection, name: &str) -> Result<String> {
+    Ok(crate::catalog::oid_registry::ensure_relation_oid(conn, name)?.to_string())
 }
 
 /// Generate constraint OID with better collision avoidance
@@ -102,12 +99,12 @@ fn generate_constraint_oid(name: &str, contype: &str) -> String {
 }
 
 /// Extract referenced table name from foreign key definition and return its OID
-fn get_referenced_table_oid(_conn: &Connection, definition: &str) -> Result<String> {
+fn get_referenced_table_oid(conn: &Connection, definition: &str) -> Result<String> {
     // Extract table name from "FOREIGN KEY REFERENCES table_name(column)"
     if let Some(cap) = Regex::new(r"(?i)REFERENCES\s+(\w+)").unwrap().captures(definition)
         && let Some(table_name) = cap.get(1) {
             // Use the same formula as pg_class view for consistency
-            return Ok(generate_table_oid(table_name.as_str()));
+            return generate_table_oid_for_conn(conn, table_name.as_str());
         }
 
     // Fallback to a default OID if parsing fails
@@ -267,8 +264,8 @@ fn populate_table_indexes(conn: &Connection, table_name: &str, table_oid: &str) 
             continue;
         }
 
-        // pg_class includes indexes, so indexrelid must use the relation OID formula.
-        let index_oid = generate_table_oid(&index_name);
+        // pg_class includes indexes, so indexrelid must use a relation OID.
+        let index_oid = crate::catalog::oid_registry::ensure_relation_oid(conn, &index_name)?.to_string();
 
         // Get column information for this index using pragma_index_info(?1)
         let mut info_stmt = conn.prepare(

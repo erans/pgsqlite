@@ -38,9 +38,17 @@ pub fn register_catalog_functions(conn: &Connection) -> Result<()> {
         FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
         |ctx| {
             let table_name: String = ctx.get(0)?;
-            
-            let oid = crate::utils::generate_table_oid(&table_name) as i32;
-            Ok(oid)
+            let oid = unsafe {
+                ctx.get_connection()
+                    .ok()
+                    .and_then(|conn| {
+                        crate::catalog::oid_registry::lookup_relation_oid(&conn, &table_name)
+                            .ok()
+                            .flatten()
+                    })
+            }
+            .unwrap_or_else(|| crate::utils::generate_table_oid(&table_name));
+            Ok(oid as i32)
         },
     )?;
     
@@ -51,7 +59,19 @@ pub fn register_catalog_functions(conn: &Connection) -> Result<()> {
         FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
         |ctx| {
             let name: Option<String> = ctx.get(0)?;
-            Ok(name.map(|n| crate::utils::generate_table_oid(&n) as i64))
+            Ok(name.map(|n| {
+                let oid = unsafe {
+                    ctx.get_connection()
+                        .ok()
+                        .and_then(|conn| {
+                            crate::catalog::oid_registry::lookup_relation_oid(&conn, &n)
+                                .ok()
+                                .flatten()
+                        })
+                }
+                .unwrap_or_else(|| crate::utils::generate_table_oid(&n));
+                i64::from(oid)
+            }))
         },
     )?;
 

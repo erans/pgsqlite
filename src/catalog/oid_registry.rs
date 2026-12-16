@@ -1,0 +1,142 @@
+use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::utils::generate_table_oid;
+
+const OID_TABLE: &str = "__pgsqlite_relation_oids";
+const OID_MIN: u32 = 16_384;
+const OID_MAX: u32 = i32::MAX as u32;
+
+pub fn ensure_table(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS __pgsqlite_relation_oids (
+            name TEXT PRIMARY KEY,
+            oid INTEGER NOT NULL UNIQUE
+        )",
+    )
+}
+
+pub fn lookup_relation_oid(conn: &Connection, name: &str) -> rusqlite::Result<Option<u32>> {
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        [OID_TABLE],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        return Ok(None);
+    }
+    let oid: Option<i64> = conn
+        .query_row(
+            "SELECT oid FROM __pgsqlite_relation_oids WHERE name = ?1",
+            [name],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(oid.map(|value| value as u32))
+}
+
+pub fn relation_oid_or_base(conn: &Connection, name: &str) -> u32 {
+    lookup_relation_oid(conn, name)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| generate_table_oid(name))
+}
+
+pub fn ensure_relation_oid(conn: &Connection, name: &str) -> rusqlite::Result<u32> {
+    ensure_table(conn)?;
+    if let Some(oid) = lookup_relation_oid(conn, name)? {
+        return Ok(oid);
+    }
+
+    let mut oid = generate_table_oid(name);
+    loop {
+        let owner: Option<String> = conn
+            .query_row(
+                "SELECT name FROM __pgsqlite_relation_oids WHERE oid = ?1",
+                [i64::from(oid)],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if owner.is_none() {
+            conn.execute(
+                "INSERT OR IGNORE INTO __pgsqlite_relation_oids (name, oid) VALUES (?1, ?2)",
+                params![name, i64::from(oid)],
+            )?;
+            if let Some(existing) = lookup_relation_oid(conn, name)? {
+                return Ok(existing);
+            }
+        }
+        oid = if oid >= OID_MAX { OID_MIN } else { oid + 1 };
+    }
+}
+
+pub fn register_sqlite_relations(conn: &Connection) -> rusqlite::Result<()> {
+    ensure_table(conn)?;
+    let names: Vec<String> = {
+        let mut stmt = conn.prepare(
+            "SELECT name FROM sqlite_master
+             WHERE type IN ('table', 'view', 'index')
+               AND name NOT LIKE 'sqlite_%'
+             ORDER BY name",
+        )?;
+        let rows = stmt.query_map([], |row| row.get(0))?;
+        rows.collect::<rusqlite::Result<Vec<String>>>()?
+    };
+    for name in names {
+        ensure_relation_oid(conn, &name)?;
+    }
+    Ok(())
+}
+
+pub async fn relation_oid_for_db(
+    db: &crate::session::db_handler::DbHandler,
+    name: &str,
+) -> u32 {
+    let escaped = name.replace('\'', "''");
+    let query = format!(
+        "SELECT oid FROM __pgsqlite_relation_oids WHERE name = '{}'",
+        escaped
+    );
+    match db.query(&query).await {
+        Ok(response) => response
+            .rows
+            .first()
+            .and_then(|row| row.first())
+            .and_then(|value| value.as_ref())
+            .and_then(|bytes| String::from_utf8_lossy(bytes).parse::<u32>().ok())
+            .unwrap_or_else(|| generate_table_oid(name)),
+        Err(_) => generate_table_oid(name),
+    }
+}
+
+pub fn sync_after_ddl(conn: &Connection, query: &str) -> rusqlite::Result<()> {
+    let upper = query.trim_start().to_ascii_uppercase();
+    if upper.starts_with("CREATE ")
+        || upper.starts_with("ALTER ")
+        || upper.starts_with("DROP ")
+    {
+        register_sqlite_relations(conn)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+
+    #[test]
+    fn collision_probes_to_next_free_oid() {
+        let conn = Connection::open_in_memory().unwrap();
+        ensure_table(&conn).unwrap();
+        let base = generate_table_oid("collisions");
+        conn.execute(
+            "INSERT INTO __pgsqlite_relation_oids (name, oid) VALUES (?1, ?2)",
+            params!["occupant", i64::from(base)],
+        ).unwrap();
+
+        let assigned = ensure_relation_oid(&conn, "collisions").unwrap();
+        assert_ne!(assigned, base);
+        assert_eq!(assigned, base + 1);
+        assert_eq!(lookup_relation_oid(&conn, "collisions").unwrap(), Some(assigned));
+    }
+}
