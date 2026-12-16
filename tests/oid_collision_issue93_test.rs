@@ -187,7 +187,7 @@ fn test_v32_migration_rewrites_colliding_persisted_oids() {
     ).unwrap();
 
     let migration = MIGRATIONS.get(&32).expect("v32 migration must exist");
-    let MigrationAction::Function(f) = migration.up else {
+    let MigrationAction::Function(f) = &migration.up else {
         panic!("v32 migration should be a function");
     };
     f(&conn).unwrap();
