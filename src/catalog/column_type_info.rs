@@ -91,6 +91,85 @@ fn split_modifier(upper: &str) -> (&str, Vec<&str>, &str) {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct PgTypeLayout {
+    pub attlen: i32,
+    pub attbyval: bool,
+    pub attstorage: &'static str,
+    pub attalign: &'static str,
+}
+
+pub fn pg_type_layout(pg_type: &str) -> PgTypeLayout {
+    let udt = pg_column_info(pg_type).udt_name;
+    let layout = |attlen, attbyval, attstorage, attalign| PgTypeLayout {
+        attlen,
+        attbyval,
+        attstorage,
+        attalign,
+    };
+    if udt.starts_with('_') {
+        return layout(-1, false, "x", "d");
+    }
+    match udt.as_str() {
+        "bool" => layout(1, true, "p", "c"),
+        "int2" => layout(2, true, "p", "s"),
+        "int4" => layout(4, true, "p", "i"),
+        "int8" => layout(8, true, "p", "d"),
+        "float4" => layout(4, true, "p", "i"),
+        "float8" => layout(8, true, "p", "d"),
+        "money" => layout(8, true, "p", "d"),
+        "date" => layout(4, true, "p", "i"),
+        "time" => layout(8, true, "p", "d"),
+        "timetz" => layout(12, false, "p", "d"),
+        "timestamp" | "timestamptz" => layout(8, true, "p", "d"),
+        "interval" => layout(16, false, "p", "d"),
+        "uuid" => layout(16, false, "p", "c"),
+        "text" | "varchar" | "bpchar" | "bytea" | "json" | "jsonb" | "bit" | "varbit" => {
+            layout(-1, false, "x", "i")
+        }
+        "numeric" => layout(-1, false, "m", "i"),
+        "inet" | "cidr" => layout(-1, false, "x", "i"),
+        "macaddr" => layout(6, false, "p", "i"),
+        "macaddr8" => layout(8, false, "p", "d"),
+        "int4range" | "int8range" | "numrange" | "tsrange" | "tstzrange" | "daterange" => {
+            layout(-1, false, "x", "d")
+        }
+        _ => layout(4, true, "p", "i"),
+    }
+}
+
+/// PostgreSQL `pg_attribute.attlen` for a declared type (handler-compatible).
+pub fn pg_attlen(pg_type: &str) -> i32 {
+    pg_type_layout(pg_type).attlen
+}
+
+/// PostgreSQL `pg_attribute.atttypmod` for a declared type (handler-compatible).
+pub fn pg_atttypmod(pg_type: &str) -> i32 {
+    let info = pg_column_info(pg_type);
+    if matches!(info.udt_name.as_str(), "varchar" | "bpchar") {
+        return info.character_maximum_length.map_or(-1, |n| n + 4);
+    }
+    if info.udt_name == "numeric"
+        && let Some(precision) = info.numeric_precision
+    {
+        let scale = info.numeric_scale.unwrap_or(0);
+        return ((precision << 16) | scale) + 4;
+    }
+    if matches!(info.udt_name.as_str(), "time" | "timetz" | "timestamp" | "timestamptz" | "bit" | "varbit") {
+        let upper = pg_type.to_uppercase();
+        if let Some(open) = upper.find('(') {
+            let precision = upper[open + 1..]
+                .split(')')
+                .next()
+                .and_then(|p| p.trim().parse::<i32>().ok());
+            if let Some(precision) = precision {
+                return precision;
+            }
+        }
+    }
+    -1
+}
+
 pub fn pg_column_info(pg_type: &str) -> PgColumnInfo {
     let upper = pg_type.trim().to_uppercase();
 
