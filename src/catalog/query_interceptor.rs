@@ -2462,11 +2462,7 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
                 let query_str = query.to_string();
                 let query_str_lower = mask_string_literals(&query_str).to_lowercase();
                 let contains_system_functions = original_has_system_functions
-                    || Self::query_contains_system_functions_anywhere(query)
-                    || query_str_lower.contains("pg_table_is_visible")
-                    || query_str_lower.contains("pg_get_constraintdef")
-                    || query_str_lower.contains("format_type")
-                    || query_str_lower.contains("pg_get_expr");
+                    || Self::query_contains_system_functions_anywhere(query);
 
                 if contains_system_functions {
                     // This query contains system functions that need special handling
@@ -2646,6 +2642,15 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
                             let response = Self::handle_pg_type_join_query(select);
                             return Some(Ok(response));
                         }
+                    }
+
+                    if Self::query_has_join_anywhere(query) {
+                        if Self::query_relations_are_sqlite_backed(query) {
+                            return None;
+                        }
+                        return Some(Err(PgSqliteError::Protocol(format!(
+                            "unsupported catalog JOIN over non-SQLite-backed relations: {query}"
+                        ))));
                     }
                 }
             }

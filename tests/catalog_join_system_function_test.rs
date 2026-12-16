@@ -162,6 +162,21 @@ async fn test_user_table_join_with_system_function_executes_in_sqlite() {
 }
 
 #[tokio::test]
+async fn test_alias_named_like_system_function_does_not_trigger_shortcut() {
+    let server = setup().await;
+    let result = server.client.query(
+        "SELECT c.relname AS PG_TABLE_IS_VISIBLE \
+         FROM pg_class c JOIN pg_tablespace t ON 1 = 0 \
+         WHERE pg_class.relname = 'customers'",
+        &[],
+    ).await;
+    if let Ok(rows) = result {
+        assert!(!rows.iter().any(|r| r.get::<_, String>(0) == "customers"),
+            "alias named like a system function must not trigger the existence shortcut");
+    }
+}
+
+#[tokio::test]
 async fn test_to_regclass_in_join_constraint_is_detected() {
     let server = setup().await;
     let result = server.client.query(
