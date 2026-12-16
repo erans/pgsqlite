@@ -2095,8 +2095,9 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
                 if statements.len() == 1
                     && let Statement::Query(query_stmt) = &mut statements[0] {
                         // First check if query contains system functions that need processing
-                        let original_contains_functions = Self::query_contains_system_functions(query_stmt);
-                        let contains_functions = original_contains_functions;
+                        let original_contains_functions =
+                            Self::query_contains_system_functions_anywhere(query_stmt);
+                        let contains_functions = Self::query_contains_system_functions(query_stmt);
                         // Query contains system functions
                         if contains_functions {
                             // Clone the query and process system functions
@@ -2261,9 +2262,23 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
         let _ = query.visit(&mut collector);
         !collector.relations.is_empty()
             && collector.relations.iter().all(|(relation, quoted)| {
-                collector.ctes.contains(relation)
-                    || (!(*quoted && relation.contains('.'))
-                        && Self::is_sqlite_backed_relation(relation))
+                if collector.ctes.contains(relation) {
+                    return true;
+                }
+                if *quoted && relation.contains('.') {
+                    return false;
+                }
+                let base = relation.rsplit('.').next().unwrap_or(relation);
+                if relation.starts_with("information_schema_")
+                    || relation.starts_with("information_schema.")
+                {
+                    return Self::is_sqlite_backed_relation(relation);
+                }
+                if base.starts_with("pg_") {
+                    return Self::is_sqlite_backed_relation(relation);
+                }
+                // Ordinary user tables are SQLite relations.
+                true
             })
     }
 
@@ -2394,7 +2409,7 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
                 let query_str = query.to_string();
                 let query_str_lower = mask_string_literals(&query_str).to_lowercase();
                 let contains_system_functions = original_has_system_functions
-                    || Self::query_contains_system_functions(query)
+                    || Self::query_contains_system_functions_anywhere(query)
                     || query_str_lower.contains("pg_table_is_visible")
                     || query_str_lower.contains("pg_get_constraintdef")
                     || query_str_lower.contains("format_type")
@@ -3545,7 +3560,22 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
         }
     }
 
-    /// Check if a query contains system function calls
+    fn is_system_function_name(name: &str) -> bool {
+        let base = name.rsplit('.').next().unwrap_or(name).to_lowercase();
+        matches!(
+            base.as_str(),
+            "pg_get_constraintdef"
+                | "pg_table_is_visible"
+                | "format_type"
+                | "pg_get_expr"
+                | "pg_get_userbyid"
+                | "pg_get_indexdef"
+                | "to_regtype"
+                | "pg_size_pretty"
+        )
+    }
+
+    /// Check if a query contains system function calls in projections or WHERE.
     pub fn query_contains_system_functions(query: &sqlparser::ast::Query) -> bool {
         if let SetExpr::Select(select) = &*query.body {
             // Check projections
@@ -3565,20 +3595,35 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
         false
     }
 
+    /// Check every expression in the query, including JOIN constraints and nested queries.
+    pub fn query_contains_system_functions_anywhere(query: &sqlparser::ast::Query) -> bool {
+        struct FnVisitor {
+            found: bool,
+        }
+        impl Visitor for FnVisitor {
+            type Break = ();
+            fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+                if let Expr::Function(func) = expr
+                    && CatalogInterceptor::is_system_function_name(&func.name.to_string())
+                {
+                    self.found = true;
+                    return ControlFlow::Break(());
+                }
+                ControlFlow::Continue(())
+            }
+        }
+        let mut visitor = FnVisitor { found: false };
+        let _ = query.visit(&mut visitor);
+        visitor.found
+    }
+
     /// Check if an expression contains system function calls
     fn expression_contains_system_function(expr: &Expr) -> bool {
         match expr {
             Expr::Function(func) => {
                 let func_name = func.name.to_string().to_lowercase();
                 debug!("Found function in expression: {}", func_name);
-                // Check if it's a known system function
-                matches!(func_name.as_str(), 
-                    "pg_get_constraintdef" | "pg_table_is_visible" | "format_type" |
-                    "pg_get_expr" | "pg_get_userbyid" | "pg_get_indexdef" | "to_regtype" |
-                    "pg_catalog.pg_get_constraintdef" | "pg_catalog.pg_table_is_visible" |
-                    "pg_catalog.format_type" | "pg_catalog.pg_get_expr" |
-                    "pg_catalog.pg_get_userbyid" | "pg_catalog.pg_get_indexdef" | "pg_catalog.to_regtype"
-                )
+                Self::is_system_function_name(&func_name)
             }
             Expr::BinaryOp { left, right, .. } => {
                 Self::expression_contains_system_function(left) || 

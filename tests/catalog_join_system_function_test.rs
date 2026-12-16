@@ -110,6 +110,33 @@ async fn test_cte_over_handler_only_catalog_does_not_delegate_to_sqlite() {
 }
 
 #[tokio::test]
+async fn test_user_table_join_with_system_function_executes_in_sqlite() {
+    let server = setup().await;
+    let result = server.client.query(
+        "SELECT u.id, format_type(a.atttypid, -1) \
+         FROM customers u JOIN pg_attribute a ON a.attrelid = to_regclass('customers') \
+         WHERE u.id = 1 AND a.attname = 'id'",
+        &[],
+    ).await;
+    assert!(result.is_ok(), "user table + catalog join should execute in SQLite: {:?}", result.err());
+}
+
+#[tokio::test]
+async fn test_system_function_in_join_constraint_is_detected() {
+    let server = setup().await;
+    let result = server.client.query(
+        "SELECT a.attname FROM pg_attribute a JOIN pg_tablespace t \
+         ON to_regtype('integer') IS NOT NULL",
+        &[],
+    ).await;
+    let err = result.expect_err("unbacked join with system function in ON must not fall through");
+    assert!(
+        err.to_string().contains("unsupported catalog JOIN"),
+        "expected explicit unsupported error, got: {err}"
+    );
+}
+
+#[tokio::test]
 async fn test_pg_table_is_visible_processed_join_does_not_fall_through_to_handler() {
     let server = setup().await;
     let result = server.client.query(
