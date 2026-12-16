@@ -1,4 +1,4 @@
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use crate::PgSqliteError;
 use tracing::debug;
 
@@ -6,9 +6,29 @@ use tracing::debug;
 pub struct ObjectResolver;
 
 impl ObjectResolver {
-    /// Resolve table name to the canonical OID used by pg_class and catalog joins.
+    /// Resolve a table name to the canonical OID used by pg_class and catalog joins.
+    /// Callers that have a connection should resolve the sqlite_master spelling first.
     pub fn resolve_table_oid(table_name: &str) -> i32 {
         crate::utils::generate_table_oid(table_name) as i32
+    }
+
+    fn canonical_table_name(conn: &Connection, table_name: &str) -> Result<String, PgSqliteError> {
+        conn.query_row(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?1 COLLATE NOCASE LIMIT 1",
+            [table_name],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| PgSqliteError::Protocol(format!("Table '{}' does not exist", table_name)))
+    }
+
+    /// Resolve a possibly differently-cased table name to the OID of its sqlite_master name.
+    pub fn resolve_table_oid_for_connection(
+        conn: &Connection,
+        table_name: &str,
+    ) -> Result<i32, PgSqliteError> {
+        let canonical = Self::canonical_table_name(conn, table_name)?;
+        Ok(Self::resolve_table_oid(&canonical))
     }
     
     /// Resolve column to (table_oid, column_number)
@@ -17,8 +37,9 @@ impl ObjectResolver {
         table_name: &str, 
         column_name: &str
     ) -> Result<(i32, i32), PgSqliteError> {
-        let table_oid = Self::resolve_table_oid(table_name);
-        let column_number = Self::get_column_number(conn, table_name, column_name)?;
+        let canonical = Self::canonical_table_name(conn, table_name)?;
+        let table_oid = Self::resolve_table_oid(&canonical);
+        let column_number = Self::get_column_number(conn, &canonical, column_name)?;
         Ok((table_oid, column_number))
     }
     
@@ -30,14 +51,11 @@ impl ObjectResolver {
     ) -> Result<i32, PgSqliteError> {
         debug!("Resolving column number for {}.{}", table_name, column_name);
         
-        // Query PRAGMA table_info to get column info
-        // Note: PRAGMA statements don't support parameters, so we need to format the query
-        let pragma_query = format!("PRAGMA table_info('{}')", table_name);
-        let mut stmt = conn.prepare(&pragma_query)?;
-        let column_info: Vec<(i32, String)> = stmt.query_map([], |row| {
+        let mut stmt = conn.prepare("SELECT cid, name FROM pragma_table_info(?1)")?;
+        let column_info: Vec<(i32, String)> = stmt.query_map([table_name], |row| {
             Ok((
-                row.get::<_, i32>("cid")? + 1, // Convert to 1-based indexing
-                row.get::<_, String>("name")?,
+                row.get::<_, i32>(0)? + 1, // Convert to 1-based indexing
+                row.get::<_, String>(1)?,
             ))
         })?.collect::<Result<Vec<_>, _>>()?;
         

@@ -74,15 +74,7 @@ impl CommentDdlHandler {
         
         info!("Setting comment on table '{}': {:?}", table_name, comment_text);
         
-        // Validate table exists
-        if !ObjectResolver::table_exists(conn, table_name)? {
-            return Err(PgSqliteError::Protocol(format!(
-                "Table '{}' does not exist", 
-                table_name
-            )));
-        }
-        
-        let table_oid = ObjectResolver::resolve_table_oid(table_name);
+        let table_oid = ObjectResolver::resolve_table_oid_for_connection(conn, table_name)?;
         
         if let Some(comment) = comment_text {
             // Set or update comment
@@ -290,6 +282,21 @@ mod tests {
         assert_eq!(comment, Some("Updated email comment".to_string()));
     }
     
+    #[test]
+    fn test_comment_on_table_case_insensitive_uses_sqlite_name() {
+        let mut conn = setup_test_db();
+        conn.execute("CREATE TABLE MixedCase (id INTEGER PRIMARY KEY)", []).unwrap();
+
+        CommentDdlHandler::handle_comment_ddl(
+            &mut conn,
+            "COMMENT ON TABLE mixedcase IS 'Mixed case table'",
+        ).unwrap();
+
+        let canonical_oid = ObjectResolver::resolve_table_oid("MixedCase");
+        let comment = CommentDdlHandler::get_comment(&conn, canonical_oid, "pg_class", 0).unwrap();
+        assert_eq!(comment, Some("Mixed case table".to_string()));
+    }
+
     #[test]
     fn test_comment_on_function() {
         let mut conn = setup_test_db();

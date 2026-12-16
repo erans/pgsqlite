@@ -89,7 +89,8 @@ fn test_v32_migration_rewrites_colliding_persisted_oids() {
          CREATE TABLE items (id INTEGER PRIMARY KEY, order_id INTEGER REFERENCES orders(id));\
          CREATE INDEX idx_orders_only ON orders(only_orders);\
          CREATE TABLE \"weird table\" (id INTEGER PRIMARY KEY, val TEXT);\
-         CREATE INDEX \"idx order\" ON \"weird table\"(val);",
+         CREATE INDEX \"idx order\" ON \"weird table\"(val);\
+         CREATE TABLE MixedCase (id INTEGER PRIMARY KEY);",
     ).unwrap();
 
     // Simulate the pre-v32 persisted catalog: both colliding names share 166426.
@@ -117,11 +118,19 @@ fn test_v32_migration_rewrites_colliding_persisted_oids() {
         "function_calculate_age".hash(&mut h);
         ((h.finish() & 0x7FFFFFFF) % 1_000_000 + 16_384) as i64
     };
+    let legacy_mixed_case_comment_oid = {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        "mixedcase".hash(&mut h);
+        ((h.finish() & 0x7FFFFFFF) % 1_000_000 + 16_384) as i64
+    };
     conn.execute(
         "INSERT INTO __pgsqlite_comments (object_oid, catalog_name, subobject_id, comment_text) \
          VALUES (?1, 'pg_class', 0, 'orders table'), (?1, 'pg_class', 2, 'only_orders column'), \
-                (?2, 'pg_proc', 0, 'legacy function')",
-        [legacy_orders_comment_oid, legacy_function_comment_oid],
+                (?2, 'pg_proc', 0, 'legacy function'), \
+                (?3, 'pg_class', 0, 'mixed case legacy comment')",
+        [legacy_orders_comment_oid, legacy_function_comment_oid, legacy_mixed_case_comment_oid],
     ).unwrap();
 
     let migration = MIGRATIONS.get(&32).expect("v32 migration must exist");
@@ -213,4 +222,11 @@ fn test_v32_migration_rewrites_colliding_persisted_oids() {
         [], |r| r.get(0),
     ).unwrap();
     assert_eq!(function_comment_oid, legacy_function_comment_oid);
+
+    let mixed_case_comment_oid: i64 = conn.query_row(
+        "SELECT object_oid FROM __pgsqlite_comments \
+         WHERE catalog_name = 'pg_class' AND subobject_id = 0 AND comment_text = 'mixed case legacy comment'",
+        [], |r| r.get(0),
+    ).unwrap();
+    assert_eq!(mixed_case_comment_oid, generate_table_oid("MixedCase") as i64);
 }

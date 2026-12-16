@@ -3731,15 +3731,20 @@ fn migrate_v32_comment_oids(conn: &rusqlite::Connection) -> anyhow::Result<()> {
     let mut ambiguous: HashSet<i64> = HashSet::new();
     for name in &names {
         let new_oid = crate::utils::generate_table_oid(name) as i64;
-        let old_oid = legacy_default_hash_oid(name) as i64;
-        match old_to_new.get(&old_oid) {
-            Some(existing) if *existing != new_oid => {
-                ambiguous.insert(old_oid);
+        // Old ObjectResolver hashed the spelling typed in COMMENT, which could differ
+        // in case from sqlite_master. Cover the common case variants as well.
+        let candidates = [name.clone(), name.to_lowercase(), name.to_uppercase()];
+        for candidate in candidates {
+            let old_oid = legacy_default_hash_oid(&candidate) as i64;
+            match old_to_new.get(&old_oid) {
+                Some(existing) if *existing != new_oid => {
+                    ambiguous.insert(old_oid);
+                }
+                None => {
+                    old_to_new.insert(old_oid, new_oid);
+                }
+                _ => {}
             }
-            None => {
-                old_to_new.insert(old_oid, new_oid);
-            }
-            _ => {}
         }
     }
     for old_oid in ambiguous {
