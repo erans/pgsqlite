@@ -7,6 +7,7 @@ async fn setup() -> common::TestServer {
             db.execute("CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT)").await?;
             db.execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INTEGER)").await?;
             db.execute("CREATE TABLE empty_table (id INTEGER)").await?;
+            db.execute("CREATE TABLE defaults_table (id INTEGER PRIMARY KEY, val TEXT DEFAULT 'x')").await?;
             Ok(())
         })
     }).await
@@ -41,6 +42,21 @@ async fn test_catalog_join_with_namespace_and_constraintdef_keeps_join_predicate
 
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].get::<_, String>(0), "customers");
+}
+
+#[tokio::test]
+async fn test_catalog_join_with_pg_attrdef_keeps_join_predicate() {
+    let server = setup().await;
+    let rows = server.client.query(
+        "SELECT a.attname, format_type(a.atttypid, -1) \
+         FROM pg_attribute a JOIN pg_attrdef d \
+           ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
+         WHERE a.attname = 'val' AND d.adsrc LIKE '%x%'",
+        &[],
+    ).await.expect("pg_attribute JOIN pg_attrdef with format_type should succeed");
+
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].get::<_, String>(0), "val");
 }
 
 #[tokio::test]

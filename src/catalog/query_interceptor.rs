@@ -2185,19 +2185,25 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
     /// catalog interceptor and have no backing SQLite view/table, so routing a JOIN into them to
     /// raw SQL would fail with "no such table".
     fn is_sqlite_backed_catalog(name: &str) -> bool {
-        name.contains("pg_constraint") || name.contains("pg_index") ||
-            name.contains("pg_depend") || name.contains("pg_proc") ||
-            name.contains("pg_description") || name.contains("pg_roles") ||
-            name.contains("pg_user")
+        name.contains("pg_constraint") || name.contains("pg_attrdef") ||
+            name.contains("pg_index") || name.contains("pg_depend") ||
+            name.contains("pg_proc") || name.contains("pg_description") ||
+            name.contains("pg_roles") || name.contains("pg_user")
     }
 
     fn is_sqlite_backed_relation(name: &str) -> bool {
         let lower = name.to_lowercase();
-        lower.contains("pg_class")
-            || lower.contains("pg_attribute")
-            || lower.contains("pg_namespace")
-            || lower.contains("pg_am")
-            || Self::is_sqlite_backed_catalog(&lower)
+        // Physical/migrated catalog relations. Handlers that have no SQLite backing
+        // (pg_stats, pg_tablespace, pg_sequence, pg_trigger, pg_settings, ...) stay out.
+        const SQLITE_BACKED: &[&str] = &[
+            "pg_class", "pg_attribute", "pg_type", "pg_namespace", "pg_am",
+            "pg_constraint", "pg_attrdef", "pg_index", "pg_depend",
+            "pg_proc", "pg_description", "pg_roles", "pg_user", "pg_enum",
+            "pg_database", "pg_foreign_data_wrapper",
+            "pg_stat_activity", "pg_stat_all_indexes", "pg_stat_all_tables",
+            "pg_stat_database", "pg_stat_user_indexes", "pg_stat_user_tables",
+        ];
+        SQLITE_BACKED.iter().any(|relation| lower.contains(relation))
     }
 
     fn query_relations_are_sqlite_backed(select: &Select) -> bool {
