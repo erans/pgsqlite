@@ -207,15 +207,25 @@ impl SchemaTypeMapper {
         }
         
         let upper_type = pg_type.to_uppercase();
-        
-        // Handle parametric types by removing parameters
-        let base_type = if let Some(paren_pos) = upper_type.find('(') {
-            upper_type[..paren_pos].trim()
-        } else {
-            upper_type.as_str()
-        };
-        
-        if base_type == "FLOAT" {
+
+        // Remove parenthesized modifiers but retain trailing qualifiers such as
+        // WITH TIME ZONE, then collapse whitespace.
+        let mut without_modifiers = String::with_capacity(upper_type.len());
+        let mut depth = 0usize;
+        for ch in upper_type.chars() {
+            match ch {
+                '(' => depth += 1,
+                ')' => depth = depth.saturating_sub(1),
+                _ if depth == 0 => without_modifiers.push(ch),
+                _ => {}
+            }
+        }
+        let normalized_upper = without_modifiers
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        if normalized_upper == "FLOAT" {
             let precision = upper_type
                 .find('(')
                 .and_then(|open| upper_type[open + 1..].split(')').next())
@@ -227,7 +237,7 @@ impl SchemaTypeMapper {
             };
         }
 
-        match base_type {
+        match normalized_upper.as_str() {
             // Integer types
             "SMALLINT" | "INT2" => PgType::Int2.to_oid(),
             "INTEGER" | "INT" | "INT4" => PgType::Int4.to_oid(),

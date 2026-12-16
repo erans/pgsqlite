@@ -665,7 +665,7 @@ async fn character_octet_length_and_udt_name_match_postgresql() {
     );
 
     let stmt = client
-        .prepare("SELECT bounded, bounded2, matrix, f24arr, tsarr, f24, bits, bitflags, bitarr, charr, spaced_ts, spaced_int, spaced_text FROM udt_probe")
+        .prepare("SELECT bounded, bounded2, matrix, f24arr, tsarr, f24, bits, bitflags, bitarr, charr, spaced_ts, spaced_int, spaced_text, ts6, time6 FROM udt_probe")
         .await
         .unwrap();
     assert_eq!(stmt.columns()[0].type_().oid(), 1007);
@@ -681,6 +681,8 @@ async fn character_octet_length_and_udt_name_match_postgresql() {
     assert_eq!(stmt.columns()[10].type_().oid(), 1185);
     assert_eq!(stmt.columns()[11].type_().oid(), 1007);
     assert_eq!(stmt.columns()[12].type_().oid(), 1009);
+    assert_eq!(stmt.columns()[13].type_().oid(), 1184);
+    assert_eq!(stmt.columns()[14].type_().oid(), 1266);
 
     let time_storage: String = client
         .query_one(
