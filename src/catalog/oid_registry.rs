@@ -174,7 +174,25 @@ fn cleanup_relation_state(conn: &Connection, name: &str) -> rusqlite::Result<()>
             [i64::from(oid)],
         )?;
     }
-    conn.execute("DELETE FROM __pgsqlite_relation_oids WHERE oid = ?1", [i64::from(oid)])?;
+    // Keep the registry row while a child FK still points at this OID: it
+    // reserves the OID against unrelated collisions and lets recreation reclaim it.
+    let constraints_exist: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'pg_constraint')",
+        [],
+        |row| row.get(0),
+    )?;
+    let still_referenced = if constraints_exist {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pg_constraint WHERE confrelid = ?1)",
+            [&oid_text],
+            |row| row.get::<_, bool>(0),
+        )?
+    } else {
+        false
+    };
+    if !still_referenced {
+        conn.execute("DELETE FROM __pgsqlite_relation_oids WHERE oid = ?1", [i64::from(oid)])?;
+    }
     Ok(())
 }
 

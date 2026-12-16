@@ -33,6 +33,9 @@ async fn test_colliding_table_names_have_distinct_oids_and_columns() {
             db.execute("CREATE TABLE drop_child (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES drop_parent(id))").await?;
             db.execute("DROP TABLE drop_parent").await?;
             db.execute("CREATE TABLE drop_parent (id INTEGER PRIMARY KEY)").await?;
+            db.execute("CREATE TABLE reserved_parent (id INTEGER PRIMARY KEY)").await?;
+            db.execute("CREATE TABLE reserved_child (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES reserved_parent(id))").await?;
+            db.execute("DROP TABLE reserved_parent").await?;
             Ok(())
         })
     }).await;
@@ -156,6 +159,11 @@ async fn test_colliding_table_names_have_distinct_oids_and_columns() {
         &[],
     ).await.unwrap();
     assert!(!recreated_fk.is_empty(), "child FK must remain after dropping and recreating its parent");
+
+    let reserved: i64 = server.client.query(
+        "SELECT COUNT(*) FROM __pgsqlite_relation_oids WHERE name = 'reserved_parent'", &[],
+    ).await.unwrap()[0].get(0);
+    assert_eq!(reserved, 1, "dropped referenced parent OID must stay reserved");
 
     let reg = server.client.query(
         "SELECT relname FROM pg_class WHERE oid = to_regclass('orders')",
