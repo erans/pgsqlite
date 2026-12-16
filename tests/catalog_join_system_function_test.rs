@@ -191,6 +191,34 @@ async fn test_pg_table_is_visible_join_predicate_is_not_discarded() {
 }
 
 #[tokio::test]
+async fn test_cte_only_join_without_outer_from_returns_unsupported_error() {
+    let server = setup().await;
+    let result = server.client.simple_query(
+        "WITH x AS (SELECT a.attname FROM pg_attribute a JOIN pg_tablespace t ON 1 = 0) \
+         SELECT EXISTS (SELECT 1 FROM x)",
+    ).await;
+    let err = result.expect_err("CTE-only unbacked join must return unsupported error");
+    assert!(
+        err.to_string().contains("unsupported catalog JOIN"),
+        "expected explicit unsupported error, got: {err}"
+    );
+}
+
+#[tokio::test]
+async fn test_set_operation_join_returns_unsupported_error() {
+    let server = setup().await;
+    let result = server.client.simple_query(
+        "SELECT a.attname FROM pg_attribute a JOIN pg_tablespace t ON 1 = 0 \
+         UNION ALL SELECT 'x'",
+    ).await;
+    let err = result.expect_err("set-operation unbacked join must return unsupported error");
+    assert!(
+        err.to_string().contains("unsupported catalog JOIN"),
+        "expected explicit unsupported error, got: {err}"
+    );
+}
+
+#[tokio::test]
 async fn test_pg_extension_join_returns_explicit_unsupported_error() {
     let server = setup().await;
     let result = server.client.query(

@@ -2343,6 +2343,25 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
     ) -> Option<Result<DbResponse, PgSqliteError>> {
         debug!("handle_catalog_query called");
         debug!("HANDLE_CATALOG_QUERY: called with query");
+        let pg_type_join = matches!(
+            &*query.body,
+            SetExpr::Select(select)
+                if !select.from.is_empty()
+                    && matches!(
+                        &select.from[0].relation,
+                        TableFactor::Table { name, .. }
+                            if name.to_string().to_lowercase().contains("pg_type")
+                    )
+                    && (select.from.len() > 1 || !select.from[0].joins.is_empty())
+        );
+        if !pg_type_join
+            && Self::query_has_join_anywhere(query)
+            && !Self::query_relations_are_sqlite_backed(query)
+        {
+            return Some(Err(PgSqliteError::Protocol(format!(
+                "unsupported catalog JOIN over non-SQLite-backed relations: {query}"
+            ))));
+        }
         // Check if this is a SELECT from pg_catalog tables
         if let SetExpr::Select(select) = &*query.body {
             debug!("HANDLE_CATALOG_QUERY: Is SELECT query, from.len()={}, has_joins={}",
@@ -3696,23 +3715,44 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
                 _ => false,
             }
         }
+        fn query_or_cte_has_join(query: &Query) -> bool {
+            fn set_expr_has_join(expr: &SetExpr) -> bool {
+                match expr {
+                    SetExpr::Select(select) => {
+                        select.from.len() > 1
+                            || select.from.iter().any(|twj| {
+                                !twj.joins.is_empty()
+                                    || factor_has_join(&twj.relation)
+                                    || twj
+                                        .joins
+                                        .iter()
+                                        .any(|join| factor_has_join(&join.relation))
+                            })
+                    }
+                    SetExpr::Query(q) => query_or_cte_has_join(q),
+                    SetExpr::SetOperation { left, right, .. } => {
+                        set_expr_has_join(left) || set_expr_has_join(right)
+                    }
+                    _ => false,
+                }
+            }
+            if set_expr_has_join(&query.body) {
+                return true;
+            }
+            query.with.as_ref().is_some_and(|with| {
+                with.cte_tables
+                    .iter()
+                    .any(|cte| query_or_cte_has_join(&cte.query))
+            })
+        }
+
         struct JoinVisitor {
             found: bool,
         }
         impl Visitor for JoinVisitor {
             type Break = ();
             fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
-                if let SetExpr::Select(select) = &*query.body
-                    && (select.from.len() > 1
-                        || select.from.iter().any(|twj| {
-                            !twj.joins.is_empty()
-                                || factor_has_join(&twj.relation)
-                                || twj
-                                    .joins
-                                    .iter()
-                                    .any(|join| factor_has_join(&join.relation))
-                        }))
-                {
+                if query_or_cte_has_join(query) {
                     self.found = true;
                     return ControlFlow::Break(());
                 }
