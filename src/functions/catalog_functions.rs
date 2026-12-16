@@ -134,6 +134,18 @@ pub fn register_catalog_functions(conn: &Connection) -> Result<()> {
     register_column_info_fn!("__pgsqlite_numeric_precision", numeric_precision);
     register_column_info_fn!("__pgsqlite_numeric_scale", numeric_scale);
 
+    conn.create_scalar_function(
+        "__pgsqlite_pg_type_oid",
+        1,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            let pg_type: Option<String> = ctx.get(0)?;
+            Ok(pg_type.map(|t| {
+                crate::types::SchemaTypeMapper::pg_type_string_to_oid(&t) as i64
+            }))
+        },
+    )?;
+
     for (name, func) in [
         ("__pgsqlite_attlen", crate::catalog::column_type_info::pg_attlen as fn(&str) -> i32),
         ("__pgsqlite_atttypmod", crate::catalog::column_type_info::pg_atttypmod),

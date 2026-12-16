@@ -4185,46 +4185,35 @@ fn register_v35_pg_attribute_full_view(registry: &mut BTreeMap<u32, Migration>) 
                 CAST(__pgsqlite_table_oid(m.name) AS TEXT) as attrelid,
                 p.cid + 1 as attnum,
                 p.name as attname,
-                CASE
-                    WHEN p.type LIKE '%INT%' THEN 23
-                    WHEN p.type = 'TEXT' THEN 25
-                    WHEN p.type = 'REAL' THEN 700
-                    WHEN p.type = 'BLOB' THEN 17
-                    WHEN p.type LIKE '%CHAR%' THEN 1043
-                    WHEN p.type = 'BOOLEAN' THEN 16
-                    WHEN p.type = 'DATE' THEN 1082
-                    WHEN p.type LIKE 'TIME%' THEN 1083
-                    WHEN p.type LIKE 'TIMESTAMP%' THEN 1114
-                    ELSE 25
-                END as atttypid,
+                __pgsqlite_pg_type_oid(COALESCE(s.pg_type, p.type)) as atttypid,
                 -1 as attstattarget,
                 __pgsqlite_attlen(COALESCE(s.pg_type, p.type)) as attlen,
                 0 as attndims,
                 -1 as attcacheoff,
                 __pgsqlite_atttypmod(COALESCE(s.pg_type, p.type)) as atttypmod,
-                'f' as attbyval,
+                0 as attbyval,
                 'p' as attstorage,
                 'i' as attalign,
-                CASE WHEN p."notnull" = 1 THEN 't' ELSE 'f' END as attnotnull,
+                CASE WHEN p."notnull" = 1 OR p.pk > 0 THEN 1 ELSE 0 END as attnotnull,
                 CASE
                     WHEN EXISTS (
                         SELECT 1 FROM pg_attrdef def
                         WHERE def.adrelid = CAST(__pgsqlite_table_oid(m.name) AS TEXT)
                         AND def.adnum = CAST(p.cid + 1 AS TEXT)
-                    ) THEN 't'
-                    ELSE 'f'
+                    ) THEN 1
+                    ELSE 0
                 END as atthasdef,
-                'f' as atthasmissing,
+                0 as atthasmissing,
                 CASE WHEN p.type LIKE '%INT%' AND p.pk = 1 THEN 'd' ELSE '' END as attidentity,
                 '' as attgenerated,
-                'f' as attisdropped,
-                't' as attislocal,
+                0 as attisdropped,
+                1 as attislocal,
                 0 as attinhcount,
                 '' as attcollation,
-                '' as attacl,
-                '' as attoptions,
-                '' as attfdwoptions,
-                '' as attmissingval,
+                NULL as attacl,
+                NULL as attoptions,
+                NULL as attfdwoptions,
+                NULL as attmissingval,
                 COALESCE((
                     SELECT def.adsrc FROM pg_attrdef def
                     WHERE def.adrelid = CAST(__pgsqlite_table_oid(m.name) AS TEXT)

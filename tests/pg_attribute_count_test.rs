@@ -5,8 +5,9 @@ use common::setup_test_server_with_init;
 async fn test_pg_attribute_count_star() {
     let server = setup_test_server_with_init(|db| {
         Box::pin(async move {
-            db.execute("CREATE TABLE t1 (a INTEGER, b TEXT)").await?;
+            db.execute("CREATE TABLE t1 (a INTEGER PRIMARY KEY, b TEXT NOT NULL)").await?;
             db.execute("CREATE TABLE t2 (c INTEGER)").await?;
+            db.execute("CREATE TABLE t3 (big BIGINT, flag BOOLEAN)").await?;
             Ok(())
         })
     }).await;
@@ -75,6 +76,28 @@ async fn test_pg_attribute_count_star() {
         &[],
     ).await.expect("atttypmod/attlen predicate count should succeed");
     assert!(typmod_count[0].get::<_, i64>(0) > 0);
+
+    let not_null_count = server.client.query(
+        "SELECT COUNT(*) FROM pg_attribute \
+         WHERE attrelid = (SELECT oid FROM pg_class WHERE relname = 't1') AND attnotnull",
+        &[],
+    ).await.expect("bare boolean predicate should work in SQLite view");
+    assert_eq!(not_null_count[0].get::<_, i64>(0), 2);
+
+    let type_oids = server.client.query(
+        "SELECT COUNT(*) FROM pg_attribute \
+         WHERE attrelid = (SELECT oid FROM pg_class WHERE relname = 't3') \
+           AND atttypid = 20",
+        &[],
+    ).await.expect("pg type OID predicate should work in SQLite view");
+    assert_eq!(type_oids[0].get::<_, i64>(0), 1);
+
+    let null_counts = server.client.query(
+        "SELECT COUNT(attacl), COUNT(*) FROM pg_attribute",
+        &[],
+    ).await.expect("nullable metadata aggregate should work");
+    assert_eq!(null_counts[0].get::<_, i64>(0), 0);
+    assert_eq!(null_counts[0].get::<_, i64>(1), all[0].get::<_, i64>(0));
 
     let json_agg = server.client.query(
         "SELECT json_object_agg(attname, attnum) FROM pg_attribute",

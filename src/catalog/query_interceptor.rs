@@ -2731,8 +2731,20 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
                                         let rows_result: rusqlite::Result<Vec<Vec<Option<Vec<u8>>>>> = stmt.query_map([], |row| {
                                             let mut values = Vec::new();
                                             for i in 0..column_count {
-                                                let value: Option<String> = row.get(i).ok();
-                                                values.push(value.map(|s| s.into_bytes()));
+                                                let value: rusqlite::types::Value = row.get(i)?;
+                                                values.push(match value {
+                                                    rusqlite::types::Value::Null => None,
+                                                    rusqlite::types::Value::Integer(v) => {
+                                                        Some(v.to_string().into_bytes())
+                                                    }
+                                                    rusqlite::types::Value::Real(v) => {
+                                                        Some(v.to_string().into_bytes())
+                                                    }
+                                                    rusqlite::types::Value::Text(v) => {
+                                                        Some(v.into_bytes())
+                                                    }
+                                                    rusqlite::types::Value::Blob(v) => Some(v),
+                                                });
                                             }
                                             Ok(values)
                                         })?.collect();
