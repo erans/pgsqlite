@@ -133,6 +133,8 @@ async fn setup_view_server() -> common::TestServer {
             db.execute("CREATE VIEW v_chain3 AS SELECT ts FROM v_chain2").await?;
             db.execute("CREATE VIEW v_chain4 AS SELECT ts FROM v_chain3").await?;
             db.execute("CREATE VIEW v_chain5 AS SELECT ts FROM v_chain4").await?;
+            db.execute("CREATE TABLE double_table (ratio DOUBLE)").await?;
+            db.execute("CREATE VIEW v_double AS SELECT ratio FROM double_table").await?;
             Ok(())
         })
     })
@@ -630,6 +632,18 @@ async fn pg_attribute_reports_view_columns() {
     assert_eq!(case_reused_view.len(), 1);
     assert_eq!(case_reused_view[0].get::<_, String>(0), "x");
     assert_eq!(case_reused_view[0].get::<_, String>(1), "23");
+
+    let double_view = client
+        .query(
+            "SELECT CAST(a.atttypid AS TEXT) FROM pg_attribute a \
+             JOIN pg_class c ON c.oid = a.attrelid \
+             WHERE c.relname = 'v_double' AND a.attname = 'ratio'",
+            &[],
+        )
+        .await
+        .expect("DOUBLE view column should report float8 in pg_attribute");
+    assert_eq!(double_view.len(), 1);
+    assert_eq!(double_view[0].get::<_, String>(0), "701");
 }
 
 #[tokio::test]

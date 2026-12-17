@@ -189,7 +189,9 @@ impl SchemaTypeMapper {
             "smallint" | "SMALLINT" | "int2" | "INT2" => return PgType::Int2.to_oid(),
             "boolean" | "BOOLEAN" | "bool" | "BOOL" => return PgType::Bool.to_oid(),
             "real" | "REAL" | "float4" | "FLOAT4" => return PgType::Float4.to_oid(),
-            "double precision" | "DOUBLE PRECISION" | "float8" | "FLOAT8" => return PgType::Float8.to_oid(),
+            "double precision" | "DOUBLE PRECISION" | "float8" | "FLOAT8" | "double" | "DOUBLE" => {
+                return PgType::Float8.to_oid();
+            }
             "numeric" | "NUMERIC" | "decimal" | "DECIMAL" => return PgType::Numeric.to_oid(),
             "varchar" | "VARCHAR" => return PgType::Varchar.to_oid(),
             "char" | "CHAR" => return PgType::Char.to_oid(),
@@ -247,7 +249,7 @@ impl SchemaTypeMapper {
             
             // Floating point
             "REAL" | "FLOAT4" => PgType::Float4.to_oid(),
-            "DOUBLE PRECISION" | "FLOAT8" | "FLOAT" => PgType::Float8.to_oid(),
+            "DOUBLE PRECISION" | "FLOAT8" | "FLOAT" | "DOUBLE" => PgType::Float8.to_oid(),
             "NUMERIC" | "DECIMAL" => PgType::Numeric.to_oid(),
             
             // Text types
