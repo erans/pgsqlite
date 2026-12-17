@@ -18,5 +18,6 @@ pub mod constraint_populator;
 pub mod internal_relations;
 pub mod oid_registry;
 pub mod column_type_info;
+pub mod view_column_type;
 
 pub use query_interceptor::CatalogInterceptor;

@@ -165,7 +165,7 @@ impl SchemaTypeMapper {
                 "char" | "character" | "bpchar" => PgType::CharArray.to_oid(),
                 "real" | "float4" => 1021,
                 "float" => if float_is_real { 1021 } else { 1022 },
-                "double precision" | "float8" => 1022,
+                "double precision" | "float8" | "double" => 1022,
                 "numeric" | "decimal" => 1231,
                 "bytea" => 1001,
                 "date" => 1182,
@@ -189,7 +189,9 @@ impl SchemaTypeMapper {
             "smallint" | "SMALLINT" | "int2" | "INT2" => return PgType::Int2.to_oid(),
             "boolean" | "BOOLEAN" | "bool" | "BOOL" => return PgType::Bool.to_oid(),
             "real" | "REAL" | "float4" | "FLOAT4" => return PgType::Float4.to_oid(),
-            "double precision" | "DOUBLE PRECISION" | "float8" | "FLOAT8" => return PgType::Float8.to_oid(),
+            "double precision" | "DOUBLE PRECISION" | "float8" | "FLOAT8" | "double" | "DOUBLE" => {
+                return PgType::Float8.to_oid();
+            }
             "numeric" | "NUMERIC" | "decimal" | "DECIMAL" => return PgType::Numeric.to_oid(),
             "varchar" | "VARCHAR" => return PgType::Varchar.to_oid(),
             "char" | "CHAR" => return PgType::Char.to_oid(),
@@ -247,7 +249,7 @@ impl SchemaTypeMapper {
             
             // Floating point
             "REAL" | "FLOAT4" => PgType::Float4.to_oid(),
-            "DOUBLE PRECISION" | "FLOAT8" | "FLOAT" => PgType::Float8.to_oid(),
+            "DOUBLE PRECISION" | "FLOAT8" | "FLOAT" | "DOUBLE" => PgType::Float8.to_oid(),
             "NUMERIC" | "DECIMAL" => PgType::Numeric.to_oid(),
             
             // Text types
@@ -776,4 +778,10 @@ mod tests {
             None
         );
     }
+
+    #[test]
+    fn double_array_maps_to_float8_array() {
+        assert_eq!(SchemaTypeMapper::pg_type_string_to_oid("DOUBLE[]"), 1022);
+    }
+
 }

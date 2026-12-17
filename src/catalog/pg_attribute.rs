@@ -112,7 +112,7 @@ impl PgAttributeHandler {
         } else {
             // Query all tables
             debug!("PG_ATTRIBUTE: No table filter found, querying all tables");
-            let tables_response = db.query("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '__pgsqlite_%'").await?;
+            let tables_response = db.query("SELECT name FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' AND substr(name, 1, 11) <> '__pgsqlite_'").await?;
             debug!("Found {} user tables in sqlite_master", tables_response.rows.len());
             
             for table_row in &tables_response.rows {
@@ -256,19 +256,40 @@ async fn add_table_attributes(
     debug!("Getting column info for table: {}", table_name);
     println!("PG_ATTRIBUTE DEBUG: Getting column info for table: {}", table_name);
 
+    let escaped_table = table_name.replace('\'', "''");
     // Get column information from PRAGMA
-    let col_info_query = format!("PRAGMA table_info({table_name})");
+    let col_info_query = format!("SELECT * FROM pragma_table_info('{escaped_table}')");
     println!("PG_ATTRIBUTE DEBUG: Running PRAGMA query: {}", col_info_query);
     let col_info = db.query(&col_info_query).await?;
     println!("PG_ATTRIBUTE DEBUG: PRAGMA query returned {} rows", col_info.rows.len());
     
     debug!("PRAGMA table_info returned {} columns for table {}", col_info.rows.len(), table_name);
     
-    // Also check if we have type info in __pgsqlite_schema
-    let schema_query = format!(
-        "SELECT column_name, pg_type FROM __pgsqlite_schema WHERE table_name = '{table_name}'"
+    // Also check if we have type info in __pgsqlite_schema. Views have no
+    // schema rows, and a stale table row must not shadow the view definition.
+    let object_type_query = format!(
+        "SELECT type FROM sqlite_master WHERE name = '{escaped_table}' COLLATE NOCASE LIMIT 1"
     );
-    let schema_info = db.query(&schema_query).await.ok();
+    let object_type = db
+        .query(&object_type_query)
+        .await
+        .ok()
+        .and_then(|response| {
+            response
+                .rows
+                .first()
+                .and_then(|row| row.first())
+                .and_then(|value| value.as_ref())
+                .map(|bytes| String::from_utf8_lossy(bytes).to_string())
+        });
+    let schema_info = if object_type.as_deref() == Some("view") {
+        None
+    } else {
+        let schema_query = format!(
+            "SELECT column_name, pg_type FROM __pgsqlite_schema WHERE table_name = '{escaped_table}'"
+        );
+        db.query(&schema_query).await.ok()
+    };
     
     // Build a map of column name to pg_type
     let mut type_map = std::collections::HashMap::new();
@@ -286,6 +307,20 @@ async fn add_table_attributes(
         // PRAGMA table_info returns: cid, name, type, notnull, dflt_value, pk
         if let Some(Some(col_name_bytes)) = col_row.get(1) {
             let col_name = String::from_utf8_lossy(col_name_bytes);
+            if !type_map.contains_key(col_name.as_ref()) {
+                let escaped_column = col_name.replace('\'', "''");
+                let type_query = format!(
+                    "SELECT __pgsqlite_relation_column_type('{escaped_table}', '{escaped_column}')"
+                );
+                if let Ok(response) = db.query(&type_query).await
+                    && let Some(Some(bytes)) = response.rows.first().and_then(|row| row.first())
+                {
+                    let pg_type = String::from_utf8_lossy(bytes).to_string();
+                    if !pg_type.trim().is_empty() {
+                        type_map.insert(col_name.to_string(), pg_type);
+                    }
+                }
+            }
             let sqlite_type = col_row.get(2)
                 .and_then(|v| v.as_ref())
                 .map(|v| String::from_utf8_lossy(v).to_string())
@@ -338,7 +373,7 @@ async fn add_table_attributes(
                 .cloned()
                 .unwrap_or_else(|| sqlite_type.clone());
             let layout = crate::catalog::column_type_info::pg_type_layout(&declared_type_for_layout);
-            let (pg_type_oid, attlen, atttypmod) = if let Some(pg_type_str) = type_map.get(col_name.as_ref()) {
+            let (pg_type_oid, _attlen, _atttypmod) = if let Some(pg_type_str) = type_map.get(col_name.as_ref()) {
                 // Check if this is an ENUM type
                 let type_upper = pg_type_str.to_uppercase();
                 let base_type = if let Some(paren_pos) = type_upper.find('(') {
@@ -733,8 +768,20 @@ fn parse_pg_type(pg_type_str: &str) -> (i32, i16, i32) {
         "INT2" | "SMALLINT" => (PgType::Int2.to_oid(), 2),
         "INT4" | "INT" | "INTEGER" => (PgType::Int4.to_oid(), 4),
         "INT8" | "BIGINT" => (PgType::Int8.to_oid(), 8),
+        "FLOAT" => {
+            if type_mod
+                .as_ref()
+                .and_then(|mods| mods.first())
+                .and_then(|modifier| modifier.parse::<i32>().ok())
+                .is_some_and(|precision| precision <= 24)
+            {
+                (PgType::Float4.to_oid(), 4)
+            } else {
+                (PgType::Float8.to_oid(), 8)
+            }
+        }
         "FLOAT4" | "REAL" => (PgType::Float4.to_oid(), 4),
-        "FLOAT8" | "DOUBLE PRECISION" => (PgType::Float8.to_oid(), 8),
+        "FLOAT8" | "DOUBLE PRECISION" | "DOUBLE" => (PgType::Float8.to_oid(), 8),
         "TEXT" => (PgType::Text.to_oid(), -1),
         "VARCHAR" => (PgType::Varchar.to_oid(), -1),
         "CHAR" => (PgType::Char.to_oid(), -1),
@@ -837,3 +884,17 @@ fn map_sqlite_to_pg_type(sqlite_type: &str) -> (i32, i16, i32) {
     (oid, attlen, -1) // atttypmod = -1 for no modifier
 }
 
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sqlite_declared_float_types_map_to_float_oids() {
+        assert_eq!(parse_pg_type("DOUBLE").0, PgType::Float8.to_oid());
+        assert_eq!(parse_pg_type("FLOAT").0, PgType::Float8.to_oid());
+        assert_eq!(parse_pg_type("FLOAT(24)").0, PgType::Float4.to_oid());
+        assert_eq!(parse_pg_type("FLOAT(25)").0, PgType::Float8.to_oid());
+    }
+}
