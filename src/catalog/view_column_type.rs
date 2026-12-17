@@ -9,6 +9,8 @@ use std::collections::{HashMap, HashSet};
 
 type CteMap = HashMap<String, CteDef>;
 
+const MAX_RESOLUTION_DEPTH: usize = 128;
+
 #[derive(Debug, Clone)]
 struct CteDef {
     query: Box<Query>,
@@ -30,7 +32,7 @@ fn resolve_relation_column(
     column: &str,
     depth: usize,
 ) -> Option<String> {
-    if depth > 8 {
+    if depth > MAX_RESOLUTION_DEPTH {
         return None;
     }
 
@@ -151,7 +153,7 @@ fn resolve_query_column(
     ctes: &CteMap,
     depth: usize,
 ) -> Option<String> {
-    if depth > 8 {
+    if depth > MAX_RESOLUTION_DEPTH {
         return None;
     }
     if let Some(index) = source
@@ -187,7 +189,7 @@ fn resolve_query_ordinal(
     ctes: &CteMap,
     depth: usize,
 ) -> Option<String> {
-    if depth > 8 {
+    if depth > MAX_RESOLUTION_DEPTH {
         return None;
     }
     let merged = merged_ctes(ctes, query.with.as_ref());
@@ -201,7 +203,7 @@ fn resolve_set_expr_ordinal(
     ctes: &CteMap,
     depth: usize,
 ) -> Option<String> {
-    if depth > 8 {
+    if depth > MAX_RESOLUTION_DEPTH {
         return None;
     }
     match body {
@@ -330,7 +332,7 @@ fn query_output_columns(
     ctes: &CteMap,
     depth: usize,
 ) -> Vec<String> {
-    if depth > 8 {
+    if depth > MAX_RESOLUTION_DEPTH {
         return Vec::new();
     }
     let merged = merged_ctes(ctes, query.with.as_ref());
@@ -343,7 +345,7 @@ fn set_expr_output_columns(
     ctes: &CteMap,
     depth: usize,
 ) -> Vec<String> {
-    if depth > 8 {
+    if depth > MAX_RESOLUTION_DEPTH {
         return Vec::new();
     }
     let select = match body {
@@ -886,7 +888,7 @@ mod tests {
                     sqlite_type TEXT NOT NULL,
                     PRIMARY KEY (table_name, column_name)
                 );
-                CREATE TABLE raw_table (i INTEGER, name VARCHAR(20));
+                CREATE TABLE raw_table (i INTEGER, name VARCHAR(20), ratio DOUBLE);
                 CREATE VIEW raw_view AS SELECT i, name FROM raw_table;",
             )
             .unwrap();
@@ -897,6 +899,10 @@ mod tests {
         assert_eq!(
             relation_column_type(&connection, "raw_view", "name").as_deref(),
             Some("VARCHAR(20)")
+        );
+        assert_eq!(
+            relation_column_type(&connection, "raw_view", "ratio").as_deref(),
+            Some("DOUBLE")
         );
     }
 }

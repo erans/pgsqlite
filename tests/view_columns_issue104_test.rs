@@ -128,6 +128,11 @@ async fn setup_view_server() -> common::TestServer {
                  SELECT l.id, r.id FROM join_left l JOIN join_right r ON l.id = r.id) SELECT * FROM d",
             )
             .await?;
+            db.execute("CREATE VIEW v_chain1 AS SELECT ts FROM base").await?;
+            db.execute("CREATE VIEW v_chain2 AS SELECT ts FROM v_chain1").await?;
+            db.execute("CREATE VIEW v_chain3 AS SELECT ts FROM v_chain2").await?;
+            db.execute("CREATE VIEW v_chain4 AS SELECT ts FROM v_chain3").await?;
+            db.execute("CREATE VIEW v_chain5 AS SELECT ts FROM v_chain4").await?;
             Ok(())
         })
     })
@@ -529,6 +534,17 @@ async fn information_schema_columns_reports_view_columns_with_pg_types() {
             "wrong duplicate columns for {view_name}"
         );
     }
+
+    let chain = client
+        .query(
+            "SELECT data_type FROM information_schema.columns \
+             WHERE table_name = 'v_chain5' AND column_name = 'ts'",
+            &[],
+        )
+        .await
+        .expect("nested view chain should resolve");
+    assert_eq!(chain.len(), 1);
+    assert_eq!(chain[0].get::<_, String>(0), "timestamp with time zone");
 }
 
 #[tokio::test]
