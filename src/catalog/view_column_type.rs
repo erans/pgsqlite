@@ -239,15 +239,27 @@ fn resolve_projection_column(
 ) -> Option<String> {
     match projection_column {
         ProjectionColumn::Expr(expr) => resolve_expr(connection, expr, sources, ctes, depth),
-        ProjectionColumn::SourceColumn { source, column } => {
-            resolve_source_column(connection, source, column, ctes, depth)
+        ProjectionColumn::SourceColumn {
+            source,
+            column,
+            column_index,
+        } => {
+            if let (SourceOrigin::Query(query), Some(index)) = (&source.origin, column_index) {
+                resolve_query_ordinal(connection, query, *index, ctes, depth)
+            } else {
+                resolve_source_column(connection, source, column, ctes, depth)
+            }
         }
     }
 }
 
 enum ProjectionColumn<'a> {
     Expr(&'a Expr),
-    SourceColumn { source: Source, column: String },
+    SourceColumn {
+        source: Source,
+        column: String,
+        column_index: Option<usize>,
+    },
 }
 
 fn expanded_projection_columns<'a>(
@@ -266,7 +278,10 @@ fn expanded_projection_columns<'a>(
             SelectItem::Wildcard(_) => {
                 let mut seen = HashSet::new();
                 for source in sources {
-                    for column in source_output_columns(connection, source, ctes, depth) {
+                    for (index, column) in source_output_columns(connection, source, ctes, depth)
+                        .into_iter()
+                        .enumerate()
+                    {
                         let lower = column.to_lowercase();
                         let duplicate = matches!(source.suppress, Suppress::Natural)
                             && seen.contains(&lower);
@@ -281,6 +296,7 @@ fn expanded_projection_columns<'a>(
                         columns.push(ProjectionColumn::SourceColumn {
                             source: source.clone(),
                             column,
+                            column_index: Some(index),
                         });
                     }
                 }
@@ -290,10 +306,14 @@ fn expanded_projection_columns<'a>(
                     && let Some(qualifier) = object_name_last_part(name)
                 {
                     for source in matching_sources(sources, &qualifier) {
-                        for column in source_output_columns(connection, source, ctes, depth) {
+                        for (index, column) in source_output_columns(connection, source, ctes, depth)
+                            .into_iter()
+                            .enumerate()
+                        {
                             columns.push(ProjectionColumn::SourceColumn {
                                 source: source.clone(),
                                 column,
+                                column_index: Some(index),
                             });
                         }
                     }

@@ -118,6 +118,16 @@ async fn setup_view_server() -> common::TestServer {
                  SELECT name AS value FROM base UNION ALL SELECT CAST(id AS TEXT) AS value FROM base",
             )
             .await?;
+            db.execute(
+                "CREATE VIEW v_derived_dup AS SELECT * FROM (\
+                 SELECT l.id, r.id FROM join_left l JOIN join_right r ON l.id = r.id) d",
+            )
+            .await?;
+            db.execute(
+                "CREATE VIEW v_cte_dup AS WITH d AS (\
+                 SELECT l.id, r.id FROM join_left l JOIN join_right r ON l.id = r.id) SELECT * FROM d",
+            )
+            .await?;
             Ok(())
         })
     })
@@ -494,6 +504,31 @@ async fn information_schema_columns_reports_view_columns_with_pg_types() {
         .expect("character union common type should resolve");
     assert_eq!(char_union.len(), 1);
     assert_eq!(char_union[0].get::<_, String>(0), "text");
+
+    for view_name in ["v_derived_dup", "v_cte_dup"] {
+        let rows = client
+            .query(
+                &format!(
+                    "SELECT column_name, data_type FROM information_schema.columns \
+                     WHERE table_name = '{view_name}' ORDER BY ordinal_position"
+                ),
+                &[],
+            )
+            .await
+            .expect("derived/CTE duplicate column type should resolve");
+        let got: Vec<(String, String)> = rows
+            .iter()
+            .map(|r| (r.get::<_, String>(0), r.get::<_, String>(1)))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("id".to_string(), "integer".to_string()),
+                ("id:1".to_string(), "bigint".to_string()),
+            ],
+            "wrong duplicate columns for {view_name}"
+        );
+    }
 }
 
 #[tokio::test]
