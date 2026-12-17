@@ -284,7 +284,7 @@ fn expanded_projection_columns<'a>(
                         .into_iter()
                         .enumerate()
                     {
-                        let lower = column.to_lowercase();
+                        let lower = column.to_ascii_lowercase();
                         let duplicate = matches!(source.suppress, Suppress::Natural)
                             && seen.contains(&lower);
                         let suppressed = match &source.suppress {
@@ -370,7 +370,7 @@ fn set_expr_output_columns(
                 let mut seen = HashSet::new();
                 for source in &sources {
                     for column in source_output_columns(connection, source, ctes, depth) {
-                        let lower = column.to_lowercase();
+                        let lower = column.to_ascii_lowercase();
                         let duplicate = matches!(source.suppress, Suppress::Natural)
                             && seen.contains(&lower);
                         let suppressed = match &source.suppress {
@@ -450,7 +450,7 @@ fn merged_ctes(base: &CteMap, with: Option<&With>) -> CteMap {
     let mut merged = base.clone();
     if let Some(with) = with {
         for cte in &with.cte_tables {
-            let name = cte.alias.name.value.to_lowercase();
+            let name = cte.alias.name.value.to_ascii_lowercase();
             let columns = cte
                 .alias
                 .columns
@@ -522,7 +522,7 @@ fn collect_table_factor(
                     .as_ref()
                     .map(|alias| alias.name.value.clone())
                     .unwrap_or_else(|| relation.clone());
-                if let Some(cte) = ctes.get(&relation.to_lowercase()) {
+                if let Some(cte) = ctes.get(&relation.to_ascii_lowercase()) {
                     let column_aliases = if let Some(alias) = alias
                         && !alias.columns.is_empty()
                     {
@@ -659,7 +659,7 @@ fn suppress_for_join(operator: &JoinOperator) -> Suppress {
             columns
                 .iter()
                 .filter_map(object_name_last_part)
-                .map(|name| name.to_lowercase())
+                .map(|name| name.to_ascii_lowercase())
                 .collect(),
         ),
         _ => Suppress::None,
@@ -776,7 +776,7 @@ fn resolve_among_source_group(
     column: &str,
     depth: usize,
 ) -> Option<String> {
-    let lower = column.to_lowercase();
+    let lower = column.to_ascii_lowercase();
     let mut seen_column = false;
     let mut matches = Vec::new();
     for source in sources {
@@ -888,8 +888,8 @@ mod tests {
                     sqlite_type TEXT NOT NULL,
                     PRIMARY KEY (table_name, column_name)
                 );
-                CREATE TABLE raw_table (i INTEGER, name VARCHAR(20), ratio DOUBLE);
-                CREATE VIEW raw_view AS SELECT i, name, ratio FROM raw_table;",
+                CREATE TABLE raw_table (i INTEGER, name VARCHAR(20), ratio DOUBLE, vals DOUBLE[]);
+                CREATE VIEW raw_view AS SELECT i, name, ratio, vals FROM raw_table;",
             )
             .unwrap();
         assert_eq!(
@@ -903,6 +903,33 @@ mod tests {
         assert_eq!(
             relation_column_type(&connection, "raw_view", "ratio").as_deref(),
             Some("DOUBLE")
+        );
+        assert_eq!(
+            relation_column_type(&connection, "raw_view", "vals").as_deref(),
+            Some("DOUBLE[]")
+        );
+    }
+
+    #[test]
+    fn natural_join_uses_ascii_only_column_folding() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE __pgsqlite_schema (
+                    table_name TEXT NOT NULL,
+                    column_name TEXT NOT NULL,
+                    pg_type TEXT NOT NULL,
+                    sqlite_type TEXT NOT NULL,
+                    PRIMARY KEY (table_name, column_name)
+                );
+                CREATE TABLE a (\"Ä\" INTEGER);
+                CREATE TABLE b (\"ä\" BIGINT);
+                CREATE VIEW v (\"Ä\", \"ä\") AS SELECT * FROM a NATURAL JOIN b;",
+            )
+            .unwrap();
+        assert_eq!(
+            relation_column_type(&connection, "v", "ä").as_deref(),
+            Some("BIGINT")
         );
     }
 }
