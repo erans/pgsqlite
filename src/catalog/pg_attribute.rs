@@ -768,7 +768,19 @@ fn parse_pg_type(pg_type_str: &str) -> (i32, i16, i32) {
         "INT2" | "SMALLINT" => (PgType::Int2.to_oid(), 2),
         "INT4" | "INT" | "INTEGER" => (PgType::Int4.to_oid(), 4),
         "INT8" | "BIGINT" => (PgType::Int8.to_oid(), 8),
-        "FLOAT4" | "REAL" | "FLOAT" => (PgType::Float4.to_oid(), 4),
+        "FLOAT" => {
+            if type_mod
+                .as_ref()
+                .and_then(|mods| mods.first())
+                .and_then(|modifier| modifier.parse::<i32>().ok())
+                .is_some_and(|precision| precision <= 24)
+            {
+                (PgType::Float4.to_oid(), 4)
+            } else {
+                (PgType::Float8.to_oid(), 8)
+            }
+        }
+        "FLOAT4" | "REAL" => (PgType::Float4.to_oid(), 4),
         "FLOAT8" | "DOUBLE PRECISION" | "DOUBLE" => (PgType::Float8.to_oid(), 8),
         "TEXT" => (PgType::Text.to_oid(), -1),
         "VARCHAR" => (PgType::Varchar.to_oid(), -1),
@@ -881,6 +893,8 @@ mod tests {
     #[test]
     fn sqlite_declared_float_types_map_to_float_oids() {
         assert_eq!(parse_pg_type("DOUBLE").0, PgType::Float8.to_oid());
-        assert_eq!(parse_pg_type("FLOAT").0, PgType::Float4.to_oid());
+        assert_eq!(parse_pg_type("FLOAT").0, PgType::Float8.to_oid());
+        assert_eq!(parse_pg_type("FLOAT(24)").0, PgType::Float4.to_oid());
+        assert_eq!(parse_pg_type("FLOAT(25)").0, PgType::Float8.to_oid());
     }
 }

@@ -889,7 +889,7 @@ mod tests {
                     PRIMARY KEY (table_name, column_name)
                 );
                 CREATE TABLE raw_table (i INTEGER, name VARCHAR(20), ratio DOUBLE);
-                CREATE VIEW raw_view AS SELECT i, name FROM raw_table;",
+                CREATE VIEW raw_view AS SELECT i, name, ratio FROM raw_table;",
             )
             .unwrap();
         assert_eq!(
