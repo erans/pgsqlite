@@ -334,11 +334,24 @@ impl<'a> ExpressionTypeResolver<'a> {
                 }
             }
             Expr::Value(ValueWithSpan { value, .. }) => self.resolve_value_type(value),
-            Expr::BinaryOp { left, op, right } => {
-                let left_type = self.resolve_expr_type(left, context);
-                let right_type = self.resolve_expr_type(right, context);
-                self.infer_binary_op_type(left_type, op.clone(), right_type)
-            }
+            Expr::BinaryOp { left, op, right } => match op {
+                BinaryOperator::Arrow | BinaryOperator::HashArrow => {
+                    self.resolve_expr_type(left, context)
+                }
+                BinaryOperator::LongArrow
+                | BinaryOperator::HashLongArrow
+                | BinaryOperator::AtQuestion => PgType::Text,
+                BinaryOperator::AtArrow
+                | BinaryOperator::ArrowAt
+                | BinaryOperator::Question
+                | BinaryOperator::QuestionAnd
+                | BinaryOperator::QuestionPipe => PgType::Bool,
+                _ => {
+                    let left_type = self.resolve_expr_type(left, context);
+                    let right_type = self.resolve_expr_type(right, context);
+                    self.infer_binary_op_type(left_type, op.clone(), right_type)
+                }
+            },
             Expr::UnaryOp { op, expr } => {
                 let expr_type = self.resolve_expr_type(expr, context);
                 self.infer_unary_op_type(*op, expr_type)

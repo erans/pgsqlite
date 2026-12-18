@@ -883,8 +883,12 @@ impl QueryExecutor {
             translated_query = PgTableIsVisibleTranslator::translate(&translated_query);
         }
         
-        // Translate array operators with metadata
-        if translation_flags.contains(crate::translator::TranslationFlags::ARRAY) {
+        // Translate array operators with metadata (including array containment
+        // left behind by the JSON rewriter for array-typed operands).
+        if translation_flags.contains(crate::translator::TranslationFlags::ARRAY)
+            || translated_query.contains("@>")
+            || translated_query.contains("<@")
+        {
             use crate::translator::ArrayTranslator;
             match ArrayTranslator::translate_with_metadata(&translated_query) {
             Ok((translated, metadata)) => {

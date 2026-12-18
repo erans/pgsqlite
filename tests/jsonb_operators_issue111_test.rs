@@ -67,6 +67,7 @@ async fn jsonb_containment_operators_work_for_objects_and_arrays() {
     )
     .await;
     assert_predicate(client, "ARRAY[1] <@ ARRAY[1,2]", true).await;
+    assert_predicate(client, "ARRAY[1] <@ '{\"1\"}'", true).await;
 
     client
         .simple_query("CREATE TABLE array_data (tags TEXT)")
@@ -90,18 +91,18 @@ async fn jsonb_containment_operators_work_for_objects_and_arrays() {
         .await
         .unwrap();
     client
-        .simple_query("CREATE TABLE typed_array_data (tags TEXT[])")
+        .simple_query("CREATE TABLE typed_tags (tags TEXT[])")
         .await
         .unwrap();
     client
-        .simple_query("INSERT INTO typed_array_data VALUES ('[\"true\"]')")
+        .simple_query("INSERT INTO typed_tags VALUES ('[\"true\"]')")
         .await
         .unwrap();
     assert_eq!(
         raw_scalar(
             client,
             "SELECT CASE WHEN (tags @> '{true}') THEN 't' ELSE 'f' END \
-             FROM typed_array_data",
+             FROM typed_tags",
         )
         .await,
         "t"
@@ -346,6 +347,17 @@ async fn jsonb_path_operators_work_on_literals() {
     let wildcard_row = client.query(&wildcard_stmt, &[&"a"]).await.unwrap();
     let wildcard_value: serde_json::Value = wildcard_row[0].get(2);
     assert_eq!(wildcard_value, serde_json::json!({"b": 1}));
+
+    let chained_stmt = client
+        .prepare_typed(
+            "SELECT (data -> $1) -> $2 FROM jsonb_wildcard",
+            &[tokio_postgres::types::Type::TEXT, tokio_postgres::types::Type::TEXT],
+        )
+        .await
+        .unwrap();
+    let chained_row = client.query(&chained_stmt, &[&"a", &"b"]).await.unwrap();
+    let chained_value: serde_json::Value = chained_row[0].get(0);
+    assert_eq!(chained_value, serde_json::json!(1));
 
     let cte_stmt = client
         .prepare_typed(
