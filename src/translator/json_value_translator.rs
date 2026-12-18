@@ -191,7 +191,8 @@ impl<'a> JsonValueRewriter<'a> {
         match name.as_str() {
             "to_json" | "to_jsonb" | "array_to_json" => {
                 if let FunctionArguments::List(list) = &mut function.args
-                    && list.args.len() == 1
+                    && !list.args.is_empty()
+                    && (name != "array_to_json" || list.args.len() <= 2)
                     && let FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) = &mut list.args[0]
                 {
                     let original = expr.clone();
@@ -410,9 +411,13 @@ fn format_interval_literal(text: &str) -> String {
     if !parsed_any {
         return text.trim().to_string();
     }
-    if months != 0 && days != 0 {
-        days += (micros / 86_400_000_000) as i64;
-        micros %= 86_400_000_000;
+    if micros < 0 {
+        let abs = micros.unsigned_abs();
+        let extra_days = abs / 86_400_000_000;
+        if extra_days > 0 {
+            days -= extra_days as i64;
+            micros = -((abs % 86_400_000_000) as i128);
+        }
     } else if micros >= 86_400_000_000 {
         days += (micros / 86_400_000_000) as i64;
         micros %= 86_400_000_000;
@@ -422,8 +427,8 @@ fn format_interval_literal(text: &str) -> String {
         parts.push(format!("{months} mon"));
     }
     if days != 0 {
-        parts.push(if days.abs() == 1 {
-            format!("{days} day")
+        parts.push(if days == 1 {
+            format!("1 day")
         } else {
             format!("{days} days")
         });

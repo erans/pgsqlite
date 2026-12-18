@@ -91,6 +91,9 @@ async fn to_json_converts_literals_and_typed_columns() {
         raw_scalar(client, "SELECT array_to_json(ARRAY[1,2])").await,
         "[1,2]"
     );
+    let pretty_array = raw_scalar(client, "SELECT array_to_json(ARRAY[1,2], true)").await;
+    assert!(pretty_array.contains('\n'), "{pretty_array}");
+    assert!(pretty_array.contains('1') && pretty_array.contains('2'));
     assert_eq!(
         raw_scalar(client, "SELECT to_json(TIMESTAMP '1969-12-31 23:59:59.500000')").await,
         "\"1969-12-31T23:59:59.500000\""
@@ -106,6 +109,10 @@ async fn to_json_converts_literals_and_typed_columns() {
     assert_eq!(
         raw_scalar(client, "SELECT to_json(INTERVAL '1.5 day')").await,
         "\"1 day 12:00:00\""
+    );
+    assert_eq!(
+        raw_scalar(client, "SELECT to_json(INTERVAL '-1.5 day')").await,
+        "\"-1 days -12:00:00\""
     );
     let control_text = raw_scalar(
         client,

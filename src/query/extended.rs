@@ -7059,7 +7059,13 @@ fn decode_pg_binary_array(
             }
             790 if data.len() == 8 => {
                 let cents = i64::from_be_bytes(data.try_into().map_err(|_| "bad money".to_string())?);
-                Ok(serde_json::Value::String(format!("{:.2}", cents as f64 / 100.0)))
+                let sign = if cents < 0 { "-" } else { "" };
+                let abs = cents.unsigned_abs();
+                Ok(serde_json::Value::String(format!(
+                    "{sign}{}.{:02}",
+                    abs / 100,
+                    abs % 100
+                )))
             }
             869 | 650 => {
                 if data.len() < 4 {
@@ -7299,14 +7305,24 @@ fn parse_pg_text_array_to_json(text: &str, element_type: PgType) -> Result<Strin
                     }
                     values.push(convert_array_element_token(&value, self.element_type)?);
                 } else {
-                    let start = self.pos;
+                    let mut raw = String::new();
                     while let Some(c) = self.text[self.pos..].chars().next() {
                         if c == ',' || c == '}' {
                             break;
                         }
+                        if c == '\\' {
+                            self.pos += c.len_utf8();
+                            if self.pos < self.text.len() {
+                                let escaped = self.text[self.pos..].chars().next().unwrap();
+                                raw.push(escaped);
+                                self.pos += escaped.len_utf8();
+                            }
+                            continue;
+                        }
+                        raw.push(c);
                         self.pos += c.len_utf8();
                     }
-                    let raw = self.text[start..self.pos].trim();
+                    let raw = raw.trim();
                     if raw.eq_ignore_ascii_case("NULL") {
                         values.push("null".to_string());
                     } else {
@@ -7658,6 +7674,20 @@ mod tests {
         let leading_decimal = super::parse_pg_text_array_to_json("{.5}", PgType::Numeric).unwrap();
         assert_eq!(leading_decimal, "[0.5]");
         assert!(super::parse_pg_text_array_to_json("{32768}", PgType::Int2).is_err());
+        assert_eq!(
+            super::parse_pg_text_array_to_json("[2:3]={1,2}", PgType::Int4).unwrap(),
+            "[1,2]"
+        );
+        assert_eq!(
+            super::parse_pg_text_array_to_json("{a\\,b,c}", PgType::Text).unwrap(),
+            "[\"a,b\",\"c\"]"
+        );
+        let money = super::decode_pg_binary_array(
+            &element_array(790, &i64::MAX.to_be_bytes()),
+            Some(790),
+        )
+        .unwrap();
+        assert_eq!(money, serde_json::json!(["92233720368547758.07"]));
     }
 
     #[test]

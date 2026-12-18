@@ -382,7 +382,7 @@ pub fn register_json_functions(conn: &Connection) -> Result<()> {
     )?;
 
     // to_json(anyelement) / to_jsonb - Convert to JSON
-    for name in ["to_json", "to_jsonb", "array_to_json"] {
+    for name in ["to_json", "to_jsonb"] {
         conn.create_scalar_function(
             name,
             1,
@@ -414,6 +414,72 @@ pub fn register_json_functions(conn: &Connection) -> Result<()> {
         )?;
     }
     
+    for name in ["array_to_json"] {
+        conn.create_scalar_function(
+            name,
+            1,
+            FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_SUBTYPE,
+            |ctx| {
+                if ctx.get_subtype(0) == RAW_JSON_SUBTYPE
+                    && let ValueRef::Text(bytes) = ctx.get_raw(0)
+                {
+                    let text = String::from_utf8_lossy(bytes);
+                    if serde_json::from_str::<JsonValue>(&text).is_ok() {
+                        return Ok(text.into_owned());
+                    }
+                }
+                if let Ok(s) = ctx.get::<String>(0) {
+                    Ok(serde_json::to_string(&s).unwrap())
+                } else {
+                    match ctx.get_raw(0) {
+                        ValueRef::Null => Ok("null".to_string()),
+                        ValueRef::Integer(i) => Ok(i.to_string()),
+                        ValueRef::Real(f) => Ok(f.to_string()),
+                        ValueRef::Text(s) => Ok(serde_json::to_string(&s).unwrap()),
+                        ValueRef::Blob(b) => {
+                            let hex = b.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+                            Ok(serde_json::to_string(&hex).unwrap())
+                        }
+                    }
+                }
+            },
+        )?;
+    }
+    conn.create_scalar_function(
+        "array_to_json",
+        2,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_SUBTYPE,
+        |ctx| {
+            let raw = if ctx.get_subtype(0) == RAW_JSON_SUBTYPE
+                && let ValueRef::Text(bytes) = ctx.get_raw(0)
+            {
+                String::from_utf8_lossy(bytes).into_owned()
+            } else {
+                match ctx.get_raw(0) {
+                    ValueRef::Text(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+                    ValueRef::Integer(i) => i.to_string(),
+                    ValueRef::Real(f) => f.to_string(),
+                    ValueRef::Null => "null".to_string(),
+                    ValueRef::Blob(bytes) => {
+                        serde_json::to_string(&format!("\\x{}", hex::encode(bytes))).unwrap()
+                    }
+                }
+            };
+            let parsed = serde_json::from_str::<JsonValue>(&raw)
+                .unwrap_or_else(|_| JsonValue::String(raw.clone()));
+            let pretty = ctx
+                .get_raw(1)
+                .as_i64()
+                .map(|value| value != 0)
+                .unwrap_or(false);
+            if pretty {
+                Ok(serde_json::to_string_pretty(&parsed).unwrap_or(raw))
+            } else {
+                Ok(serde_json::to_string(&parsed).unwrap_or(raw))
+            }
+        },
+    )?;
+
     // json_build_object(variadic "any") - Build JSON object from key-value pairs
     conn.create_scalar_function(
         "json_build_object",
