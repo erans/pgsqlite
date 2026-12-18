@@ -468,6 +468,9 @@ fn parse_clock_interval(token: &str) -> Option<i128> {
     let seconds: i128 = sec_parts[0].parse().ok()?;
     let fraction: i128 = if sec_parts.len() > 1 {
         let frac = sec_parts[1];
+        if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
         let mut padded = frac.to_string();
         while padded.len() < 6 {
             padded.push('0');
@@ -557,6 +560,16 @@ mod tests {
         )
         .unwrap();
         assert!(translated.contains("'bool'"), "{translated}");
+    }
+
+    #[test]
+    fn invalid_non_ascii_interval_clock_does_not_panic() {
+        let conn = Connection::open_in_memory().unwrap();
+        let translated = JsonValueTranslator::translate(
+            "SELECT to_json(INTERVAL '00:00:00.aaaaaé')",
+            &conn,
+        );
+        assert!(translated.is_ok());
     }
 
     #[test]

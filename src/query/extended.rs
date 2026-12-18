@@ -7410,10 +7410,23 @@ fn convert_array_element_token(raw: &str, element_type: PgType) -> Result<String
             if lower == "-infinity" || lower == "-inf" {
                 return Ok("\"-Infinity\"".to_string());
             }
-            trimmed
-                .parse::<f64>()
-                .map_err(|_| format!("invalid float array element: {raw}"))?;
-            Ok(trimmed.trim_start_matches('+').to_string())
+            if element_type == PgType::Float4 {
+                let value = trimmed
+                    .parse::<f32>()
+                    .map_err(|_| format!("invalid float4 array element: {raw}"))?;
+                if !value.is_finite() {
+                    return Err(format!("out-of-range float4 array element: {raw}"));
+                }
+                Ok(value.to_string())
+            } else {
+                let value = trimmed
+                    .parse::<f64>()
+                    .map_err(|_| format!("invalid float8 array element: {raw}"))?;
+                if !value.is_finite() {
+                    return Err(format!("out-of-range float8 array element: {raw}"));
+                }
+                Ok(trimmed.trim_start_matches('+').to_string())
+            }
         }
         PgType::Money => {
             let stored = crate::types::ValueConverter::pg_to_sqlite(raw.trim(), PgType::Money)
@@ -7729,6 +7742,9 @@ mod tests {
         assert_eq!(nan_array, "[\"NaN\",1.5]");
         let money_text = super::parse_pg_text_array_to_json("{1.23}", PgType::Money).unwrap();
         assert_eq!(money_text, "[\"1.23\"]");
+        let float4 = super::parse_pg_text_array_to_json("{16777217}", PgType::Float4).unwrap();
+        assert_eq!(float4, "[16777216]");
+        assert!(super::parse_pg_text_array_to_json("{1e50}", PgType::Float4).is_err());
 
         let mut inet = Vec::new();
         inet.push(2); // AF_INET
