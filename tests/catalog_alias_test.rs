@@ -12,6 +12,14 @@ async fn catalog_query(query: &str) -> pgsqlite::session::db_handler::DbResponse
         .expect("catalog query should succeed")
 }
 
+async fn view_query(query: &str) -> pgsqlite::session::db_handler::DbResponse {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let db_path = temp_dir.path().join("catalog_alias.db");
+    let db = Arc::new(DbHandler::new(db_path.to_str().unwrap()).unwrap());
+    let translated = pgsqlite::translator::SchemaPrefixTranslator::translate_query(query);
+    db.query(&translated).await.unwrap()
+}
+
 fn text_cell(row: &[Option<Vec<u8>>], index: usize) -> String {
     String::from_utf8(row[index].clone().expect("cell should not be NULL")).unwrap()
 }
@@ -28,7 +36,7 @@ async fn test_pg_catalog_database_alias_projection() {
 
 #[tokio::test]
 async fn test_pg_catalog_roles_alias_projection_uses_source_column() {
-    let response = catalog_query("SELECT rolname AS rolsuper FROM pg_catalog.pg_roles").await;
+    let response = view_query("SELECT rolname AS rolsuper FROM pg_catalog.pg_roles").await;
 
     assert_eq!(response.columns, vec!["rolsuper"]);
     assert_eq!(response.rows.len(), 3);
@@ -41,7 +49,7 @@ async fn test_pg_catalog_namespace_alias_projection() {
     // pg_namespace is now served directly from SQLite (migration v28) instead of being
     // intercepted in Rust, so this alias-projection behavior is exercised against pg_roles
     // instead, which remains a Rust-intercepted catalog.
-    let response = catalog_query("SELECT oid AS did FROM pg_catalog.pg_roles").await;
+    let response = view_query("SELECT oid AS did FROM pg_catalog.pg_roles").await;
 
     assert_eq!(response.columns, vec!["did"]);
     assert_eq!(response.rows.len(), 3);
@@ -52,7 +60,7 @@ async fn test_pg_catalog_namespace_alias_projection() {
 
 #[tokio::test]
 async fn test_catalog_unquoted_aliases_fold_to_lowercase_and_quoted_aliases_preserve_case() {
-    let response = catalog_query(
+    let response = view_query(
         "SELECT oid AS MixedAlias, rolname AS \"SchemaName\" FROM pg_catalog.pg_roles",
     )
     .await;
@@ -76,7 +84,7 @@ async fn test_catalog_wildcard_keeps_trailing_projection_items() {
     assert_eq!(text_cell(&database.rows[0], 0), "1");
     assert_eq!(text_cell(&database.rows[0], 18), "1");
 
-    let roles = catalog_query("SELECT *, oid FROM pg_catalog.pg_roles").await;
+    let roles = view_query("SELECT *, oid FROM pg_catalog.pg_roles").await;
 
     assert_eq!(roles.columns.len(), 14);
     assert_eq!(roles.columns[0], "oid");
@@ -91,14 +99,14 @@ async fn test_catalog_count_star_returns_static_dataset_count() {
     // pg_namespace is now served directly from SQLite (migration v28), so the unfiltered
     // count(*) half of this test is exercised against pg_roles instead (still Rust-intercepted),
     // using a distinct query from the filtered pg_roles count below.
-    let roles_all = catalog_query("SELECT count(*) FROM pg_catalog.pg_roles").await;
+    let roles_all = view_query("SELECT count(*) FROM pg_catalog.pg_roles").await;
 
     assert_eq!(roles_all.columns, vec!["count"]);
     assert_eq!(roles_all.rows.len(), 1);
     assert_eq!(text_cell(&roles_all.rows[0], 0), "3");
 
     let roles =
-        catalog_query("SELECT count(*) FROM pg_catalog.pg_roles WHERE rolcanlogin = 't'").await;
+        view_query("SELECT count(*) FROM pg_catalog.pg_roles WHERE rolcanlogin = 't'").await;
 
     assert_eq!(roles.columns, vec!["count"]);
     assert_eq!(roles.rows.len(), 1);
@@ -107,7 +115,7 @@ async fn test_catalog_count_star_returns_static_dataset_count() {
 
 #[tokio::test]
 async fn test_pg_roles_unquoted_aliases_fold_to_lowercase_and_quoted_aliases_preserve_case() {
-    let response = catalog_query(
+    let response = view_query(
         "SELECT rolname AS DisplayName, oid AS \"RoleOid\" FROM pg_roles",
     )
     .await;
@@ -122,7 +130,7 @@ async fn test_pg_roles_unquoted_aliases_fold_to_lowercase_and_quoted_aliases_pre
 async fn test_pg_roles_cast_projection_uses_inner_source_column() {
     // pg_namespace is now served directly from SQLite (migration v28), so cast-projection
     // behavior is exercised against pg_roles instead, which remains Rust-intercepted.
-    let response = catalog_query("SELECT CAST(oid AS text) AS o FROM pg_catalog.pg_roles").await;
+    let response = view_query("SELECT CAST(oid AS text) AS o FROM pg_catalog.pg_roles").await;
 
     assert_eq!(response.columns, vec!["o"]);
     assert_eq!(response.rows.len(), 3);
@@ -135,7 +143,7 @@ async fn test_pg_roles_cast_projection_uses_inner_source_column() {
 async fn test_pg_roles_nested_projection_uses_inner_source_column() {
     // pg_namespace is now served directly from SQLite (migration v28), so nested-projection
     // behavior is exercised against pg_roles instead, which remains Rust-intercepted.
-    let response = catalog_query("SELECT (oid) AS o FROM pg_catalog.pg_roles").await;
+    let response = view_query("SELECT (oid) AS o FROM pg_catalog.pg_roles").await;
 
     assert_eq!(response.columns, vec!["o"]);
     assert_eq!(response.rows.len(), 3);
@@ -147,7 +155,7 @@ async fn test_pg_roles_compound_identifier_projection_uses_leaf_column() {
     // pg_namespace is now served directly from SQLite (migration v28), so
     // compound-identifier projection is exercised against pg_roles instead, which remains
     // Rust-intercepted.
-    let response = catalog_query("SELECT r.rolname FROM pg_catalog.pg_roles AS r").await;
+    let response = view_query("SELECT r.rolname FROM pg_catalog.pg_roles AS r").await;
 
     assert_eq!(response.columns, vec!["rolname"]);
     assert_eq!(response.rows.len(), 3);
@@ -158,7 +166,7 @@ async fn test_pg_roles_compound_identifier_projection_uses_leaf_column() {
 
 #[tokio::test]
 async fn test_pg_roles_where_filter_with_alias_free_projection() {
-    let response = catalog_query("SELECT rolname FROM pg_roles WHERE rolname = 'postgres'").await;
+    let response = view_query("SELECT rolname FROM pg_roles WHERE rolname = 'postgres'").await;
 
     assert_eq!(response.columns, vec!["rolname"]);
     assert_eq!(response.rows.len(), 1);
@@ -166,15 +174,12 @@ async fn test_pg_roles_where_filter_with_alias_free_projection() {
 }
 
 #[tokio::test]
-async fn test_pg_roles_unknown_source_column_projects_no_columns() {
-    // pg_namespace is now served directly from SQLite (migration v28), so unknown-column
-    // projection behavior is exercised against pg_roles instead, which remains
-    // Rust-intercepted.
-    let response = catalog_query("SELECT nonexistent FROM pg_catalog.pg_roles").await;
-
-    assert!(response.columns.is_empty());
-    assert_eq!(response.rows.len(), 3);
-    assert!(response.rows.iter().all(Vec::is_empty));
+async fn test_pg_roles_unknown_source_column_errors() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let db_path = temp_dir.path().join("catalog_alias_error.db");
+    let db = Arc::new(DbHandler::new(db_path.to_str().unwrap()).unwrap());
+    let result = db.query("SELECT nonexistent FROM pg_roles").await;
+    assert!(result.is_err());
 }
 
 #[tokio::test]

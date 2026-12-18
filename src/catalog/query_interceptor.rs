@@ -9,7 +9,7 @@ use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Location, Span};
 use tracing::{debug, info};
-use super::{pg_attribute::PgAttributeHandler, pg_constraint::PgConstraintHandler, pg_depend::PgDependHandler, pg_enum::PgEnumHandler, pg_description::PgDescriptionHandler, pg_roles::PgRolesHandler, pg_user::PgUserHandler, pg_stats::PgStatsHandler, pg_sequence::PgSequenceHandler, pg_trigger::PgTriggerHandler, pg_settings::PgSettingsHandler, system_functions::SystemFunctions, where_evaluator::WhereEvaluator};
+use super::{pg_constraint::PgConstraintHandler, pg_depend::PgDependHandler, pg_enum::PgEnumHandler, pg_sequence::PgSequenceHandler, pg_trigger::PgTriggerHandler, pg_settings::PgSettingsHandler, system_functions::SystemFunctions, where_evaluator::WhereEvaluator};
 use std::sync::Arc;
 use std::pin::Pin;
 use std::future::Future;
@@ -2180,10 +2180,10 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
 
     /// Catalog tables that exist as real SQLite views/tables (populated by migrations and
     /// constraint_populator) and can therefore be queried with plain SQL once we return `None`
-    /// to let the query fall through. `pg_stats` and `pg_tablespace` are deliberately excluded:
-    /// per migrations v19 and v24 (src/migration/registry.rs), both are handled entirely by the
-    /// catalog interceptor and have no backing SQLite view/table, so routing a JOIN into them to
-    /// raw SQL would fail with "no such table".
+    /// to let the query fall through. `pg_tablespace` is deliberately excluded:
+    /// per migration v24 (src/migration/registry.rs), it is handled entirely by the catalog
+    /// interceptor and has no backing SQLite view/table, so routing a JOIN into it to raw SQL
+    /// would fail with "no such table".
     fn is_sqlite_backed_catalog(name: &str) -> bool {
         name.contains("pg_constraint") || name.contains("pg_attrdef") ||
             name.contains("pg_index") || name.contains("pg_depend") ||
@@ -2194,7 +2194,7 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
     fn is_sqlite_backed_relation(name: &str) -> bool {
         let lower = name.to_lowercase();
         // Physical/migrated catalog relations. Handlers that have no SQLite backing
-        // (pg_stats, pg_tablespace, pg_sequence, pg_trigger, pg_settings, ...) stay out.
+        // (pg_tablespace, pg_sequence, pg_trigger, pg_settings, ...) stay out.
         const SQLITE_BACKED: &[&str] = &[
             "pg_class", "pg_attribute", "pg_type", "pg_namespace", "pg_am",
             "pg_constraint", "pg_attrdef", "pg_index", "pg_depend",
@@ -2202,6 +2202,7 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
             "pg_database", "pg_foreign_data_wrapper",
             "pg_stat_activity", "pg_stat_all_indexes", "pg_stat_all_tables",
             "pg_stat_database", "pg_stat_user_indexes", "pg_stat_user_tables",
+            "pg_stats",
         ];
         let base = lower.rsplit('.').next().unwrap_or(&lower);
         if SQLITE_BACKED.contains(&base) {
@@ -2413,7 +2414,6 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
                 | "pg_replication_slots"
                 | "pg_shdepend"
                 | "pg_statistic"
-                | "pg_stats"
                 | "pg_sequence"
                 | "pg_trigger"
                 | "pg_settings"
@@ -2893,23 +2893,6 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
                 return Some(Ok(Self::handle_pg_statistic_query(select)));
             }
 
-            // Handle pg_attribute queries
-            if table_name.contains("pg_attribute") || table_name.contains("pg_catalog.pg_attribute") {
-                if !PgAttributeHandler::supports_query(select) {
-                    return None;
-                }
-                info!("Routing to PgAttributeHandler for table: {}", table_name);
-                return match PgAttributeHandler::handle_query(select, &db).await {
-                    Ok(response) => {
-                        debug!("PgAttributeHandler returned {} rows", response.rows.len());
-                        Some(Ok(response))
-                    },
-                    Err(_) => {
-                        // PgAttributeHandler error
-                        None
-                    },
-                };
-            }
             
             // Handle pg_enum queries
             if table_name.contains("pg_enum") || table_name.contains("pg_catalog.pg_enum") {
@@ -2931,64 +2914,6 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
                 };
             }
 
-
-            // Handle pg_description queries
-            if table_name.contains("pg_description") || table_name.contains("pg_catalog.pg_description") {
-                info!("Routing to PgDescriptionHandler for table: {}", table_name);
-                return match PgDescriptionHandler::handle_query(select, &db).await {
-                    Ok(response) => {
-                        debug!("PgDescriptionHandler returned {} rows", response.rows.len());
-                        Some(Ok(response))
-                    },
-                    Err(_) => {
-                        // PgDescriptionHandler error
-                        None
-                    },
-                };
-            }
-            // Handle pg_roles queries
-            if table_name.contains("pg_roles") || table_name.contains("pg_catalog.pg_roles") {
-                info!("Routing to PgRolesHandler for table: {}", table_name);
-                return match PgRolesHandler::handle_query(select, &db).await {
-                    Ok(response) => {
-                        debug!("PgRolesHandler returned {} rows", response.rows.len());
-                        Some(Ok(response))
-                    },
-                    Err(_) => {
-                        // PgRolesHandler error
-                        None
-                    },
-                };
-            }
-            // Handle pg_user queries
-            if table_name.contains("pg_user") || table_name.contains("pg_catalog.pg_user") {
-                info!("Routing to PgUserHandler for table: {}", table_name);
-                return match PgUserHandler::handle_query(select, &db).await {
-                    Ok(response) => {
-                        debug!("PgUserHandler returned {} rows", response.rows.len());
-                        Some(Ok(response))
-                    },
-                    Err(_) => {
-                        // PgUserHandler error
-                        None
-                    },
-                };
-            }
-            // Handle pg_stats queries
-            if table_name.contains("pg_stats") || table_name.contains("pg_catalog.pg_stats") {
-                info!("Routing to PgStatsHandler for table: {}", table_name);
-                debug!("PgStatsHandler input select: {:?}", select);
-                return match PgStatsHandler::handle_query(select, &db).await {
-                    Ok(response) => {
-                        debug!("PgStatsHandler returned {} rows", response.rows.len());
-                        Some(Ok(response))
-                    },
-                    Err(_) => {
-                        // PgStatsHandler error
-                        None
-                    },
-                };
-            }
 
             // Handle pg_sequence queries
             if table_name.contains("pg_sequence") || table_name.contains("pg_catalog.pg_sequence") {

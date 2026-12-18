@@ -45,6 +45,7 @@ lazy_static! {
         register_v35_pg_attribute_full_view(&mut registry);
         register_v36_view_columns(&mut registry);
         register_v37_info_schema_handler_views(&mut registry);
+        register_v38_pg_stats_view(&mut registry);
 
         registry
     };
@@ -4786,6 +4787,214 @@ fn migrate_v37_info_schema_handler_views(conn: &Connection) -> anyhow::Result<()
             .map_err(|e| anyhow::anyhow!("migration v37 failed: {e}"))?;
     }
     Ok(())
+}
+
+/// Version 38: back pg_stats with a view and expose pg_attribute booleans in
+/// PostgreSQL text form.
+fn register_v38_pg_stats_view(registry: &mut BTreeMap<u32, Migration>) {
+    registry.insert(38, Migration {
+        version: 38,
+        name: "pg_stats_view",
+        description: "Serve pg_stats from SQLite view and normalize pg_attribute booleans",
+        up: MigrationAction::SqlBatch(&[
+r#"DROP VIEW IF EXISTS pg_attribute"#,
+            r#"
+CREATE VIEW pg_attribute AS
+WITH attrs AS (
+    SELECT
+        m.name AS relation_name,
+        p.cid,
+        p.name,
+        p.type,
+        p."notnull",
+        p.pk,
+        COALESCE(
+            s.pg_type,
+            __pgsqlite_relation_column_type(m.name, p.name),
+            NULLIF(p.type, ''),
+            'TEXT'
+        ) AS pg_type
+    FROM sqlite_master m
+    JOIN pragma_table_info(m.name) p
+    LEFT JOIN __pgsqlite_schema s
+        ON m.type = 'table'
+       AND s.table_name = m.name AND s.column_name = p.name
+    WHERE m.type IN ('table', 'view')
+      AND m.name NOT LIKE 'sqlite_%'
+      AND substr(m.name, 1, 11) <> '__pgsqlite_'
+)
+SELECT
+    CAST(__pgsqlite_table_oid(p.relation_name) AS TEXT) as attrelid,
+    p.name as attname,
+    CASE WHEN e.type_oid IS NOT NULL
+            AND p.pg_type NOT LIKE '%]'
+         THEN e.type_oid
+         ELSE __pgsqlite_pg_type_oid(p.pg_type)
+    END as atttypid,
+    -1 as attstattarget,
+    __pgsqlite_attlen(p.pg_type) as attlen,
+    p.cid + 1 as attnum,
+    0 as attndims,
+    -1 as attcacheoff,
+    __pgsqlite_atttypmod(p.pg_type) as atttypmod,
+    CASE WHEN __pgsqlite_attbyval(p.pg_type) THEN 't' ELSE 'f' END as attbyval,
+    __pgsqlite_attstorage(p.pg_type) as attstorage,
+    __pgsqlite_attalign(p.pg_type) as attalign,
+    CASE WHEN p."notnull" = 1 OR p.pk > 0 THEN 't' ELSE 'f' END as attnotnull,
+    CASE
+        WHEN EXISTS (
+            SELECT 1 FROM pg_attrdef def
+            WHERE def.adrelid = CAST(__pgsqlite_table_oid(p.relation_name) AS TEXT)
+            AND def.adnum = CAST(p.cid + 1 AS TEXT)
+        ) THEN 't'
+        ELSE 'f'
+    END as atthasdef,
+    'f' as atthasmissing,
+    CASE WHEN p.type LIKE '%INT%' AND p.pk = 1 THEN 'd' ELSE '' END as attidentity,
+    '' as attgenerated,
+    'f' as attisdropped,
+    't' as attislocal,
+    0 as attinhcount,
+    0 as attcollation,
+    NULL as attacl,
+    NULL as attoptions,
+    NULL as attfdwoptions,
+    NULL as attmissingval,
+    COALESCE((
+        SELECT def.adsrc FROM pg_attrdef def
+        WHERE def.adrelid = CAST(__pgsqlite_table_oid(p.relation_name) AS TEXT)
+        AND def.adnum = CAST(p.cid + 1 AS TEXT)
+    ), '') as adsrc
+FROM attrs p
+LEFT JOIN __pgsqlite_enum_types e
+    ON lower(e.type_name) = lower(__pgsqlite_array_element_type(p.pg_type))
+"#,
+            r#"DROP VIEW IF EXISTS pg_stats"#,
+            r#"
+CREATE VIEW pg_stats AS
+SELECT
+    'public' as schemaname,
+    m.name as tablename,
+    p.name as attname,
+    'f' as inherited,
+    CASE
+        WHEN upper(p.type) IN ('INTEGER', 'INT', 'BIGINT') THEN
+            CASE
+                WHEN instr(lower(p.name), 'id') > 0 OR lower(p.name) = 'rowid' THEN '0.0'
+                WHEN instr(lower(p.name), 'count') > 0 OR instr(lower(p.name), 'quantity') > 0 THEN '0.05'
+                ELSE '0.1'
+            END
+        WHEN upper(p.type) IN ('REAL', 'FLOAT', 'DOUBLE', 'NUMERIC', 'DECIMAL') THEN
+            CASE
+                WHEN instr(lower(p.name), 'price') > 0 OR instr(lower(p.name), 'amount') > 0 OR instr(lower(p.name), 'cost') > 0 THEN '0.15'
+                ELSE '0.1'
+            END
+        WHEN upper(p.type) IN ('TEXT', 'VARCHAR', 'CHAR') THEN
+            CASE
+                WHEN instr(lower(p.name), 'name') > 0 OR instr(lower(p.name), 'title') > 0 THEN '0.05'
+                WHEN instr(lower(p.name), 'email') > 0 THEN '0.02'
+                WHEN instr(lower(p.name), 'status') > 0 OR instr(lower(p.name), 'type') > 0 OR instr(lower(p.name), 'category') > 0 THEN '0.1'
+                ELSE '0.2'
+            END
+        WHEN upper(p.type) IN ('BOOLEAN', 'BOOL') THEN '0.05'
+        WHEN upper(p.type) IN ('DATE', 'DATETIME', 'TIMESTAMP') THEN '0.1'
+        ELSE '0.1'
+    END as null_frac,
+    CASE
+        WHEN upper(p.type) IN ('INTEGER', 'INT', 'BIGINT') THEN
+            CASE
+                WHEN instr(lower(p.name), 'id') > 0 OR lower(p.name) = 'rowid' THEN '-1'
+                WHEN instr(lower(p.name), 'count') > 0 OR instr(lower(p.name), 'quantity') > 0 THEN '50'
+                ELSE '100'
+            END
+        WHEN upper(p.type) IN ('REAL', 'FLOAT', 'DOUBLE', 'NUMERIC', 'DECIMAL') THEN
+            CASE
+                WHEN instr(lower(p.name), 'price') > 0 OR instr(lower(p.name), 'amount') > 0 OR instr(lower(p.name), 'cost') > 0 THEN '500'
+                ELSE '200'
+            END
+        WHEN upper(p.type) IN ('TEXT', 'VARCHAR', 'CHAR') THEN
+            CASE
+                WHEN instr(lower(p.name), 'name') > 0 OR instr(lower(p.name), 'title') > 0 THEN '1000'
+                WHEN instr(lower(p.name), 'email') > 0 THEN '-0.9'
+                WHEN instr(lower(p.name), 'status') > 0 OR instr(lower(p.name), 'type') > 0 OR instr(lower(p.name), 'category') > 0 THEN '10'
+                ELSE '300'
+            END
+        WHEN upper(p.type) IN ('BOOLEAN', 'BOOL') THEN '2'
+        WHEN upper(p.type) IN ('DATE', 'DATETIME', 'TIMESTAMP') THEN '365'
+        ELSE '100'
+    END as n_distinct,
+    CASE
+        WHEN upper(p.type) IN ('BOOLEAN', 'BOOL') THEN '{t,f}'
+        WHEN upper(p.type) IN ('TEXT', 'VARCHAR', 'CHAR')
+             AND instr(lower(p.name), 'status') > 0 THEN '{active,inactive,pending}'
+        WHEN upper(p.type) IN ('TEXT', 'VARCHAR', 'CHAR')
+             AND (instr(lower(p.name), 'type') > 0 OR instr(lower(p.name), 'category') > 0)
+             THEN '{standard,premium,basic}'
+        WHEN upper(p.type) IN ('INTEGER', 'INT', 'BIGINT')
+             AND (instr(lower(p.name), 'count') > 0 OR instr(lower(p.name), 'quantity') > 0)
+             THEN '{1,2,3,4,5}'
+        ELSE ''
+    END as most_common_vals,
+    CASE
+        WHEN upper(p.type) IN ('BOOLEAN', 'BOOL') THEN '{0.6,0.4}'
+        WHEN upper(p.type) IN ('TEXT', 'VARCHAR', 'CHAR')
+             AND instr(lower(p.name), 'status') > 0 THEN '{0.7,0.2,0.1}'
+        WHEN upper(p.type) IN ('TEXT', 'VARCHAR', 'CHAR')
+             AND (instr(lower(p.name), 'type') > 0 OR instr(lower(p.name), 'category') > 0)
+             THEN '{0.5,0.3,0.2}'
+        WHEN upper(p.type) IN ('INTEGER', 'INT', 'BIGINT')
+             AND (instr(lower(p.name), 'count') > 0 OR instr(lower(p.name), 'quantity') > 0)
+             THEN '{0.3,0.25,0.2,0.15,0.1}'
+        ELSE ''
+    END as most_common_freqs,
+    CASE
+        WHEN upper(p.type) IN ('INTEGER', 'INT', 'BIGINT') THEN '{1,10,25,50,100,250,500,1000,2500,5000,10000}'
+        WHEN upper(p.type) IN ('REAL', 'FLOAT', 'DOUBLE', 'NUMERIC', 'DECIMAL') THEN '{0.01,1.0,5.0,10.0,25.0,50.0,100.0,250.0,500.0,1000.0}'
+        WHEN upper(p.type) IN ('DATE', 'DATETIME', 'TIMESTAMP') THEN '{2020-01-01,2020-04-01,2020-07-01,2020-10-01,2021-01-01,2021-04-01,2021-07-01,2021-10-01,2022-01-01}'
+        WHEN upper(p.type) IN ('TEXT', 'VARCHAR', 'CHAR') THEN '{A,E,I,M,Q,T,X,Z}'
+        ELSE ''
+    END as histogram_bounds,
+    CASE
+        WHEN upper(p.type) IN ('INTEGER', 'INT', 'BIGINT') THEN
+            CASE
+                WHEN instr(lower(p.name), 'id') > 0 OR lower(p.name) = 'rowid' THEN '1.0'
+                WHEN instr(lower(p.name), 'count') > 0 OR instr(lower(p.name), 'quantity') > 0 THEN '0.8'
+                ELSE '0.3'
+            END
+        WHEN upper(p.type) IN ('REAL', 'FLOAT', 'DOUBLE', 'NUMERIC', 'DECIMAL') THEN
+            CASE
+                WHEN instr(lower(p.name), 'price') > 0 OR instr(lower(p.name), 'amount') > 0 OR instr(lower(p.name), 'cost') > 0 THEN '0.2'
+                ELSE '0.4'
+            END
+        WHEN upper(p.type) IN ('TEXT', 'VARCHAR', 'CHAR') THEN
+            CASE
+                WHEN instr(lower(p.name), 'name') > 0 OR instr(lower(p.name), 'title') > 0 THEN '0.1'
+                WHEN instr(lower(p.name), 'email') > 0 THEN '0.05'
+                WHEN instr(lower(p.name), 'status') > 0 OR instr(lower(p.name), 'type') > 0 OR instr(lower(p.name), 'category') > 0 THEN '0.7'
+                ELSE '0.2'
+            END
+        WHEN upper(p.type) IN ('BOOLEAN', 'BOOL') THEN '0.5'
+        WHEN upper(p.type) IN ('DATE', 'DATETIME', 'TIMESTAMP') THEN '0.9'
+        ELSE '0.3'
+    END as correlation,
+    '' as most_common_elems,
+    '' as most_common_elem_freqs,
+    '' as elem_count_histogram
+FROM sqlite_master m
+JOIN pragma_table_info(m.name) p
+WHERE m.type = 'table'
+  AND m.name NOT LIKE 'sqlite_%'
+  AND substr(m.name, 1, 11) <> '__pgsqlite_'
+"#,
+            r#"
+            UPDATE __pgsqlite_metadata
+            SET value = '38', updated_at = strftime('%s', 'now')
+            WHERE key = 'schema_version';
+            "#,
+        ]),
+        down: None,
+        dependencies: vec![37],
+    });
 }
 
 #[cfg(test)]
