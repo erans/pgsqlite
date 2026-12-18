@@ -40,6 +40,36 @@ async fn migrated_catalog_views_support_queries_aggregates_and_joins() {
         .await
         .unwrap();
     assert_eq!(attr_star[0].len(), 26);
+    let attrs_bool_true = client
+        .query(
+            "SELECT attname FROM pg_attribute \
+             WHERE attrelid = (SELECT oid FROM pg_class WHERE relname = 'docs') \
+             AND attnotnull = true ORDER BY attname",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(attrs_bool_true.len(), 2);
+    let attrs_bare = client
+        .query(
+            "SELECT attname FROM pg_attribute \
+             WHERE attrelid = (SELECT oid FROM pg_class WHERE relname = 'docs') \
+             AND attnotnull ORDER BY attname",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(attrs_bare.len(), 2);
+    let attrs_not_true = client
+        .query(
+            "SELECT attname FROM pg_attribute \
+             WHERE attrelid = (SELECT oid FROM pg_class WHERE relname = 'docs') \
+             AND NOT attnotnull",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(attrs_not_true.is_empty());
 
     // pg_proc
     let procs = client
@@ -153,6 +183,14 @@ async fn migrated_catalog_views_support_queries_aggregates_and_joins() {
         .await
         .unwrap();
     assert_eq!(stats_count[0].get::<_, i64>(0), 2);
+    let high_cardinality = client
+        .query(
+            "SELECT attname FROM pg_stats WHERE n_distinct > 100 ORDER BY attname",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(high_cardinality.iter().any(|row| row.get::<_, String>(0) == "title"));
     let stats_star = client
         .query("SELECT * FROM pg_stats LIMIT 1", &[])
         .await

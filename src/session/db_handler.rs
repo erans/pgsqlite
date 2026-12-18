@@ -549,10 +549,11 @@ impl DbHandler {
                 rows_affected: 0,
             });
         }
-        let rewritten_query = if query.to_ascii_lowercase().contains("information_schema") {
-            self.rewrite_information_schema_query(query)
+        let boolean_query = crate::translator::normalize_catalog_boolean_predicates(query);
+        let rewritten_query = if boolean_query.to_ascii_lowercase().contains("information_schema") {
+            self.rewrite_information_schema_query(&boolean_query)
         } else {
-            query.to_string()
+            boolean_query.into_owned()
         };
         let result = self.connection_manager.execute_with_session(session_id, |conn| {
             // Process query with fast path optimization
@@ -866,10 +867,11 @@ impl DbHandler {
             crate::functions::register_all_functions(&conn)?;
             
             // Process query with fast path optimization
-            let rewritten_query = if query.to_ascii_lowercase().contains("information_schema") {
-                self.rewrite_information_schema_query(query)
+            let boolean_query = crate::translator::normalize_catalog_boolean_predicates(query);
+            let rewritten_query = if boolean_query.to_ascii_lowercase().contains("information_schema") {
+                self.rewrite_information_schema_query(&boolean_query)
             } else {
-                query.to_string()
+                boolean_query.into_owned()
             };
             let processed_query = process_query(&rewritten_query, &conn, &self.schema_cache)?;
             
@@ -1272,10 +1274,11 @@ impl DbHandler {
         }
 
         // Rewrite information_schema queries to use real SQLite views
+        let boolean_query = crate::translator::normalize_catalog_boolean_predicates(query);
         let rewritten_query = if lower_query.contains("information_schema") {
-            self.rewrite_information_schema_query(query)
+            self.rewrite_information_schema_query(&boolean_query)
         } else {
-            query.to_string()
+            boolean_query.into_owned()
         };
 
         self.connection_manager.execute_with_session(session_id, move |conn| {

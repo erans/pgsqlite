@@ -4796,9 +4796,64 @@ fn register_v38_pg_stats_view(registry: &mut BTreeMap<u32, Migration>) {
         version: 38,
         name: "pg_stats_view",
         description: "Serve pg_stats from SQLite view and normalize pg_attribute booleans",
-        up: MigrationAction::SqlBatch(&[
-r#"DROP VIEW IF EXISTS pg_attribute"#,
-            r#"
+        up: MigrationAction::Function(migrate_v38_pg_stats_view),
+        down: None,
+        dependencies: vec![37],
+    });
+}
+
+fn is_pgsqlite_pg_attribute_view(sql: &str) -> bool {
+    let normalized = sql
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    normalized.contains("__pgsqlite_table_oid")
+        && normalized.contains("as attnotnull")
+        && normalized.contains("as adsrc")
+}
+
+fn migrate_v38_pg_stats_view(conn: &Connection) -> anyhow::Result<()> {
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE lower(name) = lower('pg_stats'))",
+        [],
+        |row| row.get(0),
+    )?;
+    if exists {
+        anyhow::bail!(
+            "cannot create pg_stats: an object with that name already exists; rename or drop it before migrating to schema version 38"
+        );
+    }
+    let existing: Option<(String, Option<String>)> = conn
+        .query_row(
+            "SELECT type, sql FROM sqlite_master WHERE lower(name) = lower('pg_attribute') LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    if let Some((object_type, sql)) = existing {
+        let valid_view = object_type == "view"
+            && sql.as_deref().is_some_and(is_pgsqlite_pg_attribute_view);
+        if !valid_view {
+            anyhow::bail!(
+                "cannot replace pg_attribute: an object with that name already exists and is not pgsqlite's catalog view; rename or drop it before migrating to schema version 38"
+            );
+        }
+    }
+    conn.execute_batch(V38_PG_ATTRIBUTE_VIEW_SQL)
+        .map_err(|e| anyhow::anyhow!("migration v38 pg_attribute failed: {e}"))?;
+    conn.execute_batch(V38_PG_STATS_VIEW_SQL)
+        .map_err(|e| anyhow::anyhow!("migration v38 pg_stats failed: {e}"))?;
+    conn.execute_batch(
+        "UPDATE __pgsqlite_metadata \
+         SET value = '38', updated_at = strftime('%s', 'now') \
+         WHERE key = 'schema_version';",
+    )
+    .map_err(|e| anyhow::anyhow!("migration v38 version update failed: {e}"))?;
+    Ok(())
+}
+
+const V38_PG_ATTRIBUTE_VIEW_SQL: &str = r#"DROP VIEW IF EXISTS pg_attribute;
 CREATE VIEW pg_attribute AS
 WITH attrs AS (
     SELECT
@@ -4867,10 +4922,9 @@ SELECT
     ), '') as adsrc
 FROM attrs p
 LEFT JOIN __pgsqlite_enum_types e
-    ON lower(e.type_name) = lower(__pgsqlite_array_element_type(p.pg_type))
-"#,
-            r#"DROP VIEW IF EXISTS pg_stats"#,
-            r#"
+    ON lower(e.type_name) = lower(__pgsqlite_array_element_type(p.pg_type));"#;
+
+const V38_PG_STATS_VIEW_SQL: &str = r#"DROP VIEW IF EXISTS pg_stats;
 CREATE VIEW pg_stats AS
 SELECT
     'public' as schemaname,
@@ -4880,48 +4934,48 @@ SELECT
     CASE
         WHEN upper(p.type) IN ('INTEGER', 'INT', 'BIGINT') THEN
             CASE
-                WHEN instr(lower(p.name), 'id') > 0 OR lower(p.name) = 'rowid' THEN '0.0'
-                WHEN instr(lower(p.name), 'count') > 0 OR instr(lower(p.name), 'quantity') > 0 THEN '0.05'
-                ELSE '0.1'
+                WHEN instr(lower(p.name), 'id') > 0 OR lower(p.name) = 'rowid' THEN 0.0
+                WHEN instr(lower(p.name), 'count') > 0 OR instr(lower(p.name), 'quantity') > 0 THEN 0.05
+                ELSE 0.1
             END
         WHEN upper(p.type) IN ('REAL', 'FLOAT', 'DOUBLE', 'NUMERIC', 'DECIMAL') THEN
             CASE
-                WHEN instr(lower(p.name), 'price') > 0 OR instr(lower(p.name), 'amount') > 0 OR instr(lower(p.name), 'cost') > 0 THEN '0.15'
-                ELSE '0.1'
+                WHEN instr(lower(p.name), 'price') > 0 OR instr(lower(p.name), 'amount') > 0 OR instr(lower(p.name), 'cost') > 0 THEN 0.15
+                ELSE 0.1
             END
         WHEN upper(p.type) IN ('TEXT', 'VARCHAR', 'CHAR') THEN
             CASE
-                WHEN instr(lower(p.name), 'name') > 0 OR instr(lower(p.name), 'title') > 0 THEN '0.05'
-                WHEN instr(lower(p.name), 'email') > 0 THEN '0.02'
-                WHEN instr(lower(p.name), 'status') > 0 OR instr(lower(p.name), 'type') > 0 OR instr(lower(p.name), 'category') > 0 THEN '0.1'
-                ELSE '0.2'
+                WHEN instr(lower(p.name), 'name') > 0 OR instr(lower(p.name), 'title') > 0 THEN 0.05
+                WHEN instr(lower(p.name), 'email') > 0 THEN 0.02
+                WHEN instr(lower(p.name), 'status') > 0 OR instr(lower(p.name), 'type') > 0 OR instr(lower(p.name), 'category') > 0 THEN 0.1
+                ELSE 0.2
             END
-        WHEN upper(p.type) IN ('BOOLEAN', 'BOOL') THEN '0.05'
-        WHEN upper(p.type) IN ('DATE', 'DATETIME', 'TIMESTAMP') THEN '0.1'
-        ELSE '0.1'
+        WHEN upper(p.type) IN ('BOOLEAN', 'BOOL') THEN 0.05
+        WHEN upper(p.type) IN ('DATE', 'DATETIME', 'TIMESTAMP') THEN 0.1
+        ELSE 0.1
     END as null_frac,
     CASE
         WHEN upper(p.type) IN ('INTEGER', 'INT', 'BIGINT') THEN
             CASE
-                WHEN instr(lower(p.name), 'id') > 0 OR lower(p.name) = 'rowid' THEN '-1'
-                WHEN instr(lower(p.name), 'count') > 0 OR instr(lower(p.name), 'quantity') > 0 THEN '50'
-                ELSE '100'
+                WHEN instr(lower(p.name), 'id') > 0 OR lower(p.name) = 'rowid' THEN -1
+                WHEN instr(lower(p.name), 'count') > 0 OR instr(lower(p.name), 'quantity') > 0 THEN 50
+                ELSE 100
             END
         WHEN upper(p.type) IN ('REAL', 'FLOAT', 'DOUBLE', 'NUMERIC', 'DECIMAL') THEN
             CASE
-                WHEN instr(lower(p.name), 'price') > 0 OR instr(lower(p.name), 'amount') > 0 OR instr(lower(p.name), 'cost') > 0 THEN '500'
-                ELSE '200'
+                WHEN instr(lower(p.name), 'price') > 0 OR instr(lower(p.name), 'amount') > 0 OR instr(lower(p.name), 'cost') > 0 THEN 500
+                ELSE 200
             END
         WHEN upper(p.type) IN ('TEXT', 'VARCHAR', 'CHAR') THEN
             CASE
-                WHEN instr(lower(p.name), 'name') > 0 OR instr(lower(p.name), 'title') > 0 THEN '1000'
-                WHEN instr(lower(p.name), 'email') > 0 THEN '-0.9'
-                WHEN instr(lower(p.name), 'status') > 0 OR instr(lower(p.name), 'type') > 0 OR instr(lower(p.name), 'category') > 0 THEN '10'
-                ELSE '300'
+                WHEN instr(lower(p.name), 'name') > 0 OR instr(lower(p.name), 'title') > 0 THEN 1000
+                WHEN instr(lower(p.name), 'email') > 0 THEN -0.9
+                WHEN instr(lower(p.name), 'status') > 0 OR instr(lower(p.name), 'type') > 0 OR instr(lower(p.name), 'category') > 0 THEN 10
+                ELSE 300
             END
-        WHEN upper(p.type) IN ('BOOLEAN', 'BOOL') THEN '2'
-        WHEN upper(p.type) IN ('DATE', 'DATETIME', 'TIMESTAMP') THEN '365'
-        ELSE '100'
+        WHEN upper(p.type) IN ('BOOLEAN', 'BOOL') THEN 2
+        WHEN upper(p.type) IN ('DATE', 'DATETIME', 'TIMESTAMP') THEN 365
+        ELSE 100
     END as n_distinct,
     CASE
         WHEN upper(p.type) IN ('BOOLEAN', 'BOOL') THEN '{t,f}'
@@ -4957,25 +5011,25 @@ SELECT
     CASE
         WHEN upper(p.type) IN ('INTEGER', 'INT', 'BIGINT') THEN
             CASE
-                WHEN instr(lower(p.name), 'id') > 0 OR lower(p.name) = 'rowid' THEN '1.0'
-                WHEN instr(lower(p.name), 'count') > 0 OR instr(lower(p.name), 'quantity') > 0 THEN '0.8'
-                ELSE '0.3'
+                WHEN instr(lower(p.name), 'id') > 0 OR lower(p.name) = 'rowid' THEN 1.0
+                WHEN instr(lower(p.name), 'count') > 0 OR instr(lower(p.name), 'quantity') > 0 THEN 0.8
+                ELSE 0.3
             END
         WHEN upper(p.type) IN ('REAL', 'FLOAT', 'DOUBLE', 'NUMERIC', 'DECIMAL') THEN
             CASE
-                WHEN instr(lower(p.name), 'price') > 0 OR instr(lower(p.name), 'amount') > 0 OR instr(lower(p.name), 'cost') > 0 THEN '0.2'
-                ELSE '0.4'
+                WHEN instr(lower(p.name), 'price') > 0 OR instr(lower(p.name), 'amount') > 0 OR instr(lower(p.name), 'cost') > 0 THEN 0.2
+                ELSE 0.4
             END
         WHEN upper(p.type) IN ('TEXT', 'VARCHAR', 'CHAR') THEN
             CASE
-                WHEN instr(lower(p.name), 'name') > 0 OR instr(lower(p.name), 'title') > 0 THEN '0.1'
-                WHEN instr(lower(p.name), 'email') > 0 THEN '0.05'
-                WHEN instr(lower(p.name), 'status') > 0 OR instr(lower(p.name), 'type') > 0 OR instr(lower(p.name), 'category') > 0 THEN '0.7'
-                ELSE '0.2'
+                WHEN instr(lower(p.name), 'name') > 0 OR instr(lower(p.name), 'title') > 0 THEN 0.1
+                WHEN instr(lower(p.name), 'email') > 0 THEN 0.05
+                WHEN instr(lower(p.name), 'status') > 0 OR instr(lower(p.name), 'type') > 0 OR instr(lower(p.name), 'category') > 0 THEN 0.7
+                ELSE 0.2
             END
-        WHEN upper(p.type) IN ('BOOLEAN', 'BOOL') THEN '0.5'
-        WHEN upper(p.type) IN ('DATE', 'DATETIME', 'TIMESTAMP') THEN '0.9'
-        ELSE '0.3'
+        WHEN upper(p.type) IN ('BOOLEAN', 'BOOL') THEN 0.5
+        WHEN upper(p.type) IN ('DATE', 'DATETIME', 'TIMESTAMP') THEN 0.9
+        ELSE 0.3
     END as correlation,
     '' as most_common_elems,
     '' as most_common_elem_freqs,
@@ -4984,18 +5038,7 @@ FROM sqlite_master m
 JOIN pragma_table_info(m.name) p
 WHERE m.type = 'table'
   AND m.name NOT LIKE 'sqlite_%'
-  AND substr(m.name, 1, 11) <> '__pgsqlite_'
-"#,
-            r#"
-            UPDATE __pgsqlite_metadata
-            SET value = '38', updated_at = strftime('%s', 'now')
-            WHERE key = 'schema_version';
-            "#,
-        ]),
-        down: None,
-        dependencies: vec![37],
-    });
-}
+  AND substr(m.name, 1, 11) <> '__pgsqlite_';"#;
 
 #[cfg(test)]
 mod tests {
@@ -5015,6 +5058,20 @@ mod tests {
         conn.execute_batch("CREATE VIEW information_schema_schemata AS SELECT 'user' AS x")
             .unwrap();
         let err = migrate_v37_info_schema_handler_views(&conn).unwrap_err();
+        assert!(err.to_string().contains("rename or drop"), "{err}");
+    }
+
+    #[test]
+    fn migration_v38_refuses_to_overwrite_user_objects() {
+        use super::migrate_v38_pg_stats_view;
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE VIEW pg_stats AS SELECT 1 AS x").unwrap();
+        let err = migrate_v38_pg_stats_view(&conn).unwrap_err();
+        assert!(err.to_string().contains("rename or drop"), "{err}");
+
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE VIEW pg_attribute AS SELECT 1 AS x").unwrap();
+        let err = migrate_v38_pg_stats_view(&conn).unwrap_err();
         assert!(err.to_string().contains("rename or drop"), "{err}");
     }
 

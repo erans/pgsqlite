@@ -30,6 +30,9 @@ pub fn normalize_query(query: &str) -> Cow<'_, str> {
     if result.contains("public.") || result.contains("\"public\"") {
         result = Cow::Owned(SchemaPrefixTranslator::strip_public_prefix(&result));
     }
+    if let Some(translated) = super::catalog_boolean_translator::translate_catalog_boolean_predicates(&result) {
+        result = Cow::Owned(translated);
+    }
 
     result
 }

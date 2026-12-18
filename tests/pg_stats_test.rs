@@ -122,7 +122,7 @@ async fn test_pg_stats_data_type_inference() {
 
     let null_frac_bytes = result.rows[0][0].as_ref().unwrap();
     let null_frac = String::from_utf8(null_frac_bytes.clone()).unwrap();
-    assert_eq!(null_frac, "0.0", "Primary key should have 0.0 null_frac");
+    assert_eq!(null_frac, "0", "Primary key should have 0.0 null_frac");
 
     let n_distinct_bytes = result.rows[0][1].as_ref().unwrap();
     let n_distinct = String::from_utf8(n_distinct_bytes.clone()).unwrap();
