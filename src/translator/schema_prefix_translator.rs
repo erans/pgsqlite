@@ -209,77 +209,131 @@ impl SchemaPrefixTranslator {
     ];
 
     pub(crate) fn rewrite_information_schema_views(query: &str) -> String {
-        let mut out = query.to_string();
-        for obj in Self::V33_ISCHEMA_VIEWS {
-            let needle = format!("information_schema.{obj}");
-            let repl = format!("information_schema_{obj}");
-            out = Self::replace_ident_outside_literals(&out, &needle, &repl);
+        fn match_word_ci(query: &str, idx: usize, word: &str) -> Option<usize> {
+            let end = idx + word.len();
+            if end > query.len()
+                || !query.is_char_boundary(idx)
+                || !query.is_char_boundary(end)
+                || !query[idx..end].eq_ignore_ascii_case(word)
+            {
+                return None;
+            }
+            let next_ok = query[end..]
+                .chars()
+                .next()
+                .map(|c| !(c.is_alphanumeric() || c == '_'))
+                .unwrap_or(true);
+            next_ok.then_some(end)
         }
-        out
-    }
 
-    /// Replace `needle` with `repl` only when it appears as a standalone identifier:
-    /// not inside a string literal or quoted identifier, and not glued to surrounding
-    /// identifier characters on either side.
-    fn replace_ident_outside_literals(query: &str, needle: &str, repl: &str) -> String {
+        fn skip_ws_and_comments(query: &str, mut idx: usize) -> usize {
+            let bytes = query.as_bytes();
+            loop {
+                while idx < bytes.len() && (bytes[idx] as char).is_ascii_whitespace() {
+                    idx += 1;
+                }
+                if idx + 1 < bytes.len() && bytes[idx] == b'-' && bytes[idx + 1] == b'-' {
+                    idx += 2;
+                    while idx < bytes.len() && bytes[idx] != b'\n' {
+                        idx += 1;
+                    }
+                    continue;
+                }
+                if idx + 1 < bytes.len() && bytes[idx] == b'/' && bytes[idx + 1] == b'*' {
+                    idx += 2;
+                    while idx + 1 < bytes.len()
+                        && !(bytes[idx] == b'*' && bytes[idx + 1] == b'/')
+                    {
+                        idx += 1;
+                    }
+                    idx = (idx + 2).min(bytes.len());
+                    continue;
+                }
+                break;
+            }
+            idx
+        }
+
+        let bytes = query.as_bytes();
         let mut out = String::with_capacity(query.len());
-        let mut in_single = false;
-        let mut in_double = false;
-        let mut prev_ident_char = false;
-        let mut skip_until = 0usize;
-
-        for (idx, c) in query.char_indices() {
-            if idx < skip_until {
-                continue;
-            }
-            if in_single {
+        let mut idx = 0usize;
+        let mut prev_ident = false;
+        while idx < bytes.len() {
+            let c = query[idx..].chars().next().unwrap();
+            let next_idx = idx + c.len_utf8();
+            if matches!(c, '\'' | '"' | '`') {
+                let quote = c;
                 out.push(c);
-                if c == '\'' {
-                    in_single = false;
+                idx = next_idx;
+                while idx < bytes.len() {
+                    let q = query[idx..].chars().next().unwrap();
+                    out.push(q);
+                    idx += q.len_utf8();
+                    if q == quote {
+                        if idx < bytes.len() && query[idx..].starts_with(quote) {
+                            out.push(quote);
+                            idx += quote.len_utf8();
+                        } else {
+                            break;
+                        }
+                    }
                 }
+                prev_ident = false;
                 continue;
             }
-            if in_double {
-                out.push(c);
-                if c == '"' {
-                    in_double = false;
+            if idx + 1 < bytes.len() && bytes[idx] == b'-' && bytes[idx + 1] == b'-' {
+                while idx < bytes.len() {
+                    let q = query[idx..].chars().next().unwrap();
+                    out.push(q);
+                    idx += q.len_utf8();
+                    if q == '\n' {
+                        break;
+                    }
                 }
+                prev_ident = false;
                 continue;
             }
-            match c {
-                '\'' => {
-                    in_single = true;
-                    out.push(c);
-                    prev_ident_char = false;
+            if idx + 1 < bytes.len() && bytes[idx] == b'/' && bytes[idx + 1] == b'*' {
+                out.push_str("/*");
+                idx += 2;
+                while idx < bytes.len() {
+                    if idx + 1 < bytes.len() && bytes[idx] == b'*' && bytes[idx + 1] == b'/' {
+                        out.push_str("*/");
+                        idx += 2;
+                        break;
+                    }
+                    let q = query[idx..].chars().next().unwrap();
+                    out.push(q);
+                    idx += q.len_utf8();
                 }
-                '"' => {
-                    in_double = true;
-                    out.push(c);
-                    prev_ident_char = false;
-                }
-                _ => {
-                    // NOTE: every slice below is guarded by is_char_boundary first --
-                    // slicing on a non-boundary would panic on multi-byte input.
-                    let end = idx + needle.len();
-                    let matched = !prev_ident_char
-                        && end <= query.len()
-                        && query.is_char_boundary(end)
-                        && query[idx..end].eq_ignore_ascii_case(needle)
-                        && query[end..]
-                            .chars()
-                            .next()
-                            .map(|n| !(n.is_alphanumeric() || n == '_'))
-                            .unwrap_or(true);
-                    if matched {
-                        out.push_str(repl);
-                        skip_until = end;
-                        prev_ident_char = true;
+                prev_ident = false;
+                continue;
+            }
+            if !prev_ident
+                && let Some(after_schema) = match_word_ci(query, idx, "information_schema")
+            {
+                let dot_pos = skip_ws_and_comments(query, after_schema);
+                if dot_pos < bytes.len() && bytes[dot_pos] == b'.' {
+                    let object_pos = skip_ws_and_comments(query, dot_pos + 1);
+                    let mut replaced = false;
+                    for object in Self::V33_ISCHEMA_VIEWS {
+                        if let Some(after_object) = match_word_ci(query, object_pos, object) {
+                            out.push_str("information_schema_");
+                            out.push_str(object);
+                            idx = after_object;
+                            prev_ident = true;
+                            replaced = true;
+                            break;
+                        }
+                    }
+                    if replaced {
                         continue;
                     }
-                    out.push(c);
-                    prev_ident_char = c.is_alphanumeric() || c == '_';
                 }
             }
+            out.push(c);
+            idx = next_idx;
+            prev_ident = c.is_alphanumeric() || c == '_';
         }
         out
     }
@@ -479,6 +533,18 @@ mod v23_ischema_rewrite_tests {
             "SELECT count(*) FROM information_schema.views",
         );
         assert_eq!(translated, "SELECT count(*) FROM information_schema_views");
+    }
+
+    #[test]
+    fn v23_whitespace_and_comments_around_dot_are_rewritten() {
+        let translated = SchemaPrefixTranslator::translate_query(
+            "SELECT * FROM information_schema . routines",
+        );
+        assert_eq!(translated, "SELECT * FROM information_schema_routines");
+        let translated = SchemaPrefixTranslator::translate_query(
+            "SELECT * FROM information_schema /*a*/ . /*b*/ views",
+        );
+        assert_eq!(translated, "SELECT * FROM information_schema_views");
     }
 }
 

@@ -1,5 +1,5 @@
 use super::{Migration, MigrationAction};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use lazy_static::lazy_static;
 use std::collections::BTreeMap;
 
@@ -4482,7 +4482,8 @@ SELECT
     'public' as table_schema,
     c.relname as table_name,
     a.attname as column_name,
-    a.attnum as ordinal_position,
+    (length(substr(',' || con.conkey || ',', 1, instr(',' || con.conkey || ',', ',' || a.attnum || ',')))
+     - length(replace(substr(',' || con.conkey || ',', 1, instr(',' || con.conkey || ',', ',' || a.attnum || ',')), ',', ''))) as ordinal_position,
     NULL as position_in_unique_constraint
 FROM pg_constraint con
 JOIN pg_class c ON con.conrelid = c.oid
@@ -4708,8 +4709,49 @@ FROM functions f;"#,
             "#,
 ];
 
+fn is_legacy_internal_view(name: &str, sql: &str) -> bool {
+    let normalized = sql
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    match name {
+        "information_schema_schemata" => {
+            normalized.contains("'main' as catalog_name")
+                && normalized.contains("'public' as schema_name")
+                && normalized.contains("'postgres' as schema_owner")
+        }
+        "information_schema_key_column_usage" => {
+            normalized.contains("information_schema_key_column_usage")
+                && normalized.contains("from pg_constraint con")
+                && normalized.contains("position_in_unique_constraint")
+        }
+        "information_schema_table_constraints" => {
+            normalized.contains("information_schema_table_constraints")
+                && normalized.contains("from pg_constraint con")
+                && normalized.contains("constraint_type")
+                && normalized.contains("is_deferrable")
+        }
+        "information_schema_referential_constraints" => {
+            normalized.contains("information_schema_referential_constraints")
+                && normalized.contains("from pg_constraint con")
+                && normalized.contains("unique_constraint_name")
+                && normalized.contains("update_rule")
+                && normalized.contains("delete_rule")
+        }
+        _ => false,
+    }
+}
+
 fn migrate_v37_info_schema_handler_views(conn: &Connection) -> anyhow::Result<()> {
-    for name in ["information_schema_routines", "information_schema_views"] {
+    const NEW_RELATIONS: [&str; 2] = ["information_schema_routines", "information_schema_views"];
+    const LEGACY_RELATIONS: [&str; 4] = [
+        "information_schema_schemata",
+        "information_schema_key_column_usage",
+        "information_schema_table_constraints",
+        "information_schema_referential_constraints",
+    ];
+    for name in NEW_RELATIONS {
         let exists: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE lower(name) = lower(?1))",
             [name],
@@ -4719,6 +4761,24 @@ fn migrate_v37_info_schema_handler_views(conn: &Connection) -> anyhow::Result<()
             anyhow::bail!(
                 "cannot create {name}: an object with that name already exists; rename or drop it before migrating to schema version 37"
             );
+        }
+    }
+    for name in LEGACY_RELATIONS {
+        let object: Option<(String, Option<String>)> = conn
+            .query_row(
+                "SELECT type, sql FROM sqlite_master WHERE lower(name) = lower(?1) LIMIT 1",
+                [name],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((object_type, sql)) = object {
+            let valid_view = object_type == "view"
+                && sql.as_deref().is_some_and(|sql| is_legacy_internal_view(name, sql));
+            if !valid_view {
+                anyhow::bail!(
+                    "cannot replace {name}: an object with that name already exists and is not pgsqlite's catalog view; rename or drop it before migrating to schema version 37"
+                );
+            }
         }
     }
     for sql in V37_INFO_SCHEMA_VIEW_SQL {
@@ -4731,13 +4791,19 @@ fn migrate_v37_info_schema_handler_views(conn: &Connection) -> anyhow::Result<()
 #[cfg(test)]
 mod tests {
     use super::{MIGRATIONS};
-    use rusqlite::Connection;
+    use rusqlite::{Connection, OptionalExtension};
 
     #[test]
-    fn migration_v37_refuses_to_overwrite_user_view() {
+    fn migration_v37_refuses_to_overwrite_user_objects() {
         use super::migrate_v37_info_schema_handler_views;
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch("CREATE VIEW information_schema_views AS SELECT 1")
+            .unwrap();
+        let err = migrate_v37_info_schema_handler_views(&conn).unwrap_err();
+        assert!(err.to_string().contains("rename or drop"), "{err}");
+
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE VIEW information_schema_schemata AS SELECT 'user' AS x")
             .unwrap();
         let err = migrate_v37_info_schema_handler_views(&conn).unwrap_err();
         assert!(err.to_string().contains("rename or drop"), "{err}");

@@ -16,6 +16,10 @@ async fn setup_audit_server() -> common::TestServer {
             .await?;
             db.execute("CREATE VIEW order_view AS SELECT id, amount FROM orders")
                 .await?;
+            db.execute(
+                "CREATE TABLE composite (a INTEGER, b INTEGER, c INTEGER, PRIMARY KEY (c, b))",
+            )
+            .await?;
             Ok(())
         })
     })
@@ -73,7 +77,8 @@ async fn constraint_views_honor_order_by_aggregates_and_predicates() {
 
     let constraints = client
         .query(
-            "SELECT constraint_name FROM information_schema.table_constraints ORDER BY constraint_name",
+            "SELECT constraint_name FROM information_schema.table_constraints \
+             WHERE table_name IN ('users', 'orders') ORDER BY constraint_name",
             &[],
         )
         .await
@@ -89,7 +94,11 @@ async fn constraint_views_honor_order_by_aggregates_and_predicates() {
         ]
     );
     let count = client
-        .query("SELECT count(*) FROM information_schema.table_constraints", &[])
+        .query(
+            "SELECT count(*) FROM information_schema.table_constraints \
+             WHERE table_name IN ('users', 'orders')",
+            &[],
+        )
         .await
         .unwrap();
     assert_eq!(count[0].get::<_, i64>(0), 4);
@@ -102,7 +111,11 @@ async fn constraint_views_honor_order_by_aggregates_and_predicates() {
         .unwrap();
     assert_eq!(filtered.len(), 2);
     let types = client
-        .query("SELECT DISTINCT constraint_type FROM information_schema.table_constraints", &[])
+        .query(
+            "SELECT DISTINCT constraint_type FROM information_schema.table_constraints \
+             WHERE table_name IN ('users', 'orders')",
+            &[],
+        )
         .await
         .unwrap();
     assert_eq!(types.len(), 3);
@@ -117,7 +130,8 @@ async fn constraint_views_honor_order_by_aggregates_and_predicates() {
 
     let key_usage = client
         .query(
-            "SELECT constraint_name, column_name FROM information_schema.key_column_usage ORDER BY constraint_name",
+            "SELECT constraint_name, column_name FROM information_schema.key_column_usage \
+             WHERE table_name IN ('users', 'orders') ORDER BY constraint_name",
             &[],
         )
         .await
@@ -136,7 +150,11 @@ async fn constraint_views_honor_order_by_aggregates_and_predicates() {
         ]
     );
     let key_count = client
-        .query("SELECT count(*) FROM information_schema.key_column_usage", &[])
+        .query(
+            "SELECT count(*) FROM information_schema.key_column_usage \
+             WHERE table_name IN ('users', 'orders')",
+            &[],
+        )
         .await
         .unwrap();
     assert_eq!(key_count[0].get::<_, i64>(0), 4);
@@ -149,7 +167,11 @@ async fn constraint_views_honor_order_by_aggregates_and_predicates() {
         .unwrap();
     assert_eq!(key_filter.len(), 2);
     let key_distinct = client
-        .query("SELECT DISTINCT table_name FROM information_schema.key_column_usage", &[])
+        .query(
+            "SELECT DISTINCT table_name FROM information_schema.key_column_usage \
+             WHERE table_name IN ('users', 'orders')",
+            &[],
+        )
         .await
         .unwrap();
     assert_eq!(key_distinct.len(), 2);
@@ -161,6 +183,23 @@ async fn constraint_views_honor_order_by_aggregates_and_predicates() {
         .await
         .expect("SELECT * from key_column_usage must describe cleanly");
     assert_eq!(key_star[0].len(), 9);
+
+    let composite = client
+        .query(
+            "SELECT column_name, ordinal_position FROM information_schema.key_column_usage \
+             WHERE table_name = 'composite' ORDER BY ordinal_position",
+            &[],
+        )
+        .await
+        .expect("composite primary key positions should resolve");
+    let composite_rows: Vec<(String, i32)> = composite
+        .iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect();
+    assert_eq!(
+        composite_rows,
+        vec![("c".to_string(), 1), ("b".to_string(), 2)]
+    );
 
     let referential = client
         .query(
