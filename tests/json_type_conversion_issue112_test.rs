@@ -1,0 +1,199 @@
+mod common;
+use common::setup_test_server_with_init;
+
+async fn raw_scalar(client: &tokio_postgres::Client, sql: &str) -> String {
+    let messages = client.simple_query(sql).await.unwrap();
+    messages
+        .iter()
+        .find_map(|msg| match msg {
+            tokio_postgres::SimpleQueryMessage::Row(row) => Some(row.get(0).unwrap().to_string()),
+            _ => None,
+        })
+        .expect("expected a row")
+}
+
+async fn setup_typed() -> common::TestServer {
+    setup_test_server_with_init(|db| {
+        Box::pin(async move {
+            db.execute(
+                "CREATE TABLE typed_json (
+                    id INTEGER PRIMARY KEY,
+                    active BOOLEAN,
+                    d DATE,
+                    ts TIMESTAMPTZ,
+                    j JSONB,
+                    arr INTEGER[]
+                )",
+            )
+            .await?;
+            db.execute(
+                "INSERT INTO typed_json VALUES (
+                    1, true, '2024-01-15', '2024-01-15 14:30:45', '{\"a\":1}', ARRAY[1,2,3]
+                )",
+            )
+            .await?;
+            Ok(())
+        })
+    })
+    .await
+}
+
+#[tokio::test]
+async fn to_json_converts_literals_and_typed_columns() {
+    let server = setup_typed().await;
+    let client = &server.client;
+
+    assert_eq!(raw_scalar(client, "SELECT to_json(true)").await, "true");
+    assert_eq!(raw_scalar(client, "SELECT to_json(false)").await, "false");
+    assert_eq!(raw_scalar(client, "SELECT to_jsonb(true)").await, "true");
+    assert_eq!(
+        raw_scalar(client, "SELECT to_json(CAST('2024-01-15' AS DATE))").await,
+        "\"2024-01-15\""
+    );
+
+    assert_eq!(
+        raw_scalar(client, "SELECT to_json(active) FROM typed_json WHERE id = 1").await,
+        "true"
+    );
+    assert_eq!(
+        raw_scalar(client, "SELECT to_json(d) FROM typed_json WHERE id = 1").await,
+        "\"2024-01-15\""
+    );
+    assert_eq!(
+        raw_scalar(client, "SELECT to_json(ts) FROM typed_json WHERE id = 1").await,
+        "\"2024-01-15T14:30:45\""
+    );
+    assert_eq!(
+        raw_scalar(client, "SELECT to_json(j) FROM typed_json WHERE id = 1").await,
+        "{\"a\":1}"
+    );
+    assert_eq!(
+        raw_scalar(client, "SELECT to_json(arr) FROM typed_json WHERE id = 1").await,
+        "[1,2,3]"
+    );
+    assert_eq!(
+        raw_scalar(client, "SELECT to_json(ARRAY[1,2,3])").await,
+        "[1,2,3]"
+    );
+    assert_eq!(
+        raw_scalar(client, "SELECT to_json(DATE '2024-01-15')").await,
+        "\"2024-01-15\""
+    );
+    let literal_object = raw_scalar(
+        client,
+        "SELECT json_build_object('b', true, 'a', ARRAY[1,2,3])",
+    )
+    .await;
+    let literal_object: serde_json::Value = serde_json::from_str(&literal_object).unwrap();
+    assert_eq!(literal_object, serde_json::json!({"b": true, "a": [1, 2, 3]}));
+}
+
+#[tokio::test]
+async fn json_build_object_embeds_typed_values() {
+    let server = setup_typed().await;
+    let client = &server.client;
+
+    let raw = raw_scalar(
+        client,
+        "SELECT json_build_object('b', active, 'd', d, 'ts', ts, 'j', j, 'a', arr) \
+         FROM typed_json WHERE id = 1",
+    )
+    .await;
+    let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(value["b"], serde_json::json!(true));
+    assert_eq!(value["d"], serde_json::json!("2024-01-15"));
+    assert_eq!(value["ts"], serde_json::json!("2024-01-15T14:30:45"));
+    assert_eq!(value["j"], serde_json::json!({"a": 1}));
+    assert_eq!(value["a"], serde_json::json!([1, 2, 3]));
+
+    let nested = raw_scalar(
+        client,
+        "SELECT json_build_object('inner', json_build_object('b', active)) \
+         FROM typed_json WHERE id = 1",
+    )
+    .await;
+    let nested: serde_json::Value = serde_json::from_str(&nested).unwrap();
+    assert_eq!(nested, serde_json::json!({"inner": {"b": true}}));
+
+    let to_json_nested = raw_scalar(
+        client,
+        "SELECT json_build_object('b', to_json(active), 'j', to_json(j)) \
+         FROM typed_json WHERE id = 1",
+    )
+    .await;
+    let to_json_nested: serde_json::Value = serde_json::from_str(&to_json_nested).unwrap();
+    assert_eq!(to_json_nested, serde_json::json!({"b": true, "j": {"a": 1}}));
+
+    let extended_row = client
+        .query(
+            "SELECT json_build_object('b', active, 'd', d, 'j', j, 'a', arr) \
+             FROM typed_json WHERE id = 1",
+            &[],
+        )
+        .await
+        .unwrap();
+    let extended_value: serde_json::Value = extended_row[0].get(0);
+    assert_eq!(
+        extended_value,
+        serde_json::json!({"b": true, "d": "2024-01-15", "j": {"a": 1}, "a": [1, 2, 3]})
+    );
+}
+
+#[tokio::test]
+async fn json_build_array_and_object_agg_convert_typed_values() {
+    let server = setup_typed().await;
+    let client = &server.client;
+
+    let raw = raw_scalar(
+        client,
+        "SELECT json_build_array(active, 1, 'x') FROM typed_json WHERE id = 1",
+    )
+    .await;
+    let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(value, serde_json::json!([true, 1, "x"]));
+
+    let rawb = raw_scalar(
+        client,
+        "SELECT jsonb_build_array(active, j) FROM typed_json WHERE id = 1",
+    )
+    .await;
+    let valueb: serde_json::Value = serde_json::from_str(&rawb).unwrap();
+    assert_eq!(valueb, serde_json::json!([true, {"a": 1}]));
+
+    let agg = raw_scalar(
+        client,
+        "SELECT json_object_agg('active', active) FROM typed_json WHERE id = 1",
+    )
+    .await;
+    let agg: serde_json::Value = serde_json::from_str(&agg).unwrap();
+    assert_eq!(agg, serde_json::json!({"active": true}));
+
+    let agg_ts = raw_scalar(
+        client,
+        "SELECT json_object_agg('ts', ts) FROM typed_json WHERE id = 1",
+    )
+    .await;
+    let agg_ts: serde_json::Value = serde_json::from_str(&agg_ts).unwrap();
+    assert_eq!(agg_ts, serde_json::json!({"ts": "2024-01-15T14:30:45"}));
+
+    let jsonb_agg = raw_scalar(
+        client,
+        "SELECT jsonb_object_agg('active', active) FROM typed_json WHERE id = 1",
+    )
+    .await;
+    let jsonb_agg: serde_json::Value = serde_json::from_str(&jsonb_agg).unwrap();
+    assert_eq!(jsonb_agg, serde_json::json!({"active": true}));
+
+    let row = raw_scalar(
+        client,
+        "SELECT row_to_json(x) FROM (\
+         SELECT active, d, ts, j, arr FROM typed_json WHERE id = 1) x",
+    )
+    .await;
+    let row: serde_json::Value = serde_json::from_str(&row).unwrap();
+    assert_eq!(row["active"], serde_json::json!(true));
+    assert_eq!(row["d"], serde_json::json!("2024-01-15"));
+    assert_eq!(row["ts"], serde_json::json!("2024-01-15T14:30:45"));
+    assert_eq!(row["j"], serde_json::json!({"a": 1}));
+    assert_eq!(row["arr"], serde_json::json!([1, 2, 3]));
+}

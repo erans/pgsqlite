@@ -1,0 +1,266 @@
+use std::ops::ControlFlow;
+
+use rusqlite::Connection;
+use sqlparser::ast::{
+    Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident,
+    ObjectName, ObjectNamePart, Query, Value, ValueWithSpan, VisitMut, VisitorMut,
+};
+use sqlparser::dialect::PostgreSqlDialect;
+use sqlparser::parser::Parser;
+
+use crate::rewriter::{ExpressionTypeResolver, QueryContext};
+use crate::types::PgType;
+use crate::PgSqliteError;
+
+pub struct JsonValueTranslator;
+
+const JSON_VALUE_TARGETS: [&str; 11] = [
+    "to_json",
+    "json_build_object",
+    "jsonb_build_object",
+    "json_build_array",
+    "jsonb_build_array",
+    "json_object",
+    "json_object_agg",
+    "jsonb_object_agg",
+    "array_to_json",
+    "row_to_json",
+    "json_array",
+];
+
+impl JsonValueTranslator {
+    pub fn needs_translation(query: &str) -> bool {
+        let lower = query.to_ascii_lowercase();
+        JSON_VALUE_TARGETS.iter().any(|name| lower.contains(name))
+    }
+
+    pub fn translate(query: &str, conn: &Connection) -> Result<String, PgSqliteError> {
+        if !Self::needs_translation(query) {
+            return Ok(query.to_string());
+        }
+        let Ok(mut statements) = Parser::parse_sql(&PostgreSqlDialect {}, query) else {
+            return Ok(query.to_string());
+        };
+        let mut changed = false;
+        for statement in &mut statements {
+            let mut rewriter = JsonValueRewriter::new(conn);
+            let _ = statement.visit(&mut rewriter);
+            changed |= rewriter.changed;
+        }
+        if !changed {
+            return Ok(query.to_string());
+        }
+        Ok(statements
+            .iter()
+            .map(|statement| statement.to_string())
+            .collect::<Vec<_>>()
+            .join("; "))
+    }
+}
+
+struct JsonValueRewriter<'a> {
+    resolver: ExpressionTypeResolver<'a>,
+    context: QueryContext,
+    context_stack: Vec<QueryContext>,
+    changed: bool,
+}
+
+impl<'a> JsonValueRewriter<'a> {
+    fn new(conn: &'a Connection) -> Self {
+        Self {
+            resolver: ExpressionTypeResolver::new(conn),
+            context: QueryContext::default(),
+            context_stack: Vec::new(),
+            changed: false,
+        }
+    }
+
+    fn kind_for_type(pg_type: PgType) -> Option<&'static str> {
+        if pg_type.is_array() {
+            return Some("json");
+        }
+        match pg_type {
+            PgType::Bool => Some("bool"),
+            PgType::Json | PgType::Jsonb => Some("json"),
+            PgType::Date => Some("date"),
+            PgType::Time | PgType::Timetz => Some("time"),
+            PgType::Timestamp => Some("timestamp"),
+            PgType::Timestamptz => Some("timestamptz"),
+            PgType::Interval => Some("interval"),
+            _ => None,
+        }
+    }
+
+    fn type_kind(&mut self, expr: &Expr) -> Option<&'static str> {
+        let pg_type = self.resolver.resolve_expr_type(expr, &self.context);
+        Self::kind_for_type(pg_type)
+    }
+
+    fn rewrite_argument(
+        &mut self,
+        arg: &mut FunctionArg,
+        mode: ArgumentMode,
+    ) -> bool {
+        let FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) = arg else {
+            return false;
+        };
+        let Some(kind) = self.type_kind(expr) else {
+            return false;
+        };
+        let original = expr.clone();
+        let value_call = make_function(
+            "__pgsqlite_json_value",
+            vec![original, string_literal(kind)],
+        );
+        *expr = match mode {
+            ArgumentMode::RawMarker => make_function("__pgsqlite_json_raw", vec![value_call]),
+            ArgumentMode::SqliteJson => make_function("json", vec![value_call]),
+        };
+        true
+    }
+
+    fn rewrite_pair_values(&mut self, args: &mut FunctionArguments, mode: ArgumentMode) -> bool {
+        let FunctionArguments::List(list) = args else {
+            return false;
+        };
+        let mut changed = false;
+        let mut index = 1usize;
+        while index < list.args.len() {
+            changed |= self.rewrite_argument(&mut list.args[index], mode);
+            index += 2;
+        }
+        changed
+    }
+
+    fn rewrite_all_args(&mut self, args: &mut FunctionArguments, mode: ArgumentMode) -> bool {
+        let FunctionArguments::List(list) = args else {
+            return false;
+        };
+        let mut changed = false;
+        for arg in &mut list.args {
+            changed |= self.rewrite_argument(arg, mode);
+        }
+        changed
+    }
+
+    fn rewrite_function(&mut self, mut function: Function) -> Expr {
+        let name = function
+            .name
+            .0
+            .last()
+            .and_then(ObjectNamePart::as_ident)
+            .map(|ident| ident.value.to_ascii_lowercase())
+            .unwrap_or_default();
+
+        match name.as_str() {
+            "to_json" | "to_jsonb" | "array_to_json" => {
+                if let FunctionArguments::List(list) = &function.args
+                    && list.args.len() == 1
+                    && let FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) = &list.args[0]
+                    && let Some(kind) = self.type_kind(expr)
+                {
+                    self.changed = true;
+                    return make_function(
+                        "__pgsqlite_json_value",
+                        vec![expr.clone(), string_literal(kind)],
+                    );
+                }
+            }
+            "json_build_object" | "jsonb_build_object" => {
+                self.changed |= self.rewrite_pair_values(&mut function.args, ArgumentMode::RawMarker);
+            }
+            "json_build_array" | "jsonb_build_array" => {
+                self.changed |= self.rewrite_all_args(&mut function.args, ArgumentMode::RawMarker);
+            }
+            "json_object" => {
+                self.changed |= self.rewrite_pair_values(&mut function.args, ArgumentMode::SqliteJson);
+            }
+            "json_object_agg" | "jsonb_object_agg" => {
+                self.changed |= self.rewrite_pair_values(&mut function.args, ArgumentMode::RawMarker);
+            }
+            "json_array" => {
+                self.changed |= self.rewrite_all_args(&mut function.args, ArgumentMode::SqliteJson);
+            }
+            _ => {}
+        }
+        Expr::Function(function)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ArgumentMode {
+    RawMarker,
+    SqliteJson,
+}
+
+impl VisitorMut for JsonValueRewriter<'_> {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+        self.context_stack.push(std::mem::take(&mut self.context));
+        self.context = self.resolver.build_context(query);
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _query: &mut Query) -> ControlFlow<()> {
+        self.context = self.context_stack.pop().unwrap_or_default();
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        let placeholder = Expr::Identifier(Ident::new("__pgsqlite_json_placeholder"));
+        let current = std::mem::replace(expr, placeholder);
+        *expr = match current {
+            Expr::Function(function) => self.rewrite_function(function),
+            Expr::TypedString { data_type, value } => {
+                rewrite_typed_string(&data_type, &value).unwrap_or(Expr::TypedString { data_type, value })
+            }
+            other => other,
+        };
+        ControlFlow::Continue(())
+    }
+}
+
+fn rewrite_typed_string(data_type: &sqlparser::ast::DataType, value: &Value) -> Option<Expr> {
+    let Value::SingleQuotedString(text) = value else {
+        return None;
+    };
+    let upper = data_type.to_string().to_ascii_uppercase();
+    let function = if upper.starts_with("DATE") && !upper.contains("TIME") {
+        "pg_date_from_text"
+    } else if upper.starts_with("TIME") && !upper.contains("STAMP") {
+        "pg_time_from_text"
+    } else if upper.contains("TIMESTAMP") {
+        "pg_timestamp_from_text"
+    } else {
+        return None;
+    };
+    Some(make_function(function, vec![string_literal(text)]))
+}
+
+fn string_literal(value: &str) -> Expr {
+    Expr::Value(ValueWithSpan {
+        value: Value::SingleQuotedString(value.to_string()),
+        span: sqlparser::tokenizer::Span::empty(),
+    })
+}
+
+fn make_function(name: &str, args: Vec<Expr>) -> Expr {
+    Expr::Function(Function {
+        name: ObjectName(vec![ObjectNamePart::Identifier(Ident::new(name))]),
+        uses_odbc_syntax: false,
+        parameters: FunctionArguments::None,
+        args: FunctionArguments::List(FunctionArgumentList {
+            duplicate_treatment: None,
+            args: args
+                .into_iter()
+                .map(|expr| FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)))
+                .collect(),
+            clauses: Vec::new(),
+        }),
+        filter: None,
+        null_treatment: None,
+        over: None,
+        within_group: Vec::new(),
+    })
+}

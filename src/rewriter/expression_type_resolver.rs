@@ -274,7 +274,6 @@ impl<'a> ExpressionTypeResolver<'a> {
                 self.resolve_function_type(func, context)
             }
             Expr::Cast { data_type, .. } => {
-                // Convert SQL data type to PgType
                 let type_str = data_type.to_string().to_uppercase();
                 match type_str.as_str() {
                     "REAL" | "FLOAT4" => PgType::Float4,
@@ -288,6 +287,10 @@ impl<'a> ExpressionTypeResolver<'a> {
                     _ => self.sql_type_to_pg_type(&data_type.to_string())
                 }
             }
+            Expr::TypedString { data_type, .. } => {
+                self.sql_type_to_pg_type(&data_type.to_string())
+            }
+            Expr::Array(_) => PgType::TextArray,
             Expr::Case { else_result, .. } => {
                 // For CASE expressions, use the type of else_result or Text
                 if let Some(else_expr) = else_result {
@@ -542,9 +545,23 @@ impl<'a> ExpressionTypeResolver<'a> {
             "STRFTIME" => PgType::Text,
             // Our datetime functions
             "NOW" | "CURRENT_TIMESTAMP" => PgType::Timestamptz,
+            "PG_DATE_FROM_TEXT" => PgType::Date,
+            "PG_TIME_FROM_TEXT" => PgType::Time,
+            "PG_TIMESTAMP_FROM_TEXT" => PgType::Timestamp,
+            "CURRENT_DATE" => PgType::Date,
+            "CURRENT_TIME" | "LOCALTIME" => PgType::Timetz,
+            "LOCALTIMESTAMP" => PgType::Timestamp,
             "EXTRACT" => PgType::Float8,
             "DATE_TRUNC" => PgType::Timestamp,
             "AGE" => PgType::Interval,
+            "TO_JSON" => PgType::Json,
+            "TO_JSONB" => PgType::Jsonb,
+            "JSON_BUILD_OBJECT" | "JSON_OBJECT" | "JSON_BUILD_ARRAY" | "ROW_TO_JSON"
+            | "PGSQLITE_JSON_GET_JSON" | "PGSQLITE_JSON_GET_ARRAY_JSON" => PgType::Json,
+            "JSONB_BUILD_OBJECT" | "JSONB_OBJECT" | "JSONB_BUILD_ARRAY" => PgType::Jsonb,
+            "JSON_OBJECT_AGG" => PgType::Json,
+            "JSONB_OBJECT_AGG" => PgType::Jsonb,
+            "ARRAY_TO_JSON" => PgType::Json,
             // Array functions
             "ARRAY_AGG" => PgType::TextArray, // Generic array aggregate
             "ARRAY_LENGTH" | "ARRAY_UPPER" | "ARRAY_LOWER" | "ARRAY_NDIMS" => PgType::Int4,
@@ -564,6 +581,10 @@ impl<'a> ExpressionTypeResolver<'a> {
     
     /// Convert SQL type string to PgType
     fn sql_type_to_pg_type(&self, type_str: &str) -> PgType {
+        let oid = SchemaTypeMapper::pg_type_string_to_oid(type_str);
+        if let Some(pg_type) = PgType::from_oid(oid) {
+            return pg_type;
+        }
         let upper = type_str.to_uppercase();
         match upper.as_str() {
             s if s.contains("INT") => PgType::Int4,

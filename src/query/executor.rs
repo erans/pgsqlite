@@ -861,6 +861,19 @@ impl QueryExecutor {
             translated_query = PgTableIsVisibleTranslator::translate(&translated_query);
         }
         
+        // Type-aware JSON conversion must run before ARRAY literals are lowered
+        // to plain JSON text so array-typed arguments stay distinguishable.
+        if crate::translator::JsonValueTranslator::needs_translation(&translated_query)
+            && let Ok(translated) = db
+                .with_session_connection(&session.id, |conn| {
+                    crate::translator::JsonValueTranslator::translate(&translated_query, conn)
+                        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
+                })
+                .await
+        {
+            translated_query = translated;
+        }
+
         // Translate array operators with metadata
         if translation_flags.contains(crate::translator::TranslationFlags::ARRAY) {
             use crate::translator::ArrayTranslator;

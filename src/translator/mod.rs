@@ -1,6 +1,7 @@
 // Module for SQL translation between PostgreSQL and SQLite
 
 mod json_translator;
+mod json_value_translator;
 mod returning_translator;
 mod create_table_translator;
 mod create_index_translator;
@@ -39,6 +40,7 @@ pub use limit_translator::LimitTranslator;
 pub use query_normalizer::normalize_query;
 
 pub use json_translator::JsonTranslator;
+pub use json_value_translator::JsonValueTranslator;
 pub use returning_translator::ReturningTranslator;
 pub use create_table_translator::{CreateTableTranslator, CreateTableResult};
 pub use create_index_translator::CreateIndexTranslator;
