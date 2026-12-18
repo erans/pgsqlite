@@ -7293,22 +7293,27 @@ fn parse_pg_text_array_to_json(text: &str, element_type: PgType) -> Result<Strin
                 }
             }
         }
-        fn parse_array(&mut self) -> Result<String, String> {
+        fn parse_array(&mut self, depth: usize) -> Result<(String, Vec<usize>), String> {
+            if depth > 8 {
+                return Err("array nesting too deep".to_string());
+            }
             self.skip_ws();
             if !self.text[self.pos..].starts_with('{') {
                 return Err("array must start with {".to_string());
             }
             self.pos += 1;
             let mut values = Vec::new();
+            let mut child_shape: Option<Vec<usize>> = None;
             self.skip_ws();
             if self.text[self.pos..].starts_with('}') {
                 self.pos += 1;
-                return Ok("[]".to_string());
+                return Ok(("[]".to_string(), Vec::new()));
             }
             loop {
                 self.skip_ws();
-                if self.text[self.pos..].starts_with('{') {
-                    values.push(self.parse_array()?);
+                let (token, shape) = if self.text[self.pos..].starts_with('{') {
+                    let (array, shape) = self.parse_array(depth + 1)?;
+                    (array, shape)
                 } else if self.text[self.pos..].starts_with('"') {
                     self.pos += 1;
                     let mut value = String::new();
@@ -7327,7 +7332,7 @@ fn parse_pg_text_array_to_json(text: &str, element_type: PgType) -> Result<Strin
                             value.push(c);
                         }
                     }
-                    values.push(convert_array_element_token(&value, self.element_type)?);
+                    (convert_array_element_token(&value, self.element_type)?, Vec::new())
                 } else {
                     let mut raw = String::new();
                     while let Some(c) = self.text[self.pos..].chars().next() {
@@ -7347,12 +7352,21 @@ fn parse_pg_text_array_to_json(text: &str, element_type: PgType) -> Result<Strin
                         self.pos += c.len_utf8();
                     }
                     let raw = raw.trim();
-                    if raw.eq_ignore_ascii_case("NULL") {
-                        values.push("null".to_string());
+                    let token = if raw.eq_ignore_ascii_case("NULL") {
+                        "null".to_string()
                     } else {
-                        values.push(convert_array_element_token(raw, self.element_type)?);
+                        convert_array_element_token(raw, self.element_type)?
+                    };
+                    (token, Vec::new())
+                };
+                if let Some(expected) = &child_shape {
+                    if expected != &shape {
+                        return Err("multidimensional arrays must have matching dimensions".to_string());
                     }
+                } else {
+                    child_shape = Some(shape);
                 }
+                values.push(token);
                 self.skip_ws();
                 match self.text[self.pos..].chars().next() {
                     Some(',') => {
@@ -7366,17 +7380,70 @@ fn parse_pg_text_array_to_json(text: &str, element_type: PgType) -> Result<Strin
                     _ => return Err("malformed array separators".to_string()),
                 }
             }
-            Ok(format!("[{}]", values.join(",")))
+            let mut shape = vec![values.len()];
+            if let Some(child) = child_shape {
+                shape.extend(child);
+            }
+            Ok((format!("[{}]", values.join(",")), shape))
         }
     }
     let array_start = text.find('{').ok_or_else(|| "missing array braces".to_string())?;
+    let explicit_dims = parse_pg_array_dimensions(&text[..array_start])?;
     let mut parser = Parser { text, pos: array_start, element_type };
-    let value = parser.parse_array()?;
+    let (value, shape) = parser.parse_array(0)?;
     parser.skip_ws();
     if parser.pos != text.len() {
         return Err("trailing text after array".to_string());
     }
+    if let Some(dims) = explicit_dims
+        && !shape.is_empty()
+        && dims != shape
+    {
+        return Err("explicit array dimensions do not match values".to_string());
+    }
     Ok(value)
+}
+
+fn parse_pg_array_dimensions(prefix: &str) -> Result<Option<Vec<usize>>, String> {
+    let trimmed = prefix.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let trimmed = trimmed
+        .strip_suffix('=')
+        .ok_or_else(|| "malformed array dimension prefix".to_string())?
+        .trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let mut dims = Vec::new();
+    let mut rest = trimmed;
+    while !rest.is_empty() {
+        rest = rest
+            .strip_prefix('[')
+            .ok_or_else(|| "malformed array dimension prefix".to_string())?;
+        let close = rest
+            .find(']')
+            .ok_or_else(|| "malformed array dimension prefix".to_string())?;
+        let spec = &rest[..close];
+        let (lower, upper) = spec
+            .split_once(':')
+            .ok_or_else(|| "malformed array dimension prefix".to_string())?;
+        let lower: i64 = lower
+            .trim()
+            .parse()
+            .map_err(|_| "malformed array dimension prefix".to_string())?;
+        let upper: i64 = upper
+            .trim()
+            .parse()
+            .map_err(|_| "malformed array dimension prefix".to_string())?;
+        if upper < lower {
+            return Err("invalid array dimension upper bound".to_string());
+        }
+        dims.push((upper - lower + 1) as usize);
+        rest = rest[close + 1..].trim_start();
+    }
+    Ok(Some(dims))
 }
 
 fn convert_array_element_token(raw: &str, element_type: PgType) -> Result<String, String> {
@@ -7731,6 +7798,9 @@ mod tests {
             super::parse_pg_text_array_to_json("{a\\,b,c}", PgType::Text).unwrap(),
             "[\"a,b\",\"c\"]"
         );
+        assert!(super::parse_pg_text_array_to_json("{{1},{2,3}}", PgType::Int4).is_err());
+        let deep = format!("{}1{}", "{".repeat(10), "}".repeat(10));
+        assert!(super::parse_pg_text_array_to_json(&deep, PgType::Int4).is_err());
         let money = super::decode_pg_binary_array(
             &element_array(790, &i64::MAX.to_be_bytes()),
             Some(790),
