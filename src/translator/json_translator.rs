@@ -146,7 +146,7 @@ impl sqlparser::ast::VisitorMut for JsonOperatorRewriter {
                 vec![(**left).clone(), key_list_argument(right)],
             )),
             BinaryOperator::Arrow | BinaryOperator::LongArrow => {
-                let numeric = is_numeric_literal(right);
+                let numeric = integer_index_literal(right).is_some();
                 let name = match (op, numeric) {
                     (BinaryOperator::LongArrow, true) => "pgsqlite_json_get_array_text",
                     (BinaryOperator::LongArrow, false) => "pgsqlite_json_get_text",
@@ -175,14 +175,18 @@ impl sqlparser::ast::VisitorMut for JsonOperatorRewriter {
     }
 }
 
-fn is_numeric_literal(expr: &sqlparser::ast::Expr) -> bool {
-    matches!(
-        expr,
-        sqlparser::ast::Expr::Value(sqlparser::ast::ValueWithSpan {
-            value: sqlparser::ast::Value::Number(_, _),
-            ..
-        })
-    )
+fn integer_index_literal(expr: &sqlparser::ast::Expr) -> Option<i64> {
+    use sqlparser::ast::{Expr, UnaryOperator, Value, ValueWithSpan};
+    match expr {
+        Expr::Value(ValueWithSpan { value: Value::Number(value, _), .. }) => {
+            value.parse::<i64>().ok()
+        }
+        Expr::UnaryOp { op: UnaryOperator::Minus, expr } => {
+            integer_index_literal(expr).map(|value| -value)
+        }
+        Expr::UnaryOp { op: UnaryOperator::Plus, expr } => integer_index_literal(expr),
+        _ => None,
+    }
 }
 
 fn is_array_expr(expr: &sqlparser::ast::Expr) -> bool {
@@ -195,19 +199,40 @@ fn is_array_expr(expr: &sqlparser::ast::Expr) -> bool {
 }
 
 fn path_argument(expr: &sqlparser::ast::Expr) -> sqlparser::ast::Expr {
-    if let sqlparser::ast::Expr::Value(sqlparser::ast::ValueWithSpan {
-        value: sqlparser::ast::Value::SingleQuotedString(path),
-        ..
-    }) = expr
-    {
-        let trimmed = path.trim();
-        let inner = trimmed
-            .strip_prefix('{')
-            .and_then(|value| value.strip_suffix('}'))
-            .unwrap_or(trimmed);
-        return string_literal(inner);
+    match expr {
+        sqlparser::ast::Expr::Value(sqlparser::ast::ValueWithSpan {
+            value: sqlparser::ast::Value::SingleQuotedString(path),
+            ..
+        }) => {
+            let trimmed = path.trim();
+            let inner = trimmed
+                .strip_prefix('{')
+                .and_then(|value| value.strip_suffix('}'))
+                .unwrap_or(trimmed);
+            string_literal(inner)
+        }
+        sqlparser::ast::Expr::Array(array) => {
+            let parts = array
+                .elem
+                .iter()
+                .map(|element| match element {
+                    sqlparser::ast::Expr::Value(sqlparser::ast::ValueWithSpan {
+                        value: sqlparser::ast::Value::SingleQuotedString(value),
+                        ..
+                    }) => Some(value.clone()),
+                    sqlparser::ast::Expr::Value(sqlparser::ast::ValueWithSpan {
+                        value: sqlparser::ast::Value::Number(value, _),
+                        ..
+                    }) => Some(value.clone()),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>();
+            parts
+                .map(|parts| string_literal(&parts.join(",")))
+                .unwrap_or_else(|| expr.clone())
+        }
+        _ => expr.clone(),
     }
-    expr.clone()
 }
 
 fn key_list_argument(expr: &sqlparser::ast::Expr) -> sqlparser::ast::Expr {

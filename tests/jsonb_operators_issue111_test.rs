@@ -141,6 +141,36 @@ async fn jsonb_path_operators_work_on_literals() {
         raw_scalar(client, "SELECT '{\"a\":{\"b\":2}}'::jsonb #>> '{a,b}'").await,
         "2"
     );
+
+    let json = raw_scalar(
+        client,
+        "SELECT '{\"a\":{\"b\":1}}'::jsonb #> ARRAY['a']",
+    )
+    .await;
+    let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(parsed, serde_json::json!({"b": 1}));
+
+    assert_eq!(
+        raw_scalar(
+            client,
+            "SELECT '{\"a\":{\"b\":2}}'::jsonb #>> ARRAY['a','b']"
+        )
+        .await,
+        "2"
+    );
+}
+
+#[tokio::test]
+async fn jsonb_array_operators_support_negative_indexes() {
+    let server = setup_test_server().await;
+    let client = &server.client;
+
+    assert_eq!(
+        raw_scalar(client, "SELECT '[\"a\",\"b\",\"c\"]'::jsonb ->> -1").await,
+        "c"
+    );
+    let last = raw_scalar(client, "SELECT '[\"a\",\"b\",\"c\"]'::jsonb -> -1").await;
+    assert_eq!(last, "\"c\"");
 }
 
 #[tokio::test]
