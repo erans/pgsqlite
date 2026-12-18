@@ -852,7 +852,16 @@ impl QueryExecutor {
         if translation_flags.contains(crate::translator::TranslationFlags::JSON) {
             use crate::translator::JsonTranslator;
             debug!("Query needs JSON operator translation: {}", translated_query);
-            match JsonTranslator::translate_json_operators(&translated_query) {
+            match db
+                .with_session_connection(&session.id, |conn| {
+                    JsonTranslator::translate_json_operators_with_connection(
+                        &translated_query,
+                        Some(conn),
+                    )
+                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
+                })
+                .await
+            {
                 Ok(translated) => {
                     debug!("Query after JSON operator translation: {}", translated);
                     translated_query = translated;
@@ -874,8 +883,12 @@ impl QueryExecutor {
             translated_query = PgTableIsVisibleTranslator::translate(&translated_query);
         }
         
-        // Translate array operators with metadata
-        if translation_flags.contains(crate::translator::TranslationFlags::ARRAY) {
+        // Translate array operators with metadata (including array containment
+        // left behind by the JSON rewriter for array-typed operands).
+        if translation_flags.contains(crate::translator::TranslationFlags::ARRAY)
+            || translated_query.contains("@>")
+            || translated_query.contains("<@")
+        {
             use crate::translator::ArrayTranslator;
             match ArrayTranslator::translate_with_metadata(&translated_query) {
             Ok((translated, metadata)) => {

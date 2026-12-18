@@ -334,11 +334,24 @@ impl<'a> ExpressionTypeResolver<'a> {
                 }
             }
             Expr::Value(ValueWithSpan { value, .. }) => self.resolve_value_type(value),
-            Expr::BinaryOp { left, op, right } => {
-                let left_type = self.resolve_expr_type(left, context);
-                let right_type = self.resolve_expr_type(right, context);
-                self.infer_binary_op_type(left_type, op.clone(), right_type)
-            }
+            Expr::BinaryOp { left, op, right } => match op {
+                BinaryOperator::Arrow | BinaryOperator::HashArrow => {
+                    self.resolve_expr_type(left, context)
+                }
+                BinaryOperator::LongArrow
+                | BinaryOperator::HashLongArrow
+                | BinaryOperator::AtQuestion => PgType::Text,
+                BinaryOperator::AtArrow
+                | BinaryOperator::ArrowAt
+                | BinaryOperator::Question
+                | BinaryOperator::QuestionAnd
+                | BinaryOperator::QuestionPipe => PgType::Bool,
+                _ => {
+                    let left_type = self.resolve_expr_type(left, context);
+                    let right_type = self.resolve_expr_type(right, context);
+                    self.infer_binary_op_type(left_type, op.clone(), right_type)
+                }
+            },
             Expr::UnaryOp { op, expr } => {
                 let expr_type = self.resolve_expr_type(expr, context);
                 self.infer_unary_op_type(*op, expr_type)
@@ -648,7 +661,9 @@ impl<'a> ExpressionTypeResolver<'a> {
             | "PGSQLITE_JSON_GET_JSON" | "PGSQLITE_JSON_GET_ARRAY_JSON" => PgType::Json,
             "JSONB_BUILD_OBJECT" | "JSONB_OBJECT" | "JSONB_BUILD_ARRAY" => PgType::Jsonb,
             "JSON_AGG" | "JSON_OBJECT_AGG" => PgType::Json,
-            "JSONB_AGG" | "JSONB_OBJECT_AGG" => PgType::Jsonb,
+            "JSONB_AGG" | "JSONB_OBJECT_AGG" | "JSONB_SET" | "JSONB_INSERT"
+            | "JSONB_DELETE" | "JSONB_DELETE_PATH" | "JSONB_PRETTY" | "JSONB_STRIP_NULLS"
+            | "JSONB_EXTRACT" => PgType::Jsonb,
             "ARRAY_TO_JSON" => PgType::Json,
             // Array functions
             "ARRAY_AGG" => PgType::TextArray, // Generic array aggregate
