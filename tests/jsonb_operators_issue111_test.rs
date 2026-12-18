@@ -373,6 +373,17 @@ async fn jsonb_path_operators_work_on_literals() {
     let chained_value: serde_json::Value = chained_row[0].get(0);
     assert_eq!(chained_value, serde_json::json!(1));
 
+    let jsonb_fn_stmt = client
+        .prepare_typed(
+            "SELECT jsonb_set(data, '{a}', '{\"b\":1}') -> 'a' FROM jsonb_wildcard",
+            &[],
+        )
+        .await
+        .unwrap();
+    let jsonb_fn_row = client.query(&jsonb_fn_stmt, &[]).await.unwrap();
+    let jsonb_fn_value: serde_json::Value = jsonb_fn_row[0].get(0);
+    assert_eq!(jsonb_fn_value, serde_json::json!({"b": 1}));
+
     let cte_stmt = client
         .prepare_typed(
             "SELECT *, data -> $1 FROM (SELECT data FROM jsonb_wildcard) c",

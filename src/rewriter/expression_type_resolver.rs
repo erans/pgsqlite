@@ -661,7 +661,9 @@ impl<'a> ExpressionTypeResolver<'a> {
             | "PGSQLITE_JSON_GET_JSON" | "PGSQLITE_JSON_GET_ARRAY_JSON" => PgType::Json,
             "JSONB_BUILD_OBJECT" | "JSONB_OBJECT" | "JSONB_BUILD_ARRAY" => PgType::Jsonb,
             "JSON_AGG" | "JSON_OBJECT_AGG" => PgType::Json,
-            "JSONB_AGG" | "JSONB_OBJECT_AGG" => PgType::Jsonb,
+            "JSONB_AGG" | "JSONB_OBJECT_AGG" | "JSONB_SET" | "JSONB_INSERT"
+            | "JSONB_DELETE" | "JSONB_DELETE_PATH" | "JSONB_PRETTY" | "JSONB_STRIP_NULLS"
+            | "JSONB_EXTRACT" => PgType::Jsonb,
             "ARRAY_TO_JSON" => PgType::Json,
             // Array functions
             "ARRAY_AGG" => PgType::TextArray, // Generic array aggregate
