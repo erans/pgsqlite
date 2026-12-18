@@ -37,12 +37,11 @@ fn raw_json_text(value: ValueRef<'_>) -> Option<String> {
 }
 
 fn json_argument_to_json(ctx: &rusqlite::functions::Context<'_>, index: usize) -> String {
-    if ctx.get_subtype(index) == RAW_JSON_SUBTYPE {
-        if let Some(raw) = raw_json_text(ctx.get_raw(index))
-            && serde_json::from_str::<JsonValue>(&raw).is_ok()
-        {
-            return raw;
-        }
+    if ctx.get_subtype(index) == RAW_JSON_SUBTYPE
+        && let Some(raw) = raw_json_text(ctx.get_raw(index))
+        && serde_json::from_str::<JsonValue>(&raw).is_ok()
+    {
+        return raw;
     }
     value_ref_to_json(ctx.get_raw(index))
 }
@@ -248,8 +247,7 @@ fn jsonb_build_object_impl(ctx: &rusqlite::functions::Context<'_>) -> Result<Str
     while i < len {
         let key = value_ref_to_key(ctx.get_raw(i))?;
         let raw = json_argument_to_json(ctx, i + 1);
-        let value = serde_json::from_str::<JsonValue>(&raw)
-            .unwrap_or_else(|_| JsonValue::String(raw));
+        let value = serde_json::from_str::<JsonValue>(&raw).unwrap_or(JsonValue::String(raw));
         object.insert(key, value);
         i += 2;
     }
@@ -414,12 +412,11 @@ pub fn register_json_functions(conn: &Connection) -> Result<()> {
         )?;
     }
     
-    for name in ["array_to_json"] {
-        conn.create_scalar_function(
-            name,
-            1,
-            FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_SUBTYPE,
-            |ctx| {
+    conn.create_scalar_function(
+        "array_to_json",
+        1,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_SUBTYPE,
+        |ctx| {
                 if ctx.get_subtype(0) == RAW_JSON_SUBTYPE
                     && let ValueRef::Text(bytes) = ctx.get_raw(0)
                 {
@@ -444,7 +441,6 @@ pub fn register_json_functions(conn: &Connection) -> Result<()> {
                 }
             },
         )?;
-    }
     conn.create_scalar_function(
         "array_to_json",
         2,

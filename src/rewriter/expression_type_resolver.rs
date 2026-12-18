@@ -228,8 +228,8 @@ impl<'a> ExpressionTypeResolver<'a> {
                                 }
                                 SelectItem::QualifiedWildcard(name, _) => {
                                     if let SelectItemQualifiedWildcardKind::ObjectName(obj_name) = name {
-                                        let table_name = obj_name.0.last().and_then(|p| match p {
-                                            ObjectNamePart::Identifier(ident) => Some(normalize_ident(ident)),
+                                        let table_name = obj_name.0.last().map(|p| match p {
+                                            ObjectNamePart::Identifier(ident) => normalize_ident(ident),
                                         }).unwrap_or_default();
                                         let actual_table = if subquery_context.derived_table_columns.contains_key(&table_name) {
                                             table_name

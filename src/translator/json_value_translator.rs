@@ -428,7 +428,7 @@ fn format_interval_literal(text: &str) -> String {
     }
     if days != 0 {
         parts.push(if days == 1 {
-            format!("1 day")
+            "1 day".to_string()
         } else {
             format!("{days} days")
         });
