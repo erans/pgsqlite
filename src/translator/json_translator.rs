@@ -163,6 +163,59 @@ impl sqlparser::ast::VisitorMut for JsonOperatorRewriter<'_> {
         std::ops::ControlFlow::Continue(())
     }
 
+    fn pre_visit_statement(
+        &mut self,
+        statement: &mut sqlparser::ast::Statement,
+    ) -> std::ops::ControlFlow<()> {
+        use sqlparser::ast::{FromTable, Statement, TableObject};
+        self.context_stack.push(std::mem::take(&mut self.context));
+        let mut context = crate::rewriter::QueryContext::default();
+        if let Some(connection) = self.connection {
+            let mut resolver = crate::rewriter::ExpressionTypeResolver::new(connection);
+            match statement {
+                Statement::Update { table, .. } => {
+                    resolver.process_table_with_joins(&table.relation, &table.joins, &mut context);
+                }
+                Statement::Insert(insert) => {
+                    if let TableObject::TableName(name) = &insert.table {
+                        let table_name = name
+                            .0
+                            .last()
+                            .and_then(sqlparser::ast::ObjectNamePart::as_ident)
+                            .map(|ident| ident.value.to_ascii_lowercase())
+                            .unwrap_or_else(|| name.to_string());
+                        if let Some(alias) = &insert.table_alias {
+                            context
+                                .table_aliases
+                                .insert(alias.value.to_ascii_lowercase(), table_name.clone());
+                        }
+                        context.default_table = Some(table_name);
+                    }
+                }
+                Statement::Delete(delete) => {
+                    let tables = match &delete.from {
+                        FromTable::WithFromKeyword(tables)
+                        | FromTable::WithoutKeyword(tables) => tables,
+                    };
+                    for table in tables {
+                        resolver.process_table_with_joins(&table.relation, &table.joins, &mut context);
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.context = context;
+        std::ops::ControlFlow::Continue(())
+    }
+
+    fn post_visit_statement(
+        &mut self,
+        _statement: &mut sqlparser::ast::Statement,
+    ) -> std::ops::ControlFlow<()> {
+        self.context = self.context_stack.pop().unwrap_or_default();
+        std::ops::ControlFlow::Continue(())
+    }
+
     fn post_visit_expr(&mut self, expr: &mut sqlparser::ast::Expr) -> std::ops::ControlFlow<()> {
         use sqlparser::ast::{BinaryOperator, Expr};
 

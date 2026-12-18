@@ -107,6 +107,13 @@ async fn jsonb_containment_operators_work_for_objects_and_arrays() {
         .await,
         "t"
     );
+    let updated_tags = raw_scalar(
+        client,
+        "UPDATE typed_tags SET tags = tags WHERE tags @> '{true}' RETURNING tags",
+    )
+    .await;
+    assert!(updated_tags.contains("true"), "{updated_tags}");
+    assert_predicate(client, "ARRAY[1] <@ '{\"NULL\"}'", false).await;
     assert_eq!(
         raw_scalar(
             client,

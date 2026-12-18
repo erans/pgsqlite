@@ -354,6 +354,9 @@ pub(crate) fn parse_json_or_pg_array_typed(
         .into_iter()
         .map(|(value, quoted)| {
             let trimmed = value.trim();
+            if !quoted && trimmed.eq_ignore_ascii_case("NULL") {
+                return JsonValue::Null;
+            }
             match template_element {
                 Some(JsonValue::String(_)) => JsonValue::String(value),
                 Some(JsonValue::Number(_)) => serde_json::from_str::<JsonValue>(trimmed)
