@@ -388,15 +388,17 @@ fn format_interval_literal(text: &str) -> String {
             let unit = tokens[i + 1].trim_end_matches(',').to_ascii_lowercase();
             let unit = unit.trim_end_matches('s');
             match unit {
-                "year" | "yr" | "y" => months += (number * 12.0).round() as i64,
-                "month" | "mon" | "mo" => months += number.round() as i64,
-                "week" | "wk" | "w" => days += (number * 7.0).round() as i64,
-                "day" | "d" => days += number.round() as i64,
-                "hour" | "hr" | "h" => micros += (number * 3_600_000_000.0) as i128,
-                "minute" | "min" => micros += (number * 60_000_000.0) as i128,
-                "second" | "sec" => micros += (number * 1_000_000.0) as i128,
-                "millisecond" | "msec" | "ms" => micros += (number * 1_000.0) as i128,
-                "microsecond" | "usec" | "us" => micros += number as i128,
+                "year" | "yr" | "y" if number.fract() == 0.0 => {
+                    months += (number * 12.0) as i64
+                }
+                "month" | "mon" | "mo" if number.fract() == 0.0 => months += number as i64,
+                "week" | "wk" | "w" => micros += (number * 7.0 * 86_400_000_000.0).round() as i128,
+                "day" | "d" => micros += (number * 86_400_000_000.0).round() as i128,
+                "hour" | "hr" | "h" => micros += (number * 3_600_000_000.0).round() as i128,
+                "minute" | "min" => micros += (number * 60_000_000.0).round() as i128,
+                "second" | "sec" => micros += (number * 1_000_000.0).round() as i128,
+                "millisecond" | "msec" | "ms" => micros += (number * 1_000.0).round() as i128,
+                "microsecond" | "usec" | "us" => micros += number.round() as i128,
                 _ => return text.trim().to_string(),
             }
             parsed_any = true;
@@ -407,6 +409,13 @@ fn format_interval_literal(text: &str) -> String {
     }
     if !parsed_any {
         return text.trim().to_string();
+    }
+    if months != 0 && days != 0 {
+        days += (micros / 86_400_000_000) as i64;
+        micros %= 86_400_000_000;
+    } else if micros >= 86_400_000_000 {
+        days += (micros / 86_400_000_000) as i64;
+        micros %= 86_400_000_000;
     }
     let mut parts = Vec::new();
     if months != 0 {

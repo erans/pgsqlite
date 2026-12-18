@@ -3543,15 +3543,27 @@ impl ExtendedQueryHandler {
                                 }
                             }
                             t if t == PgType::Json.to_oid() || t == PgType::Jsonb.to_oid() => {
-                                let raw = if t == PgType::Jsonb.to_oid() && bytes.first() == Some(&1) {
+                                let raw = if t == PgType::Jsonb.to_oid() {
+                                    if bytes.first() != Some(&1) {
+                                        return Err(PgSqliteError::InvalidParameter(
+                                            "Invalid binary JSONB: missing version byte 1".to_string(),
+                                        ));
+                                    }
                                     &bytes[1..]
                                 } else {
                                     &bytes[..]
                                 };
-                                match String::from_utf8(raw.to_vec()) {
-                                    Ok(s) => format!("'{}'", s.replace('\'', "''")),
-                                    Err(_) => format!("X'{}'", hex::encode(bytes)),
+                                let s = String::from_utf8(raw.to_vec()).map_err(|_| {
+                                    PgSqliteError::InvalidParameter(
+                                        "Invalid binary JSON: non-UTF8 payload".to_string(),
+                                    )
+                                })?;
+                                if let Err(e) = serde_json::from_str::<serde_json::Value>(&s) {
+                                    return Err(PgSqliteError::InvalidParameter(format!(
+                                        "Invalid binary JSON payload: {e}"
+                                    )));
                                 }
+                                format!("'{}'", s.replace('\'', "''"))
                             }
                             t if PgType::from_oid(t).is_some_and(|pg_type| pg_type.is_array()) => {
                                 match decode_pg_binary_array(bytes) {
@@ -7321,10 +7333,18 @@ fn convert_array_element_token(raw: &str, element_type: PgType) -> Result<String
             "f" | "false" | "0" | "no" | "off" => Ok("false".to_string()),
             _ => Err(format!("invalid boolean array element: {raw}")),
         },
-        PgType::Int2 | PgType::Int4 | PgType::Int8 => raw
+        PgType::Int2 => raw
+            .parse::<i16>()
+            .map(|value| value.to_string())
+            .map_err(|_| format!("invalid int2 array element: {raw}")),
+        PgType::Int4 => raw
+            .parse::<i32>()
+            .map(|value| value.to_string())
+            .map_err(|_| format!("invalid int4 array element: {raw}")),
+        PgType::Int8 => raw
             .parse::<i64>()
             .map(|value| value.to_string())
-            .map_err(|_| format!("invalid integer array element: {raw}")),
+            .map_err(|_| format!("invalid int8 array element: {raw}")),
         PgType::Float4 | PgType::Float8 => {
             let value = raw
                 .trim()
@@ -7336,53 +7356,26 @@ fn convert_array_element_token(raw: &str, element_type: PgType) -> Result<String
             Ok(raw.trim().trim_start_matches('+').to_string())
         }
         PgType::Numeric | PgType::Money => {
-            let token = raw.trim().trim_start_matches(['+', '$', '€', '£', '¥']);
-            let token = token.trim_end_matches(['€', '£', '¥']);
-            let valid_decimal = {
-                let bytes = token.as_bytes();
-                if bytes.is_empty() {
-                    false
-                } else {
-                    let mut i = 0usize;
-                    if bytes[0] == b'-' {
-                        i = 1;
-                    }
-                    let mut digits = 0usize;
-                    while i < bytes.len() && bytes[i].is_ascii_digit() {
-                        digits += 1;
-                        i += 1;
-                    }
-                    if i < bytes.len() && bytes[i] == b'.' {
-                        i += 1;
-                        while i < bytes.len() && bytes[i].is_ascii_digit() {
-                            digits += 1;
-                            i += 1;
-                        }
-                    }
-                    if digits == 0 {
-                        false
-                    } else {
-                        if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
-                            i += 1;
-                            if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
-                                i += 1;
-                            }
-                            let exp_start = i;
-                            while i < bytes.len() && bytes[i].is_ascii_digit() {
-                                i += 1;
-                            }
-                            if i == exp_start {
-                                return Err(format!("invalid numeric array element: {raw}"));
-                            }
-                        }
-                        i == bytes.len()
-                    }
-                }
-            };
-            if !valid_decimal {
+            let token = raw
+                .trim()
+                .trim_matches(|c| matches!(c, '$' | '€' | '£' | '¥'))
+                .trim_start_matches('+');
+            if token.is_empty() {
                 return Err(format!("invalid numeric array element: {raw}"));
             }
-            Ok(token.to_string())
+            let mut normalized = token.to_string();
+            if normalized.starts_with('.') {
+                normalized.insert(0, '0');
+            } else if normalized.starts_with("-.") {
+                normalized.insert(1, '0');
+            }
+            if normalized.ends_with('.') {
+                normalized.push('0');
+            }
+            match serde_json::from_str::<serde_json::Value>(&normalized) {
+                Ok(serde_json::Value::Number(_)) => Ok(normalized),
+                _ => Err(format!("invalid numeric array element: {raw}")),
+            }
         }
         PgType::Json | PgType::Jsonb => {
             let parsed: serde_json::Value = serde_json::from_str(raw)
@@ -7582,6 +7575,9 @@ mod tests {
             super::parse_pg_text_array_to_json("{12345678901234567890.123456789}", PgType::Numeric)
                 .unwrap();
         assert_eq!(exact_numeric, "[12345678901234567890.123456789]");
+        let leading_decimal = super::parse_pg_text_array_to_json("{.5}", PgType::Numeric).unwrap();
+        assert_eq!(leading_decimal, "[0.5]");
+        assert!(super::parse_pg_text_array_to_json("{32768}", PgType::Int2).is_err());
     }
 
     #[test]

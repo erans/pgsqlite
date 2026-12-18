@@ -99,6 +99,10 @@ async fn to_json_converts_literals_and_typed_columns() {
         raw_scalar(client, "SELECT to_json(INTERVAL '-01:30:00')").await,
         "\"-01:30:00\""
     );
+    assert_eq!(
+        raw_scalar(client, "SELECT to_json(INTERVAL '1.5 day')").await,
+        "\"1 day 12:00:00\""
+    );
     let control_text = raw_scalar(
         client,
         "SELECT json_build_object('v', CAST(char(30) || 'false' AS TEXT))",

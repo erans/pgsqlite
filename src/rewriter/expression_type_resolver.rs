@@ -158,12 +158,12 @@ impl<'a> ExpressionTypeResolver<'a> {
     pub fn process_table_with_joins(&mut self, table: &TableFactor, joins: &[Join], context: &mut QueryContext) {
         match table {
             TableFactor::Table { name, alias, .. } => {
-                let full_table_name = normalize_object_name(name);
-                let table_name = full_table_name
-                    .rsplit('.')
-                    .next()
-                    .unwrap_or(full_table_name.as_str())
-                    .to_string();
+                let table_name = name
+                    .0
+                    .last()
+                    .and_then(ObjectNamePart::as_ident)
+                    .map(normalize_ident)
+                    .unwrap_or_else(|| normalize_object_name(name));
                 
                 if let Some(alias) = alias {
                     let alias_name = normalize_ident(&alias.name);
