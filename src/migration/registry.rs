@@ -1,4 +1,5 @@
 use super::{Migration, MigrationAction};
+use rusqlite::{Connection, OptionalExtension};
 use lazy_static::lazy_static;
 use std::collections::BTreeMap;
 
@@ -43,6 +44,7 @@ lazy_static! {
         register_v34_info_schema_column_lengths(&mut registry);
         register_v35_pg_attribute_full_view(&mut registry);
         register_v36_view_columns(&mut registry);
+        register_v37_info_schema_handler_views(&mut registry);
 
         registry
     };
@@ -4440,9 +4442,372 @@ LEFT JOIN __pgsqlite_enum_types e
     });
 }
 
+/// Version 37: back the six information_schema handler relations with views.
+fn register_v37_info_schema_handler_views(registry: &mut BTreeMap<u32, Migration>) {
+    registry.insert(37, Migration {
+        version: 37,
+        name: "info_schema_handler_views",
+        description: "Serve schemata, key_column_usage, table_constraints, referential_constraints, routines and views from SQLite views",
+        up: MigrationAction::Function(migrate_v37_info_schema_handler_views),
+        down: None,
+        dependencies: vec![36],
+    });
+}
+
+const V37_INFO_SCHEMA_VIEW_SQL: &[&str] = &[
+            r#"DROP VIEW IF EXISTS information_schema_schemata"#,
+            r#"
+CREATE VIEW information_schema_schemata AS
+SELECT
+    'main' as catalog_name,
+    'public' as schema_name,
+    'postgres' as schema_owner,
+    NULL as default_character_set_catalog,
+    NULL as default_character_set_schema,
+    NULL as default_character_set_name,
+    NULL as sql_path
+UNION ALL
+SELECT 'main', 'pg_catalog', 'postgres', NULL, NULL, NULL, NULL
+UNION ALL
+SELECT 'main', 'information_schema', 'postgres', NULL, NULL, NULL, NULL
+"#,
+            r#"DROP VIEW IF EXISTS information_schema_key_column_usage"#,
+            r#"
+CREATE VIEW information_schema_key_column_usage AS
+SELECT
+    'main' as constraint_catalog,
+    'public' as constraint_schema,
+    con.conname as constraint_name,
+    'main' as table_catalog,
+    'public' as table_schema,
+    c.relname as table_name,
+    a.attname as column_name,
+    (length(substr(',' || con.conkey || ',', 1, instr(',' || con.conkey || ',', ',' || a.attnum || ',')))
+     - length(replace(substr(',' || con.conkey || ',', 1, instr(',' || con.conkey || ',', ',' || a.attnum || ',')), ',', ''))) as ordinal_position,
+    NULL as position_in_unique_constraint
+FROM pg_constraint con
+JOIN pg_class c ON con.conrelid = c.oid
+JOIN pg_attribute a ON c.oid = a.attrelid
+WHERE con.contype IN ('p', 'u', 'f')
+  AND a.attnum > 0
+  AND (',' || con.conkey || ',') LIKE ('%,' || a.attnum || ',%')
+  AND __pgsqlite_relnamespace(c.relname) = 2200
+"#,
+            r#"DROP VIEW IF EXISTS information_schema_table_constraints"#,
+            r#"
+CREATE VIEW information_schema_table_constraints AS
+SELECT
+    'main' as constraint_catalog,
+    'public' as constraint_schema,
+    con.conname as constraint_name,
+    'main' as table_catalog,
+    'public' as table_schema,
+    c.relname as table_name,
+    CASE con.contype
+        WHEN 'p' THEN 'PRIMARY KEY'
+        WHEN 'u' THEN 'UNIQUE'
+        WHEN 'f' THEN 'FOREIGN KEY'
+        WHEN 'c' THEN 'CHECK'
+        ELSE 'UNKNOWN'
+    END as constraint_type,
+    CASE WHEN con.condeferrable IN (1, 't', 'true', '1') THEN 'YES' ELSE 'NO' END as is_deferrable,
+    CASE WHEN con.condeferred IN (1, 't', 'true', '1') THEN 'YES' ELSE 'NO' END as initially_deferred,
+    CASE WHEN con.convalidated IN (1, 't', 'true', '1') THEN 'YES' ELSE 'NO' END as enforced,
+    'YES' as nulls_distinct
+FROM pg_constraint con
+JOIN pg_class c ON con.conrelid = c.oid
+WHERE __pgsqlite_relnamespace(c.relname) = 2200
+  AND con.contype IN ('p', 'u', 'f', 'c')
+"#,
+            r#"DROP VIEW IF EXISTS information_schema_referential_constraints"#,
+            r#"
+CREATE VIEW information_schema_referential_constraints AS
+SELECT
+    'main' as constraint_catalog,
+    'public' as constraint_schema,
+    con.conname as constraint_name,
+    'main' as unique_constraint_catalog,
+    'public' as unique_constraint_schema,
+    COALESCE(ref_c.relname, '') || '_pkey' as unique_constraint_name,
+    'NONE' as match_option,
+    CASE con.confupdtype
+        WHEN 'a' THEN 'NO ACTION'
+        WHEN 'r' THEN 'RESTRICT'
+        WHEN 'c' THEN 'CASCADE'
+        WHEN 'n' THEN 'SET NULL'
+        WHEN 'd' THEN 'SET DEFAULT'
+        ELSE 'NO ACTION'
+    END as update_rule,
+    CASE con.confdeltype
+        WHEN 'a' THEN 'NO ACTION'
+        WHEN 'r' THEN 'RESTRICT'
+        WHEN 'c' THEN 'CASCADE'
+        WHEN 'n' THEN 'SET NULL'
+        WHEN 'd' THEN 'SET DEFAULT'
+        ELSE 'NO ACTION'
+    END as delete_rule
+FROM pg_constraint con
+JOIN pg_class c ON con.conrelid = c.oid
+LEFT JOIN pg_class ref_c ON con.confrelid = ref_c.oid
+WHERE con.contype = 'f'
+  AND __pgsqlite_relnamespace(c.relname) = 2200
+"#,
+            r#"DROP VIEW IF EXISTS information_schema_views"#,
+            r#"
+CREATE VIEW information_schema_views AS
+SELECT
+    'main' as table_catalog,
+    'public' as table_schema,
+    m.name as table_name,
+    __pgsqlite_view_definition(m.sql) as view_definition,
+    'NONE' as check_option,
+    'NO' as is_updatable,
+    'NO' as is_insertable_into,
+    'NO' as is_trigger_updatable,
+    'NO' as is_trigger_deletable,
+    'NO' as is_trigger_insertable_into
+FROM sqlite_master m
+WHERE m.type = 'view'
+  AND __pgsqlite_relnamespace(m.name) = 2200
+"#,
+            r#"DROP VIEW IF EXISTS information_schema_routines"#,
+            r#"CREATE VIEW information_schema_routines AS
+WITH functions (routine_name, return_type, external_language, sql_data_access) AS (
+    VALUES
+        ('length', 'integer', 'SQL', 'CONTAINS_SQL'),
+        ('lower', 'text', 'SQL', 'CONTAINS_SQL'),
+        ('upper', 'text', 'SQL', 'CONTAINS_SQL'),
+        ('substr', 'text', 'SQL', 'CONTAINS_SQL'),
+        ('replace', 'text', 'SQL', 'CONTAINS_SQL'),
+        ('trim', 'text', 'SQL', 'CONTAINS_SQL'),
+        ('ltrim', 'text', 'SQL', 'CONTAINS_SQL'),
+        ('rtrim', 'text', 'SQL', 'CONTAINS_SQL'),
+        ('abs', 'numeric', 'SQL', 'CONTAINS_SQL'),
+        ('round', 'numeric', 'SQL', 'CONTAINS_SQL'),
+        ('ceil', 'numeric', 'SQL', 'CONTAINS_SQL'),
+        ('floor', 'numeric', 'SQL', 'CONTAINS_SQL'),
+        ('sqrt', 'numeric', 'SQL', 'CONTAINS_SQL'),
+        ('power', 'numeric', 'SQL', 'CONTAINS_SQL'),
+        ('count', 'bigint', 'SQL', 'CONTAINS_SQL'),
+        ('sum', 'numeric', 'SQL', 'CONTAINS_SQL'),
+        ('avg', 'numeric', 'SQL', 'CONTAINS_SQL'),
+        ('max', 'anyelement', 'SQL', 'CONTAINS_SQL'),
+        ('min', 'anyelement', 'SQL', 'CONTAINS_SQL'),
+        ('now', 'timestamp with time zone', 'SQL', 'CONTAINS_SQL'),
+        ('current_timestamp', 'timestamp with time zone', 'SQL', 'CONTAINS_SQL'),
+        ('current_date', 'date', 'SQL', 'CONTAINS_SQL'),
+        ('current_time', 'time with time zone', 'SQL', 'CONTAINS_SQL'),
+        ('date_trunc', 'timestamp with time zone', 'SQL', 'CONTAINS_SQL'),
+        ('extract', 'double precision', 'SQL', 'CONTAINS_SQL'),
+        ('json_agg', 'json', 'SQL', 'CONTAINS_SQL'),
+        ('jsonb_agg', 'jsonb', 'SQL', 'CONTAINS_SQL'),
+        ('json_object_agg', 'json', 'SQL', 'CONTAINS_SQL'),
+        ('jsonb_object_agg', 'jsonb', 'SQL', 'CONTAINS_SQL'),
+        ('json_extract', 'json', 'SQL', 'CONTAINS_SQL'),
+        ('jsonb_extract', 'jsonb', 'SQL', 'CONTAINS_SQL'),
+        ('array_agg', 'anyarray', 'SQL', 'CONTAINS_SQL'),
+        ('unnest', 'setof anyelement', 'SQL', 'CONTAINS_SQL'),
+        ('array_length', 'integer', 'SQL', 'CONTAINS_SQL'),
+        ('uuid_generate_v4', 'uuid', 'SQL', 'CONTAINS_SQL'),
+        ('version', 'text', 'SQL', 'CONTAINS_SQL'),
+        ('current_user', 'name', 'SQL', 'CONTAINS_SQL'),
+        ('session_user', 'name', 'SQL', 'CONTAINS_SQL'),
+        ('user', 'name', 'SQL', 'CONTAINS_SQL'),
+        ('to_tsvector', 'tsvector', 'SQL', 'CONTAINS_SQL'),
+        ('to_tsquery', 'tsquery', 'SQL', 'CONTAINS_SQL'),
+        ('plainto_tsquery', 'tsquery', 'SQL', 'CONTAINS_SQL'),
+        ('ts_rank', 'real', 'SQL', 'CONTAINS_SQL')
+)
+SELECT
+    'main' as specific_catalog,
+    'pg_catalog' as specific_schema,
+    f.routine_name || '_main_pg_catalog' as specific_name,
+    'main' as routine_catalog,
+    'pg_catalog' as routine_schema,
+    f.routine_name as routine_name,
+    'FUNCTION' as routine_type,
+    '' as module_catalog,
+    '' as module_schema,
+    '' as module_name,
+    'main' as udt_catalog,
+    'pg_catalog' as udt_schema,
+    f.return_type as udt_name,
+    f.return_type as data_type,
+    '' as character_maximum_length,
+    '' as character_octet_length,
+    '' as character_set_catalog,
+    '' as character_set_schema,
+    '' as character_set_name,
+    '' as collation_catalog,
+    '' as collation_schema,
+    '' as collation_name,
+    '' as numeric_precision,
+    '' as numeric_precision_radix,
+    '' as numeric_scale,
+    '' as datetime_precision,
+    '' as interval_type,
+    '' as interval_precision,
+    'main' as type_udt_catalog,
+    'pg_catalog' as type_udt_schema,
+    f.return_type as type_udt_name,
+    '' as scope_catalog,
+    '' as scope_schema,
+    '' as scope_name,
+    '' as maximum_cardinality,
+    '1' as dtd_identifier,
+    'EXTERNAL' as routine_body,
+    '' as routine_definition,
+    f.routine_name as external_name,
+    f.external_language as external_language,
+    'SQL' as parameter_style,
+    'NO' as is_deterministic,
+    f.sql_data_access as sql_data_access,
+    'YES' as is_null_call,
+    '' as sql_path,
+    'YES' as schema_level_routine,
+    '0' as max_dynamic_result_sets,
+    'NO' as is_user_defined_cast,
+    'NO' as is_implicitly_invocable,
+    'INVOKER' as security_type,
+    '' as to_sql_specific_catalog,
+    '' as to_sql_specific_schema,
+    '' as to_sql_specific_name,
+    'NO' as as_locator,
+    '' as created,
+    '' as last_altered,
+    '' as new_savepoint_level,
+    'NO' as is_udt_dependent,
+    '' as result_cast_from_data_type,
+    '' as result_cast_as_locator,
+    '' as result_cast_char_max_length,
+    '' as result_cast_char_octet_length,
+    '' as result_cast_char_set_catalog,
+    '' as result_cast_char_set_schema,
+    '' as result_cast_char_set_name,
+    '' as result_cast_collation_catalog,
+    '' as result_cast_collation_schema,
+    '' as result_cast_collation_name,
+    '' as result_cast_numeric_precision,
+    '' as result_cast_numeric_precision_radix,
+    '' as result_cast_numeric_scale,
+    '' as result_cast_datetime_precision,
+    '' as result_cast_interval_type,
+    '' as result_cast_interval_precision,
+    '' as result_cast_type_udt_catalog,
+    '' as result_cast_type_udt_schema,
+    '' as result_cast_type_udt_name,
+    '' as result_cast_scope_catalog,
+    '' as result_cast_scope_schema,
+    '' as result_cast_scope_name,
+    '' as result_cast_maximum_cardinality,
+    '' as result_cast_dtd_identifier
+FROM functions f;"#,
+            r#"
+            UPDATE __pgsqlite_metadata
+            SET value = '37', updated_at = strftime('%s', 'now')
+            WHERE key = 'schema_version';
+            "#,
+];
+
+fn is_legacy_internal_view(name: &str, sql: &str) -> bool {
+    let normalized = sql
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    match name {
+        "information_schema_schemata" => {
+            normalized.contains("'main' as catalog_name")
+                && normalized.contains("'public' as schema_name")
+                && normalized.contains("'postgres' as schema_owner")
+        }
+        "information_schema_key_column_usage" => {
+            normalized.contains("information_schema_key_column_usage")
+                && normalized.contains("from pg_constraint con")
+                && normalized.contains("position_in_unique_constraint")
+        }
+        "information_schema_table_constraints" => {
+            normalized.contains("information_schema_table_constraints")
+                && normalized.contains("from pg_constraint con")
+                && normalized.contains("constraint_type")
+                && normalized.contains("is_deferrable")
+        }
+        "information_schema_referential_constraints" => {
+            normalized.contains("information_schema_referential_constraints")
+                && normalized.contains("from pg_constraint con")
+                && normalized.contains("unique_constraint_name")
+                && normalized.contains("update_rule")
+                && normalized.contains("delete_rule")
+        }
+        _ => false,
+    }
+}
+
+fn migrate_v37_info_schema_handler_views(conn: &Connection) -> anyhow::Result<()> {
+    const NEW_RELATIONS: [&str; 2] = ["information_schema_routines", "information_schema_views"];
+    const LEGACY_RELATIONS: [&str; 4] = [
+        "information_schema_schemata",
+        "information_schema_key_column_usage",
+        "information_schema_table_constraints",
+        "information_schema_referential_constraints",
+    ];
+    for name in NEW_RELATIONS {
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE lower(name) = lower(?1))",
+            [name],
+            |row| row.get(0),
+        )?;
+        if exists {
+            anyhow::bail!(
+                "cannot create {name}: an object with that name already exists; rename or drop it before migrating to schema version 37"
+            );
+        }
+    }
+    for name in LEGACY_RELATIONS {
+        let object: Option<(String, Option<String>)> = conn
+            .query_row(
+                "SELECT type, sql FROM sqlite_master WHERE lower(name) = lower(?1) LIMIT 1",
+                [name],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((object_type, sql)) = object {
+            let valid_view = object_type == "view"
+                && sql.as_deref().is_some_and(|sql| is_legacy_internal_view(name, sql));
+            if !valid_view {
+                anyhow::bail!(
+                    "cannot replace {name}: an object with that name already exists and is not pgsqlite's catalog view; rename or drop it before migrating to schema version 37"
+                );
+            }
+        }
+    }
+    for sql in V37_INFO_SCHEMA_VIEW_SQL {
+        conn.execute_batch(sql)
+            .map_err(|e| anyhow::anyhow!("migration v37 failed: {e}"))?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::MIGRATIONS;
+    use super::{MIGRATIONS};
+    use rusqlite::{Connection, OptionalExtension};
+
+    #[test]
+    fn migration_v37_refuses_to_overwrite_user_objects() {
+        use super::migrate_v37_info_schema_handler_views;
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE VIEW information_schema_views AS SELECT 1")
+            .unwrap();
+        let err = migrate_v37_info_schema_handler_views(&conn).unwrap_err();
+        assert!(err.to_string().contains("rename or drop"), "{err}");
+
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE VIEW information_schema_schemata AS SELECT 'user' AS x")
+            .unwrap();
+        let err = migrate_v37_info_schema_handler_views(&conn).unwrap_err();
+        assert!(err.to_string().contains("rename or drop"), "{err}");
+    }
 
     #[test]
     fn migration_versions_are_contiguous() {

@@ -135,6 +135,16 @@ pub fn register_catalog_functions(conn: &Connection) -> Result<()> {
     register_column_info_fn!("__pgsqlite_numeric_scale", numeric_scale);
 
     conn.create_scalar_function(
+        "__pgsqlite_view_definition",
+        1,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            let sql: Option<String> = ctx.get(0)?;
+            Ok(sql.map(|sql| extract_view_definition(&sql)))
+        },
+    )?;
+
+    conn.create_scalar_function(
         "__pgsqlite_relation_column_type",
         2,
         FunctionFlags::SQLITE_UTF8,
@@ -261,5 +271,135 @@ mod tests {
             .query_row("SELECT regclass('test_table')", [], |row| row.get(0))
             .unwrap();
         assert_eq!(oid, oid2);
+    }
+}
+
+pub fn extract_view_definition(sql: &str) -> String {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut saw_view = false;
+    while i < len {
+        let ch = bytes[i];
+        if ch.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if ch == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if ch == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            continue;
+        }
+        if matches!(ch, b'"' | b'\'' | b'`') {
+            let quote = ch;
+            i += 1;
+            while i < len {
+                if bytes[i] == quote {
+                    if i + 1 < len && bytes[i + 1] == quote {
+                        i += 2;
+                    } else {
+                        i += 1;
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if ch == b'[' {
+            i += 1;
+            while i < len && bytes[i] != b']' {
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == b'(' {
+            let mut depth = 1usize;
+            i += 1;
+            while i < len && depth > 0 {
+                match bytes[i] {
+                    b'(' => depth += 1,
+                    b')' => depth -= 1,
+                    b'"' | b'\'' | b'`' => {
+                        let quote = bytes[i];
+                        i += 1;
+                        while i < len {
+                            if bytes[i] == quote {
+                                if i + 1 < len && bytes[i + 1] == quote {
+                                    i += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            i += 1;
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if ch.is_ascii_alphanumeric() || ch == b'_' || ch == b'$' {
+            let start = i;
+            while i < len
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$')
+            {
+                i += 1;
+            }
+            let word = &sql[start..i];
+            if !saw_view {
+                if word.eq_ignore_ascii_case("VIEW") {
+                    saw_view = true;
+                }
+            } else if word.eq_ignore_ascii_case("AS") {
+                return sql[i..].trim_start().to_string();
+            }
+            continue;
+        }
+        i += 1;
+    }
+    sql.trim().to_string()
+}
+
+#[cfg(test)]
+mod view_definition_tests {
+    use super::extract_view_definition;
+
+    #[test]
+    fn extracts_query_with_various_as_whitespace() {
+        assert_eq!(extract_view_definition("CREATE VIEW v AS SELECT 1"), "SELECT 1");
+        assert_eq!(
+            extract_view_definition("CREATE VIEW v\nAS SELECT 1"),
+            "SELECT 1"
+        );
+        assert_eq!(
+            extract_view_definition("CREATE VIEW v\tAS SELECT 1"),
+            "SELECT 1"
+        );
+        assert_eq!(
+            extract_view_definition("CREATE VIEW v (a, b) AS\n SELECT 1"),
+            "SELECT 1"
+        );
+        assert_eq!(
+            extract_view_definition("CREATE VIEW v /* AS note */ AS SELECT 1"),
+            "SELECT 1"
+        );
+        assert_eq!(
+            extract_view_definition("CREATE VIEW v -- AS note\nAS SELECT 1"),
+            "SELECT 1"
+        );
     }
 }

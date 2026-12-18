@@ -56,9 +56,11 @@ pub const INTERNAL_INFORMATION_SCHEMA_RELATIONS: &[&str] = &[
     "information_schema_columns",
     "information_schema_key_column_usage",
     "information_schema_referential_constraints",
+    "information_schema_routines",
     "information_schema_schemata",
     "information_schema_table_constraints",
     "information_schema_tables",
+    "information_schema_views",
 ];
 
 /// Every materialized catalog relation whose name must stay hidden from

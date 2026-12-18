@@ -1,3 +1,5 @@
+mod common;
+use common::setup_test_server;
 use pgsqlite::catalog::CatalogInterceptor;
 use pgsqlite::session::db_handler::DbHandler;
 use std::sync::Arc;
@@ -177,11 +179,16 @@ async fn test_pg_roles_unknown_source_column_projects_no_columns() {
 
 #[tokio::test]
 async fn test_information_schema_schemata_alias_projection() {
-    let response = catalog_query("SELECT catalog_name AS x FROM information_schema.schemata").await;
+    // information_schema.schemata is now served from the SQLite view.
+    let server = setup_test_server().await;
+    let rows = server
+        .client
+        .query("SELECT catalog_name AS x FROM information_schema.schemata", &[])
+        .await
+        .unwrap();
 
-    assert_eq!(response.columns, vec!["x"]);
-    assert_eq!(response.rows.len(), 3);
-    for row in &response.rows {
-        assert_eq!(text_cell(row, 0), "main");
+    assert_eq!(rows.len(), 3);
+    for row in &rows {
+        assert_eq!(row.get::<_, String>(0), "main");
     }
 }

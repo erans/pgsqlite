@@ -549,9 +549,14 @@ impl DbHandler {
                 rows_affected: 0,
             });
         }
+        let rewritten_query = if query.to_ascii_lowercase().contains("information_schema") {
+            self.rewrite_information_schema_query(query)
+        } else {
+            query.to_string()
+        };
         let result = self.connection_manager.execute_with_session(session_id, |conn| {
             // Process query with fast path optimization
-            let processed_query = process_query(query, conn, &self.schema_cache)?;
+            let processed_query = process_query(&rewritten_query, conn, &self.schema_cache)?;
             debug!("Processed query: {}", processed_query);
             
             let mut stmt = conn.prepare(&processed_query)?;
@@ -985,7 +990,12 @@ impl DbHandler {
             crate::functions::register_all_functions(&conn)?;
             
             // Process query with fast path optimization
-            let processed_query = process_query(query, &conn, &self.schema_cache)?;
+            let rewritten_query = if query.to_ascii_lowercase().contains("information_schema") {
+                self.rewrite_information_schema_query(query)
+            } else {
+                query.to_string()
+            };
+            let processed_query = process_query(&rewritten_query, &conn, &self.schema_cache)?;
             
             let mut stmt = conn.prepare(&processed_query)?;
             let column_count = stmt.column_count();
@@ -1151,23 +1161,6 @@ impl DbHandler {
             });
         }
 
-        // Handle information_schema.routines queries first
-        if lower_query.contains("information_schema.routines") {
-            use crate::catalog::query_interceptor::CatalogInterceptor;
-            let parsed_query = sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::PostgreSqlDialect {}, query);
-            if let Ok(mut statements) = parsed_query
-                && let Some(sqlparser::ast::Statement::Query(query_ast)) = statements.pop()
-                    && let Some(select) = query_ast.body.as_select() {
-                        return CatalogInterceptor::handle_information_schema_routines_query(select, self).await;
-                    }
-            // Fallback to empty response if parsing fails
-            return Ok(DbResponse {
-                columns: vec!["routine_name".to_string(), "routine_type".to_string(), "data_type".to_string()],
-                rows: vec![],
-                rows_affected: 0,
-            });
-        }
-
         // Handle information_schema.triggers queries
         if lower_query.contains("information_schema.triggers") {
             use crate::catalog::query_interceptor::CatalogInterceptor;
@@ -1180,23 +1173,6 @@ impl DbHandler {
             // Fallback to empty response if parsing fails
             return Ok(DbResponse {
                 columns: vec!["trigger_catalog".to_string(), "trigger_schema".to_string(), "trigger_name".to_string()],
-                rows: vec![],
-                rows_affected: 0,
-            });
-        }
-
-        // Handle information_schema.referential_constraints queries
-        if lower_query.contains("information_schema.referential_constraints") {
-            use crate::catalog::query_interceptor::CatalogInterceptor;
-            let parsed_query = sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::PostgreSqlDialect {}, query);
-            if let Ok(mut statements) = parsed_query
-                && let Some(sqlparser::ast::Statement::Query(query_ast)) = statements.pop()
-                    && let Some(select) = query_ast.body.as_select() {
-                        return CatalogInterceptor::handle_information_schema_referential_constraints_query_with_session(select, self, session_id).await;
-                    }
-            // Fallback to empty response if parsing fails
-            return Ok(DbResponse {
-                columns: vec!["constraint_name".to_string(), "constraint_catalog".to_string()],
                 rows: vec![],
                 rows_affected: 0,
             });
@@ -1219,23 +1195,6 @@ impl DbHandler {
             });
         }
 
-        // Handle information_schema.views queries
-        if lower_query.contains("information_schema.views") {
-            use crate::catalog::query_interceptor::CatalogInterceptor;
-            let parsed_query = sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::PostgreSqlDialect {}, query);
-            if let Ok(mut statements) = parsed_query
-                && let Some(sqlparser::ast::Statement::Query(query_ast)) = statements.pop()
-                    && let Some(select) = query_ast.body.as_select() {
-                        return CatalogInterceptor::handle_information_schema_views_query_with_session(select, self, session_id).await;
-                    }
-            // Fallback to empty response if parsing fails
-            return Ok(DbResponse {
-                columns: vec!["table_name".to_string(), "view_definition".to_string()],
-                rows: vec![],
-                rows_affected: 0,
-            });
-        }
-
         if (lower_query.contains("pg_catalog") ||
            lower_query.contains("pg_type") || lower_query.contains("pg_class") ||
            lower_query.contains("pg_attribute") || lower_query.contains("pg_enum") ||
@@ -1245,54 +1204,6 @@ impl DbHandler {
             // For catalog queries, we need to use the catalog interceptor
             // This requires an Arc<DbHandler>, but we can't create a cyclic Arc here
             // Instead, let's handle specific queries directly for now
-            if lower_query.contains("information_schema.key_column_usage") {
-                use crate::catalog::query_interceptor::CatalogInterceptor;
-                let parsed_query = sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::PostgreSqlDialect {}, query);
-                if let Ok(mut statements) = parsed_query
-                    && let Some(sqlparser::ast::Statement::Query(query_ast)) = statements.pop()
-                        && let Some(select) = query_ast.body.as_select() {
-                            return CatalogInterceptor::handle_information_schema_key_column_usage_query(select, self, session_id).await;
-                        }
-                // Fallback to empty response if parsing fails
-                return Ok(DbResponse {
-                    columns: vec!["constraint_name".to_string(), "table_name".to_string(), "column_name".to_string()],
-                    rows: vec![],
-                    rows_affected: 0,
-                });
-            }
-
-            if lower_query.contains("information_schema.table_constraints") {
-                use crate::catalog::query_interceptor::CatalogInterceptor;
-                let parsed_query = sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::PostgreSqlDialect {}, query);
-                if let Ok(mut statements) = parsed_query
-                    && let Some(sqlparser::ast::Statement::Query(query_ast)) = statements.pop()
-                        && let Some(select) = query_ast.body.as_select() {
-                            return CatalogInterceptor::handle_information_schema_table_constraints_query(select, self, session_id).await;
-                        }
-                // Fallback to empty response if parsing fails
-                return Ok(DbResponse {
-                    columns: vec!["constraint_name".to_string(), "table_name".to_string(), "constraint_type".to_string()],
-                    rows: vec![],
-                    rows_affected: 0,
-                });
-            }
-
-            if lower_query.contains("information_schema.routines") {
-                use crate::catalog::query_interceptor::CatalogInterceptor;
-                let parsed_query = sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::PostgreSqlDialect {}, query);
-                if let Ok(mut statements) = parsed_query
-                    && let Some(sqlparser::ast::Statement::Query(query_ast)) = statements.pop()
-                        && let Some(select) = query_ast.body.as_select() {
-                            return CatalogInterceptor::handle_information_schema_routines_query(select, self).await;
-                        }
-                // Fallback to empty response if parsing fails
-                return Ok(DbResponse {
-                    columns: vec!["routine_name".to_string(), "routine_type".to_string(), "data_type".to_string()],
-                    rows: vec![],
-                    rows_affected: 0,
-                });
-            }
-
             // Handle SQLAlchemy table existence check with a simpler query
             if lower_query.contains("pg_class.relname") && 
                lower_query.contains("pg_namespace") && 
@@ -1306,12 +1217,17 @@ impl DbHandler {
             // which will strip the schema prefix and allow them to query the views
         }
         
+        let rewritten_query = if lower_query.contains("information_schema") {
+            self.rewrite_information_schema_query(query)
+        } else {
+            query.to_string()
+        };
         // Use cached connection if available, otherwise fall back to lookup
         match cached_conn {
             Some(conn) => {
                 self.connection_manager.execute_with_cached_connection(conn, |conn| {
                     // Process query with fast path optimization
-                    let processed_query = process_query(query, conn, &self.schema_cache)?;
+                    let processed_query = process_query(&rewritten_query, conn, &self.schema_cache)?;
                     
                     let mut stmt = conn.prepare(&processed_query)?;
                     let column_count = stmt.column_count();
@@ -1583,23 +1499,6 @@ impl DbHandler {
             });
         }
 
-        // Handle information_schema.routines queries first
-        if lower_query.contains("information_schema.routines") {
-            use crate::catalog::query_interceptor::CatalogInterceptor;
-            let parsed_query = sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::PostgreSqlDialect {}, query);
-            if let Ok(mut statements) = parsed_query
-                && let Some(sqlparser::ast::Statement::Query(query_ast)) = statements.pop()
-                    && let Some(select) = query_ast.body.as_select() {
-                        return CatalogInterceptor::handle_information_schema_routines_query(select, self).await;
-                    }
-            // Fallback to empty response if parsing fails
-            return Ok(DbResponse {
-                columns: vec!["routine_name".to_string(), "routine_type".to_string(), "data_type".to_string()],
-                rows: vec![],
-                rows_affected: 0,
-            });
-        }
-
         // Handle information_schema.triggers queries
         if lower_query.contains("information_schema.triggers") {
             use crate::catalog::query_interceptor::CatalogInterceptor;
@@ -1617,23 +1516,6 @@ impl DbHandler {
             });
         }
 
-        // Handle information_schema.referential_constraints queries
-        if lower_query.contains("information_schema.referential_constraints") {
-            use crate::catalog::query_interceptor::CatalogInterceptor;
-            let parsed_query = sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::PostgreSqlDialect {}, query);
-            if let Ok(mut statements) = parsed_query
-                && let Some(sqlparser::ast::Statement::Query(query_ast)) = statements.pop()
-                    && let Some(select) = query_ast.body.as_select() {
-                        return CatalogInterceptor::handle_information_schema_referential_constraints_query_with_session(select, self, session_id).await;
-                    }
-            // Fallback to empty response if parsing fails
-            return Ok(DbResponse {
-                columns: vec!["constraint_name".to_string(), "constraint_catalog".to_string()],
-                rows: vec![],
-                rows_affected: 0,
-            });
-        }
-
         // Handle information_schema.check_constraints queries
         if lower_query.contains("information_schema.check_constraints") {
             use crate::catalog::query_interceptor::CatalogInterceptor;
@@ -1646,23 +1528,6 @@ impl DbHandler {
             // Fallback to empty response if parsing fails
             return Ok(DbResponse {
                 columns: vec!["constraint_catalog".to_string(), "constraint_schema".to_string(), "constraint_name".to_string(), "check_clause".to_string()],
-                rows: vec![],
-                rows_affected: 0,
-            });
-        }
-
-        // Handle information_schema.views queries
-        if lower_query.contains("information_schema.views") {
-            use crate::catalog::query_interceptor::CatalogInterceptor;
-            let parsed_query = sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::PostgreSqlDialect {}, query);
-            if let Ok(mut statements) = parsed_query
-                && let Some(sqlparser::ast::Statement::Query(query_ast)) = statements.pop()
-                    && let Some(select) = query_ast.body.as_select() {
-                        return CatalogInterceptor::handle_information_schema_views_query_with_session(select, self, session_id).await;
-                    }
-            // Fallback to empty response if parsing fails
-            return Ok(DbResponse {
-                columns: vec!["table_name".to_string(), "view_definition".to_string()],
                 rows: vec![],
                 rows_affected: 0,
             });
@@ -1700,54 +1565,6 @@ impl DbHandler {
             // For catalog queries, we need to use the catalog interceptor
             // This requires an Arc<DbHandler>, but we can't create a cyclic Arc here
             // Instead, let's handle specific queries directly for now
-            if lower_query.contains("information_schema.key_column_usage") {
-                use crate::catalog::query_interceptor::CatalogInterceptor;
-                let parsed_query = sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::PostgreSqlDialect {}, query);
-                if let Ok(mut statements) = parsed_query
-                    && let Some(sqlparser::ast::Statement::Query(query_ast)) = statements.pop()
-                        && let Some(select) = query_ast.body.as_select() {
-                            return CatalogInterceptor::handle_information_schema_key_column_usage_query(select, self, session_id).await;
-                        }
-                // Fallback to empty response if parsing fails
-                return Ok(DbResponse {
-                    columns: vec!["constraint_name".to_string(), "table_name".to_string(), "column_name".to_string()],
-                    rows: vec![],
-                    rows_affected: 0,
-                });
-            }
-
-            if lower_query.contains("information_schema.table_constraints") {
-                use crate::catalog::query_interceptor::CatalogInterceptor;
-                let parsed_query = sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::PostgreSqlDialect {}, query);
-                if let Ok(mut statements) = parsed_query
-                    && let Some(sqlparser::ast::Statement::Query(query_ast)) = statements.pop()
-                        && let Some(select) = query_ast.body.as_select() {
-                            return CatalogInterceptor::handle_information_schema_table_constraints_query(select, self, session_id).await;
-                        }
-                // Fallback to empty response if parsing fails
-                return Ok(DbResponse {
-                    columns: vec!["constraint_name".to_string(), "table_name".to_string(), "constraint_type".to_string()],
-                    rows: vec![],
-                    rows_affected: 0,
-                });
-            }
-
-            if lower_query.contains("information_schema.routines") {
-                use crate::catalog::query_interceptor::CatalogInterceptor;
-                let parsed_query = sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::PostgreSqlDialect {}, query);
-                if let Ok(mut statements) = parsed_query
-                    && let Some(sqlparser::ast::Statement::Query(query_ast)) = statements.pop()
-                        && let Some(select) = query_ast.body.as_select() {
-                            return CatalogInterceptor::handle_information_schema_routines_query(select, self).await;
-                        }
-                // Fallback to empty response if parsing fails
-                return Ok(DbResponse {
-                    columns: vec!["routine_name".to_string(), "routine_type".to_string(), "data_type".to_string()],
-                    rows: vec![],
-                    rows_affected: 0,
-                });
-            }
-
             // Handle SQLAlchemy table existence check with a simpler query
             if lower_query.contains("pg_class.relname") && 
                lower_query.contains("pg_namespace") && 
