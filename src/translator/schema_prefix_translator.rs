@@ -203,7 +203,9 @@ impl SchemaPrefixTranslator {
         "schemata",
         "key_column_usage",
         "table_constraints",
-        "referential_constraints"
+        "referential_constraints",
+        "routines",
+        "views"
     ];
 
     pub(crate) fn rewrite_information_schema_views(query: &str) -> String {
@@ -464,12 +466,19 @@ mod v23_ischema_rewrite_tests {
     }
 
     #[test]
-    fn v23_routines_not_rewritten() {
-        // routines has no SQLite view (handler only) -> stays on handler path.
+    fn v23_routines_rewritten_to_underscore_view() {
         let translated = SchemaPrefixTranslator::translate_query(
             "SELECT count(*) FROM information_schema.routines",
         );
-        assert_eq!(translated, "SELECT count(*) FROM information_schema.routines");
+        assert_eq!(translated, "SELECT count(*) FROM information_schema_routines");
+    }
+
+    #[test]
+    fn v23_views_rewritten_to_underscore_view() {
+        let translated = SchemaPrefixTranslator::translate_query(
+            "SELECT count(*) FROM information_schema.views",
+        );
+        assert_eq!(translated, "SELECT count(*) FROM information_schema_views");
     }
 }
 
