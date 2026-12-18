@@ -266,7 +266,7 @@ fn jsonb_build_object_impl(ctx: &rusqlite::functions::Context<'_>) -> Result<Str
     Ok(out)
 }
 
-fn parse_pg_text_list_entries(inner: &str) -> Vec<(String, bool)> {
+pub(crate) fn parse_pg_text_list_entries(inner: &str) -> Vec<(String, bool)> {
     let mut values = Vec::new();
     let mut current = String::new();
     let mut chars = inner.chars().peekable();
@@ -286,6 +286,9 @@ fn parse_pg_text_list_entries(inner: &str) -> Vec<(String, bool)> {
         } else {
             match c {
                 '"' => {
+                    if current.trim().is_empty() {
+                        current.clear();
+                    }
                     quoted = true;
                     saw_quote = true;
                 }
@@ -306,6 +309,7 @@ fn parse_pg_text_list_entries(inner: &str) -> Vec<(String, bool)> {
                         current.push(next);
                     }
                 }
+                c if saw_quote && c.is_whitespace() => {}
                 _ => current.push(c),
             }
         }
@@ -328,6 +332,65 @@ fn parse_pg_text_list(inner: &str) -> Vec<String> {
         .into_iter()
         .map(|(value, _)| value)
         .collect()
+}
+
+pub(crate) fn parse_json_or_pg_array_typed(
+    text: &str,
+    template: Option<&JsonValue>,
+) -> Option<JsonValue> {
+    if let Ok(value) = serde_json::from_str::<JsonValue>(text) {
+        return Some(value);
+    }
+    let trimmed = text.trim();
+    let inner = trimmed.strip_prefix('{')?.strip_suffix('}')?;
+    if inner.trim().is_empty() {
+        return Some(JsonValue::Array(Vec::new()));
+    }
+    let template_element = template.and_then(|value| match value {
+        JsonValue::Array(values) => values.first(),
+        _ => None,
+    });
+    let values = parse_pg_text_list_entries(inner)
+        .into_iter()
+        .map(|(value, quoted)| {
+            if quoted {
+                return JsonValue::String(value);
+            }
+            let trimmed = value.trim();
+            match template_element {
+                Some(JsonValue::String(_)) => JsonValue::String(value),
+                Some(JsonValue::Number(_)) => serde_json::from_str::<JsonValue>(trimmed)
+                    .ok()
+                    .filter(JsonValue::is_number)
+                    .unwrap_or(JsonValue::String(value)),
+                Some(JsonValue::Bool(_)) => {
+                    if trimmed.eq_ignore_ascii_case("true") {
+                        JsonValue::Bool(true)
+                    } else if trimmed.eq_ignore_ascii_case("false") {
+                        JsonValue::Bool(false)
+                    } else {
+                        JsonValue::String(value)
+                    }
+                }
+                _ => {
+                    if trimmed.eq_ignore_ascii_case("NULL") {
+                        JsonValue::Null
+                    } else if trimmed.eq_ignore_ascii_case("true") {
+                        JsonValue::Bool(true)
+                    } else if trimmed.eq_ignore_ascii_case("false") {
+                        JsonValue::Bool(false)
+                    } else if let Ok(number) = serde_json::from_str::<JsonValue>(trimmed)
+                        && number.is_number()
+                    {
+                        number
+                    } else {
+                        JsonValue::String(value)
+                    }
+                }
+            }
+        })
+        .collect();
+    Some(JsonValue::Array(values))
 }
 
 fn parse_json_or_pg_array(text: &str) -> Option<JsonValue> {
@@ -1127,7 +1190,13 @@ pub fn register_json_functions(conn: &Connection) -> Result<()> {
                 ValueRef::Blob(_) => return Ok(None),
             };
             
-            let path_str: String = ctx.get(1)?;
+            let path_str: String = match ctx.get_raw(1) {
+                ValueRef::Null => return Ok(None),
+                ValueRef::Text(s) => String::from_utf8_lossy(s).into_owned(),
+                ValueRef::Integer(i) => i.to_string(),
+                ValueRef::Real(r) => r.to_string(),
+                ValueRef::Blob(_) => return Ok(None),
+            };
             
             match serde_json::from_str::<JsonValue>(&json_str) {
                 Ok(json) => {
@@ -1164,7 +1233,13 @@ pub fn register_json_functions(conn: &Connection) -> Result<()> {
                 ValueRef::Blob(_) => return Ok(None),
             };
             
-            let path_str: String = ctx.get(1)?;
+            let path_str: String = match ctx.get_raw(1) {
+                ValueRef::Null => return Ok(None),
+                ValueRef::Text(s) => String::from_utf8_lossy(s).into_owned(),
+                ValueRef::Integer(i) => i.to_string(),
+                ValueRef::Real(r) => r.to_string(),
+                ValueRef::Blob(_) => return Ok(None),
+            };
             
             match serde_json::from_str::<JsonValue>(&json_str) {
                 Ok(json) => {

@@ -89,6 +89,23 @@ async fn jsonb_containment_operators_work_for_objects_and_arrays() {
         .simple_query("INSERT INTO array_data VALUES ('{\"NULL\"}')")
         .await
         .unwrap();
+    client
+        .simple_query("CREATE TABLE typed_array_data (tags TEXT[])")
+        .await
+        .unwrap();
+    client
+        .simple_query("INSERT INTO typed_array_data VALUES ('[\"true\"]')")
+        .await
+        .unwrap();
+    assert_eq!(
+        raw_scalar(
+            client,
+            "SELECT CASE WHEN (tags @> '{true}') THEN 't' ELSE 'f' END \
+             FROM typed_array_data",
+        )
+        .await,
+        "t"
+    );
     assert_eq!(
         raw_scalar(
             client,
@@ -260,6 +277,16 @@ async fn jsonb_path_operators_work_on_literals() {
     )
     .await;
     assert_eq!(null_path, "t");
+    let null_path_arg = raw_scalar(
+        client,
+        "SELECT CASE WHEN ('{\"a\":1}'::jsonb #>> CAST(NULL AS TEXT[])) IS NULL THEN 't' ELSE 'f' END",
+    )
+    .await;
+    assert_eq!(null_path_arg, "t");
+    assert_eq!(
+        raw_scalar(client, "SELECT '{\"a\":1}'::jsonb #> '{ \"a\" }'").await,
+        "1"
+    );
 
     let param_stmt = client
         .prepare_typed(
@@ -319,6 +346,17 @@ async fn jsonb_path_operators_work_on_literals() {
     let wildcard_row = client.query(&wildcard_stmt, &[&"a"]).await.unwrap();
     let wildcard_value: serde_json::Value = wildcard_row[0].get(2);
     assert_eq!(wildcard_value, serde_json::json!({"b": 1}));
+
+    let cte_stmt = client
+        .prepare_typed(
+            "SELECT *, data -> $1 FROM (SELECT data FROM jsonb_wildcard) c",
+            &[tokio_postgres::types::Type::TEXT],
+        )
+        .await
+        .unwrap();
+    let cte_row = client.query(&cte_stmt, &[&"a"]).await.unwrap();
+    let cte_value: serde_json::Value = cte_row[0].get(1);
+    assert_eq!(cte_value, serde_json::json!({"b": 1}));
 }
 
 #[tokio::test]

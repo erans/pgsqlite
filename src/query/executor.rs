@@ -852,7 +852,16 @@ impl QueryExecutor {
         if translation_flags.contains(crate::translator::TranslationFlags::JSON) {
             use crate::translator::JsonTranslator;
             debug!("Query needs JSON operator translation: {}", translated_query);
-            match JsonTranslator::translate_json_operators(&translated_query) {
+            match db
+                .with_session_connection(&session.id, |conn| {
+                    JsonTranslator::translate_json_operators_with_connection(
+                        &translated_query,
+                        Some(conn),
+                    )
+                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
+                })
+                .await
+            {
                 Ok(translated) => {
                     debug!("Query after JSON operator translation: {}", translated);
                     translated_query = translated;

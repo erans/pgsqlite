@@ -60,6 +60,13 @@ impl JsonTranslator {
     
     /// Translate JSON operators in SQL to SQLite-compatible functions
     pub fn translate_json_operators(sql: &str) -> Result<String, PgSqliteError> {
+        Self::translate_json_operators_with_connection(sql, None)
+    }
+
+    pub fn translate_json_operators_with_connection(
+        sql: &str,
+        connection: Option<&rusqlite::Connection>,
+    ) -> Result<String, PgSqliteError> {
         if !Self::contains_json_operators(sql) {
             return Ok(sql.to_string());
         }
@@ -71,7 +78,12 @@ impl JsonTranslator {
         };
         let mut changed = false;
         for statement in &mut statements {
-            let mut rewriter = JsonOperatorRewriter { changed: false };
+            let mut rewriter = JsonOperatorRewriter {
+                changed: false,
+                connection,
+                context: crate::rewriter::QueryContext::default(),
+                context_stack: Vec::new(),
+            };
             let _ = statement.visit(&mut rewriter);
             changed |= rewriter.changed;
         }
@@ -104,12 +116,52 @@ impl JsonTranslator {
     }
 }
 
-struct JsonOperatorRewriter {
+struct JsonOperatorRewriter<'a> {
     changed: bool,
+    connection: Option<&'a rusqlite::Connection>,
+    context: crate::rewriter::QueryContext,
+    context_stack: Vec<crate::rewriter::QueryContext>,
 }
 
-impl sqlparser::ast::VisitorMut for JsonOperatorRewriter {
+impl JsonOperatorRewriter<'_> {
+    fn operand_is_array(&self, expr: &sqlparser::ast::Expr) -> bool {
+        if is_array_expr(expr) {
+            return true;
+        }
+        let Some(connection) = self.connection else {
+            return false;
+        };
+        let mut resolver = crate::rewriter::ExpressionTypeResolver::new(connection);
+        resolver
+            .resolve_expr_type(expr, &self.context)
+            .is_array()
+    }
+}
+
+impl sqlparser::ast::VisitorMut for JsonOperatorRewriter<'_> {
     type Break = ();
+
+    fn pre_visit_query(
+        &mut self,
+        query: &mut sqlparser::ast::Query,
+    ) -> std::ops::ControlFlow<()> {
+        self.context_stack.push(std::mem::take(&mut self.context));
+        self.context = if let Some(connection) = self.connection {
+            let mut resolver = crate::rewriter::ExpressionTypeResolver::new(connection);
+            resolver.build_context(query)
+        } else {
+            crate::rewriter::QueryContext::default()
+        };
+        std::ops::ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(
+        &mut self,
+        _query: &mut sqlparser::ast::Query,
+    ) -> std::ops::ControlFlow<()> {
+        self.context = self.context_stack.pop().unwrap_or_default();
+        std::ops::ControlFlow::Continue(())
+    }
 
     fn post_visit_expr(&mut self, expr: &mut sqlparser::ast::Expr) -> std::ops::ControlFlow<()> {
         use sqlparser::ast::{BinaryOperator, Expr};
@@ -120,14 +172,14 @@ impl sqlparser::ast::VisitorMut for JsonOperatorRewriter {
 
         let transformed = match op {
             BinaryOperator::AtArrow => {
-                if is_array_expr(left) || is_array_expr(right) {
+                if self.operand_is_array(left) || self.operand_is_array(right) {
                     None
                 } else {
                     Some(make_function("jsonb_contains", vec![(**left).clone(), (**right).clone()]))
                 }
             }
             BinaryOperator::ArrowAt => {
-                if is_array_expr(left) || is_array_expr(right) {
+                if self.operand_is_array(left) || self.operand_is_array(right) {
                     None
                 } else {
                     Some(make_function("jsonb_contained", vec![(**left).clone(), (**right).clone()]))
@@ -238,6 +290,9 @@ fn normalize_braced_list(inner: &str) -> String {
         } else {
             match c {
                 '"' => {
+                    if current.trim().is_empty() {
+                        current.clear();
+                    }
                     quoted = true;
                     token_quoted = true;
                 }
@@ -259,6 +314,7 @@ fn normalize_braced_list(inner: &str) -> String {
                         current.push(next);
                     }
                 }
+                c if token_quoted && c.is_whitespace() => {}
                 _ => current.push(c),
             }
         }

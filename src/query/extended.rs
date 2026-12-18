@@ -508,8 +508,15 @@ impl ExtendedQueryHandler {
         // containment isn't hijacked by array_contained.
         #[cfg(not(feature = "unified_processor"))]
         if crate::translator::JsonTranslator::contains_json_operations(&translated_for_analysis)
-            && let Ok(translated) =
-                crate::translator::JsonTranslator::translate_json_operators(&translated_for_analysis)
+            && let Ok(translated) = db
+                .with_session_connection(&session.id, |conn| {
+                    crate::translator::JsonTranslator::translate_json_operators_with_connection(
+                        &translated_for_analysis,
+                        Some(conn),
+                    )
+                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
+                })
+                .await
         {
             translated_for_analysis = translated;
         }
@@ -1978,7 +1985,13 @@ impl ExtendedQueryHandler {
         // Apply JSON operator translation if needed
         if JsonTranslator::contains_json_operations(&final_query) {
             debug!("Query needs JSON operator translation: {}", final_query);
-            match JsonTranslator::translate_json_operators(&final_query) {
+            match db
+                .with_session_connection(&session.id, |conn| {
+                    JsonTranslator::translate_json_operators_with_connection(&final_query, Some(conn))
+                        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
+                })
+                .await
+            {
                 Ok(translated) => {
                     debug!("Query after JSON operator translation: {}", translated);
                     final_query = translated;
@@ -7653,6 +7666,7 @@ async fn infer_json_operator_result_oid(
     async fn wildcard_count(
         select: &sqlparser::ast::Select,
         qualifier: Option<&str>,
+        context: &crate::rewriter::QueryContext,
         db: &Arc<DbHandler>,
         session_id: &uuid::Uuid,
     ) -> Option<usize> {
@@ -7661,30 +7675,56 @@ async fn infer_json_operator_result_oid(
             let mut factors = vec![&table.relation];
             factors.extend(table.joins.iter().map(|join| &join.relation));
             for factor in factors {
-                let TableFactor::Table { name, alias, .. } = factor else {
-                    return None;
-                };
-                let table_name = name.0.last()?.as_ident()?.value.to_ascii_lowercase();
-                if let Some(qualifier) = qualifier {
-                    let alias_name = alias
-                        .as_ref()
-                        .map(|alias| alias.name.value.to_ascii_lowercase())
-                        .unwrap_or_else(|| table_name.clone());
-                    if alias_name != qualifier.to_ascii_lowercase() {
-                        continue;
+                match factor {
+                    TableFactor::Derived { alias, .. } => {
+                        let alias = alias.as_ref()?;
+                        let alias_name = alias.name.value.to_ascii_lowercase();
+                        if let Some(qualifier) = qualifier
+                            && alias_name != qualifier.to_ascii_lowercase()
+                        {
+                            continue;
+                        }
+                        count += context
+                            .derived_table_columns
+                            .get(&alias_name)
+                            .or_else(|| context.derived_table_columns.get(&alias.name.value))?
+                            .len();
                     }
+                    TableFactor::Table { name, alias, .. } => {
+                        let table_name = name.0.last()?.as_ident()?.value.to_ascii_lowercase();
+                        let alias_name = alias
+                            .as_ref()
+                            .map(|alias| alias.name.value.to_ascii_lowercase())
+                            .unwrap_or_else(|| table_name.clone());
+                        if let Some(qualifier) = qualifier
+                            && alias_name != qualifier.to_ascii_lowercase()
+                        {
+                            continue;
+                        }
+                        if let Some(columns) = context
+                            .cte_columns
+                            .get(&table_name)
+                            .or_else(|| context.cte_columns.get(&alias_name))
+                            .or_else(|| context.derived_table_columns.get(&alias_name))
+                            .or_else(|| context.derived_table_columns.get(&table_name))
+                        {
+                            count += columns.len();
+                            continue;
+                        }
+                        let column_count = db
+                            .with_session_connection(session_id, |conn| {
+                                conn.query_row(
+                                    "SELECT COUNT(*) FROM pragma_table_info(?1)",
+                                    [&table_name],
+                                    |row| row.get::<_, i64>(0),
+                                )
+                            })
+                            .await
+                            .ok()?;
+                        count += column_count as usize;
+                    }
+                    _ => return None,
                 }
-                let column_count = db
-                    .with_session_connection(session_id, |conn| {
-                        conn.query_row(
-                            "SELECT COUNT(*) FROM pragma_table_info(?1)",
-                            [&table_name],
-                            |row| row.get::<_, i64>(0),
-                        )
-                    })
-                    .await
-                    .ok()?;
-                count += column_count as usize;
             }
         }
         Some(count)
@@ -7708,6 +7748,14 @@ async fn infer_json_operator_result_oid(
     let SetExpr::Select(select) = &*parsed_query.body else {
         return None;
     };
+    let parsed_for_context = parsed_query.clone();
+    let query_context = db
+        .with_session_connection(session_id, |conn| {
+            let mut resolver = crate::rewriter::ExpressionTypeResolver::new(conn);
+            Ok(resolver.build_context(&parsed_for_context))
+        })
+        .await
+        .ok()?;
     let mut output_index = 0usize;
     let mut target_expr: Option<&Expr> = None;
     for item in &select.projection {
@@ -7720,7 +7768,7 @@ async fn infer_json_operator_result_oid(
                 output_index += 1;
             }
             SelectItem::Wildcard(_) => {
-                let count = wildcard_count(select, None, db, session_id).await?;
+                let count = wildcard_count(select, None, &query_context, db, session_id).await?;
                 if column_index < output_index + count {
                     return None;
                 }
@@ -7733,7 +7781,7 @@ async fn infer_json_operator_result_oid(
                     }
                     _ => None,
                 };
-                let count = wildcard_count(select, qualifier.as_deref(), db, session_id).await?;
+                let count = wildcard_count(select, qualifier.as_deref(), &query_context, db, session_id).await?;
                 if column_index < output_index + count {
                     return None;
                 }

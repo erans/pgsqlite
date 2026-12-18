@@ -365,6 +365,28 @@ fn register_array_replace(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn parse_two_json_arrays(first: &str, second: &str) -> Option<(JsonValue, JsonValue)> {
+    let first_json = serde_json::from_str::<JsonValue>(first).ok();
+    let second_json = serde_json::from_str::<JsonValue>(second).ok();
+    match (first_json, second_json) {
+        (Some(first), Some(second)) => Some((first, second)),
+        (Some(first), None) => {
+            let second =
+                crate::functions::json_functions::parse_json_or_pg_array_typed(second, Some(&first))?;
+            Some((first, second))
+        }
+        (None, Some(second)) => {
+            let first =
+                crate::functions::json_functions::parse_json_or_pg_array_typed(first, Some(&second))?;
+            Some((first, second))
+        }
+        (None, None) => Some((
+            crate::functions::json_functions::parse_json_or_pg_array_typed(first, None)?,
+            crate::functions::json_functions::parse_json_or_pg_array_typed(second, None)?,
+        )),
+    }
+}
+
 /// array_contains(array1, array2) - Check if array1 contains all elements of array2
 fn register_array_contains(conn: &Connection) -> Result<()> {
     conn.create_scalar_function(
@@ -375,11 +397,8 @@ fn register_array_contains(conn: &Connection) -> Result<()> {
             let array1_json: String = ctx.get(0)?;
             let array2_json: String = ctx.get(1)?;
             
-            match (
-                serde_json::from_str::<JsonValue>(&array1_json),
-                serde_json::from_str::<JsonValue>(&array2_json),
-            ) {
-                (Ok(JsonValue::Array(arr1)), Ok(JsonValue::Array(arr2))) => {
+            match parse_two_json_arrays(&array1_json, &array2_json) {
+                Some((JsonValue::Array(arr1), JsonValue::Array(arr2))) => {
                     // Check if all elements of arr2 are in arr1
                     let contains_all = arr2.iter().all(|elem| arr1.contains(elem));
                     Ok(contains_all)
@@ -402,11 +421,8 @@ fn register_array_contained(conn: &Connection) -> Result<()> {
             let array1_json: String = ctx.get(0)?;
             let array2_json: String = ctx.get(1)?;
             
-            match (
-                serde_json::from_str::<JsonValue>(&array1_json),
-                serde_json::from_str::<JsonValue>(&array2_json),
-            ) {
-                (Ok(JsonValue::Array(arr1)), Ok(JsonValue::Array(arr2))) => {
+            match parse_two_json_arrays(&array1_json, &array2_json) {
+                Some((JsonValue::Array(arr1), JsonValue::Array(arr2))) => {
                     // Check if all elements of arr1 are in arr2
                     let contained_all = arr1.iter().all(|elem| arr2.contains(elem));
                     Ok(contained_all)
