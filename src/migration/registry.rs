@@ -4551,12 +4551,7 @@ SELECT
     'main' as table_catalog,
     'public' as table_schema,
     m.name as table_name,
-    ltrim(
-        CASE WHEN instr(upper(m.sql), ' AS') > 0
-             THEN substr(m.sql, instr(upper(m.sql), ' AS') + 3)
-             ELSE trim(m.sql)
-        END
-    ) as view_definition,
+    __pgsqlite_view_definition(m.sql) as view_definition,
     'NONE' as check_option,
     'NO' as is_updatable,
     'NO' as is_insertable_into,

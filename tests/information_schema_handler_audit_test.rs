@@ -283,4 +283,26 @@ async fn routines_and_views_honor_order_by_aggregates_and_predicates() {
         .await
         .expect("SELECT * from views must describe cleanly");
     assert_eq!(view_star[0].len(), 10);
+
+    for query in [
+        "SELECT routine_name FROM information_schema.routines LIMIT 0",
+        "SELECT table_name FROM information_schema.views LIMIT 0",
+        "SELECT constraint_name FROM information_schema.referential_constraints LIMIT 0",
+    ] {
+        let rows = client
+            .query(query, &[])
+            .await
+            .expect("LIMIT 0 catalog query must not fail");
+        assert!(rows.is_empty());
+    }
+
+    let prepared = client
+        .query(
+            "SELECT routine_name FROM information_schema.routines \
+             WHERE routine_name = $1 LIMIT 0",
+            &[&"length"],
+        )
+        .await
+        .expect("prepared LIMIT 0 catalog probe must not fail");
+    assert!(prepared.is_empty());
 }

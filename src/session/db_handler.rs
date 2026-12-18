@@ -549,9 +549,14 @@ impl DbHandler {
                 rows_affected: 0,
             });
         }
+        let rewritten_query = if query.to_ascii_lowercase().contains("information_schema") {
+            self.rewrite_information_schema_query(query)
+        } else {
+            query.to_string()
+        };
         let result = self.connection_manager.execute_with_session(session_id, |conn| {
             // Process query with fast path optimization
-            let processed_query = process_query(query, conn, &self.schema_cache)?;
+            let processed_query = process_query(&rewritten_query, conn, &self.schema_cache)?;
             debug!("Processed query: {}", processed_query);
             
             let mut stmt = conn.prepare(&processed_query)?;
@@ -985,7 +990,12 @@ impl DbHandler {
             crate::functions::register_all_functions(&conn)?;
             
             // Process query with fast path optimization
-            let processed_query = process_query(query, &conn, &self.schema_cache)?;
+            let rewritten_query = if query.to_ascii_lowercase().contains("information_schema") {
+                self.rewrite_information_schema_query(query)
+            } else {
+                query.to_string()
+            };
+            let processed_query = process_query(&rewritten_query, &conn, &self.schema_cache)?;
             
             let mut stmt = conn.prepare(&processed_query)?;
             let column_count = stmt.column_count();
@@ -1207,12 +1217,17 @@ impl DbHandler {
             // which will strip the schema prefix and allow them to query the views
         }
         
+        let rewritten_query = if lower_query.contains("information_schema") {
+            self.rewrite_information_schema_query(query)
+        } else {
+            query.to_string()
+        };
         // Use cached connection if available, otherwise fall back to lookup
         match cached_conn {
             Some(conn) => {
                 self.connection_manager.execute_with_cached_connection(conn, |conn| {
                     // Process query with fast path optimization
-                    let processed_query = process_query(query, conn, &self.schema_cache)?;
+                    let processed_query = process_query(&rewritten_query, conn, &self.schema_cache)?;
                     
                     let mut stmt = conn.prepare(&processed_query)?;
                     let column_count = stmt.column_count();
