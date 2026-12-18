@@ -205,8 +205,8 @@ fn format_temporal_text(text: &str, kind: &str) -> String {
 
 fn format_interval_microseconds(micros: i64) -> String {
     let sign = if micros < 0 { "-" } else { "" };
-    let abs = micros.abs();
-    let micros_per_day = 86_400_000_000i64;
+    let abs = micros.unsigned_abs();
+    let micros_per_day = 86_400_000_000u64;
     let days = abs / micros_per_day;
     let rem = abs % micros_per_day;
     let hours = rem / 3_600_000_000;
@@ -1928,6 +1928,12 @@ mod tests {
         assert!(!not_contains);
     }
     
+    #[test]
+    fn test_interval_format_handles_i64_min() {
+        let formatted = format_interval_microseconds(i64::MIN);
+        assert!(formatted.starts_with('-'), "{formatted}");
+    }
+
     #[test]
     fn test_jsonb_build_object_is_not_registered() {
         let conn = Connection::open_in_memory().unwrap();

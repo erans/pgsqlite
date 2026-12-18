@@ -425,8 +425,12 @@ impl ExtendedQueryHandler {
         let mut translated_for_analysis = {
             let pre_translated = if crate::translator::JsonValueTranslator::needs_translation(&cleaned_query) {
                 db.with_session_connection(&session.id, |conn| {
-                    crate::translator::JsonValueTranslator::translate(&cleaned_query, conn)
-                        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
+                    crate::translator::JsonValueTranslator::translate_with_param_types(
+                        &cleaned_query,
+                        conn,
+                        &actual_param_types,
+                    )
+                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
                 }).await?
             } else {
                 cleaned_query.clone()
@@ -3500,13 +3504,35 @@ impl ExtendedQueryHandler {
                                 }
                             }
                             t if t == PgType::Date.to_oid() => {
-                                // date - int4 days since epoch
+                                // date - int4 days since 2000-01-01; pgsqlite stores days since 1970-01-01
                                 if bytes.len() == 4 {
                                     let days = i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-                                    info!("Decoded binary date parameter {}: {} days", i + 1, days);
-                                    days.to_string()
+                                    let unix_days = days + 10_957;
+                                    info!("Decoded binary date parameter {}: {} days (Unix {})", i + 1, days, unix_days);
+                                    unix_days.to_string()
                                 } else {
                                     format!("X'{}'", hex::encode(bytes))
+                                }
+                            }
+                            t if t == PgType::Json.to_oid() || t == PgType::Jsonb.to_oid() => {
+                                let raw = if t == PgType::Jsonb.to_oid() && bytes.first() == Some(&1) {
+                                    &bytes[1..]
+                                } else {
+                                    &bytes[..]
+                                };
+                                match String::from_utf8(raw.to_vec()) {
+                                    Ok(s) => format!("'{}'", s.replace('\'', "''")),
+                                    Err(_) => format!("X'{}'", hex::encode(bytes)),
+                                }
+                            }
+                            t if PgType::from_oid(t).is_some_and(|pg_type| pg_type.is_array()) => {
+                                match decode_pg_binary_array(bytes) {
+                                    Some(value) => {
+                                        let text = serde_json::to_string(&value)
+                                            .unwrap_or_else(|_| "[]".to_string());
+                                        format!("'{}'", text.replace('\'', "''"))
+                                    }
+                                    None => format!("X'{}'", hex::encode(bytes)),
                                 }
                             }
                             t if t == PgType::Time.to_oid() || t == PgType::Timetz.to_oid() => {
@@ -6821,6 +6847,98 @@ fn is_bare_aggregate_candidate(col_lower: &str) -> bool {
         || col_lower.contains("sum(") || col_lower.contains("avg(")
         || col_lower == "max" || col_lower == "min"
         || col_lower == "sum" || col_lower == "avg"
+}
+
+fn decode_pg_binary_array(bytes: &[u8]) -> Option<serde_json::Value> {
+    fn read_i32(bytes: &[u8], pos: &mut usize) -> Option<i32> {
+        let end = *pos + 4;
+        if end > bytes.len() {
+            return None;
+        }
+        let value = i32::from_be_bytes(bytes[*pos..end].try_into().ok()?);
+        *pos = end;
+        Some(value)
+    }
+
+    fn read_element(bytes: &[u8], pos: &mut usize, elem_oid: i32) -> Option<serde_json::Value> {
+        let len = read_i32(bytes, pos)?;
+        if len < 0 {
+            return Some(serde_json::Value::Null);
+        }
+        let len = len as usize;
+        let end = *pos + len;
+        if end > bytes.len() {
+            return None;
+        }
+        let data = &bytes[*pos..end];
+        *pos = end;
+        let value = match elem_oid {
+            16 if data.len() == 1 => serde_json::Value::Bool(data[0] != 0),
+            21 if data.len() == 2 => serde_json::json!(i16::from_be_bytes(data.try_into().ok()?)),
+            23 if data.len() == 4 => serde_json::json!(i32::from_be_bytes(data.try_into().ok()?)),
+            20 if data.len() == 8 => serde_json::json!(i64::from_be_bytes(data.try_into().ok()?)),
+            700 if data.len() == 4 => serde_json::json!(f32::from_be_bytes(data.try_into().ok()?)),
+            701 if data.len() == 8 => serde_json::json!(f64::from_be_bytes(data.try_into().ok()?)),
+            25 | 1043 | 19 => serde_json::Value::String(String::from_utf8(data.to_vec()).ok()?),
+            2950 if data.len() == 16 => {
+                let mut hex = String::new();
+                for (i, byte) in data.iter().enumerate() {
+                    if matches!(i, 4 | 6 | 8 | 10) {
+                        hex.push('-');
+                    }
+                    hex.push_str(&format!("{byte:02x}"));
+                }
+                serde_json::Value::String(hex)
+            }
+            114 | 3802 => {
+                let raw = if elem_oid == 3802 && data.first() == Some(&1) {
+                    &data[1..]
+                } else {
+                    data
+                };
+                serde_json::from_slice(raw).ok()?
+            }
+            _ => return None,
+        };
+        Some(value)
+    }
+
+    fn read_dimension(
+        bytes: &[u8],
+        pos: &mut usize,
+        dims: &[usize],
+        elem_oid: i32,
+    ) -> Option<serde_json::Value> {
+        if dims.is_empty() {
+            return read_element(bytes, pos, elem_oid);
+        }
+        let mut values = Vec::with_capacity(dims[0]);
+        for _ in 0..dims[0] {
+            values.push(read_dimension(bytes, pos, &dims[1..], elem_oid)?);
+        }
+        Some(serde_json::Value::Array(values))
+    }
+
+    let mut pos = 0usize;
+    let ndim = read_i32(bytes, &mut pos)?;
+    if !(0..=8).contains(&ndim) {
+        return None;
+    }
+    let _has_null = read_i32(bytes, &mut pos)?;
+    let elem_oid = read_i32(bytes, &mut pos)?;
+    let mut dims = Vec::with_capacity(ndim as usize);
+    for _ in 0..ndim {
+        let len = read_i32(bytes, &mut pos)?;
+        let _lower = read_i32(bytes, &mut pos)?;
+        if len < 0 {
+            return None;
+        }
+        dims.push(len as usize);
+    }
+    if dims.is_empty() {
+        return Some(serde_json::Value::Array(Vec::new()));
+    }
+    read_dimension(bytes, &mut pos, &dims, elem_oid)
 }
 
 #[cfg(test)]

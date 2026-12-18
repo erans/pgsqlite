@@ -20,6 +20,22 @@ pub struct QueryContext {
     pub derived_table_columns: HashMap<String, Vec<(String, PgType)>>,
 }
 
+fn normalize_ident(ident: &sqlparser::ast::Ident) -> String {
+    if ident.quote_style.is_some() {
+        ident.value.clone()
+    } else {
+        ident.value.to_ascii_lowercase()
+    }
+}
+
+fn normalize_object_name(name: &sqlparser::ast::ObjectName) -> String {
+    name.0
+        .iter()
+        .filter_map(|part| part.as_ident().map(normalize_ident))
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
 impl QueryContext {
     /// Find the table name for an unqualified column
     pub fn find_table_for_column(&self, _column: &str) -> Option<String> {
@@ -137,10 +153,10 @@ impl<'a> ExpressionTypeResolver<'a> {
     pub fn process_table_with_joins(&mut self, table: &TableFactor, joins: &[Join], context: &mut QueryContext) {
         match table {
             TableFactor::Table { name, alias, .. } => {
-                let table_name = name.to_string();
+                let table_name = normalize_object_name(name);
                 
                 if let Some(alias) = alias {
-                    let alias_name = alias.name.value.clone();
+                    let alias_name = normalize_ident(&alias.name);
                     
                     // Check if this table name refers to a CTE
                     if let Some(cte_columns) = context.cte_columns.get(&table_name) {
@@ -163,7 +179,7 @@ impl<'a> ExpressionTypeResolver<'a> {
             }
             TableFactor::Derived { subquery, alias: Some(alias), .. } => {
                 // Handle subqueries by analyzing their projection
-                    let alias_name = alias.name.value.clone();
+                    let alias_name = normalize_ident(&alias.name);
                     let mut column_types = Vec::new();
                     
                     // Build context for subquery
@@ -211,8 +227,8 @@ impl<'a> ExpressionTypeResolver<'a> {
     /// Extract column name from an expression
     pub fn extract_column_name(&self, expr: &Expr) -> Option<String> {
         match expr {
-            Expr::Identifier(ident) => Some(ident.value.clone()),
-            Expr::CompoundIdentifier(parts) => parts.last().map(|i| i.value.clone()),
+            Expr::Identifier(ident) => Some(normalize_ident(ident)),
+            Expr::CompoundIdentifier(parts) => parts.last().map(normalize_ident),
             Expr::Function(func) => {
                 // For functions, use the function name as a hint
                 Some(func.name.to_string().to_lowercase())
@@ -249,13 +265,14 @@ impl<'a> ExpressionTypeResolver<'a> {
     pub fn resolve_expr_type(&mut self, expr: &Expr, context: &QueryContext) -> PgType {
         match expr {
             Expr::Identifier(ident) => {
-                self.resolve_column_type(None, &ident.value, context)
+                let column = normalize_ident(ident);
+                self.resolve_column_type(None, &column, context)
             }
             Expr::CompoundIdentifier(parts) => {
                 if parts.len() >= 2 {
-                    let table = &parts[parts.len() - 2].value;
-                    let column = &parts[parts.len() - 1].value;
-                    self.resolve_column_type(Some(table), column, context)
+                    let table = normalize_ident(&parts[parts.len() - 2]);
+                    let column = normalize_ident(&parts[parts.len() - 1]);
+                    self.resolve_column_type(Some(&table), &column, context)
                 } else {
                     PgType::Text
                 }

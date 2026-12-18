@@ -131,6 +131,14 @@ async fn json_build_object_embeds_typed_values() {
     assert_eq!(value["j"], serde_json::json!({"a": 1}));
     assert_eq!(value["a"], serde_json::json!([1, 2, 3]));
 
+    let upper_column = raw_scalar(
+        client,
+        "SELECT json_build_object('b', ACTIVE) FROM typed_json WHERE id = 1",
+    )
+    .await;
+    let upper_column: serde_json::Value = serde_json::from_str(&upper_column).unwrap();
+    assert_eq!(upper_column, serde_json::json!({"b": true}));
+
     let null_object = raw_scalar(
         client,
         "SELECT json_build_object('b', CAST(NULL AS BOOLEAN))",
@@ -191,6 +199,17 @@ async fn json_build_object_embeds_typed_values() {
         .unwrap();
     let array_value: serde_json::Value = array_row[0].get(0);
     assert_eq!(array_value, serde_json::json!([true, 1]));
+
+    let stmt = client
+        .prepare_typed(
+            "SELECT json_build_object('b', $1)",
+            &[tokio_postgres::types::Type::BOOL],
+        )
+        .await
+        .unwrap();
+    let bool_param = client.query(&stmt, &[&true]).await.unwrap();
+    let bool_param: serde_json::Value = bool_param[0].get(0);
+    assert_eq!(bool_param, serde_json::json!({"b": true}));
 }
 
 #[tokio::test]
@@ -288,4 +307,64 @@ async fn dml_returning_converts_typed_values() {
         updated,
         serde_json::json!({"active": false, "d": "2024-01-15"})
     );
+}
+
+#[tokio::test]
+async fn extended_typed_parameters_convert_to_json() {
+    let server = started_server_for_params().await;
+    let client = &server.client;
+
+    let date_stmt = client
+        .prepare_typed(
+            "SELECT json_build_object('d', $1)",
+            &[tokio_postgres::types::Type::DATE],
+        )
+        .await
+        .unwrap();
+    let date = chrono::NaiveDate::from_ymd_opt(2024, 1, 15).unwrap();
+    let date_row = client.query(&date_stmt, &[&date]).await.unwrap();
+    let date_value: serde_json::Value = date_row[0].get(0);
+    assert_eq!(date_value, serde_json::json!({"d": "2024-01-15"}));
+
+    let json_stmt = client
+        .prepare_typed(
+            "SELECT json_build_object('j', $1)",
+            &[tokio_postgres::types::Type::JSONB],
+        )
+        .await
+        .unwrap();
+    let json = serde_json::json!({"a": 1});
+    let json_row = client.query(&json_stmt, &[&json]).await.unwrap();
+    let json_value: serde_json::Value = json_row[0].get(0);
+    assert_eq!(json_value, serde_json::json!({"j": {"a": 1}}));
+
+    let ts_stmt = client
+        .prepare_typed(
+            "SELECT json_build_object('ts', $1)",
+            &[tokio_postgres::types::Type::TIMESTAMPTZ],
+        )
+        .await
+        .unwrap();
+    let ts = chrono::DateTime::parse_from_rfc3339("2024-01-15T14:30:45Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    let ts_row = client.query(&ts_stmt, &[&ts]).await.unwrap();
+    let ts_value: serde_json::Value = ts_row[0].get(0);
+    assert_eq!(ts_value, serde_json::json!({"ts": "2024-01-15T14:30:45+00:00"}));
+
+    let array_stmt = client
+        .prepare_typed(
+            "SELECT json_build_object('a', $1)",
+            &[tokio_postgres::types::Type::INT4_ARRAY],
+        )
+        .await
+        .unwrap();
+    let array = vec![1i32, 2, 3];
+    let array_row = client.query(&array_stmt, &[&array]).await.unwrap();
+    let array_value: serde_json::Value = array_row[0].get(0);
+    assert_eq!(array_value, serde_json::json!({"a": [1, 2, 3]}));
+}
+
+async fn started_server_for_params() -> common::TestServer {
+    setup_typed().await
 }

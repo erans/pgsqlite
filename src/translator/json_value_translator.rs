@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::ops::ControlFlow;
 
 use rusqlite::Connection;
@@ -38,15 +39,28 @@ impl JsonValueTranslator {
     }
 
     pub fn translate(query: &str, conn: &Connection) -> Result<String, PgSqliteError> {
+        Self::translate_with_param_types(query, conn, &[])
+    }
+
+    pub fn translate_with_param_types(
+        query: &str,
+        conn: &Connection,
+        param_oids: &[i32],
+    ) -> Result<String, PgSqliteError> {
         if !Self::needs_translation(query) {
             return Ok(query.to_string());
         }
         let Ok(mut statements) = Parser::parse_sql(&PostgreSqlDialect {}, query) else {
             return Ok(query.to_string());
         };
+        let param_types: HashMap<usize, PgType> = param_oids
+            .iter()
+            .enumerate()
+            .filter_map(|(index, oid)| PgType::from_oid(*oid).map(|pg_type| (index + 1, pg_type)))
+            .collect();
         let mut changed = false;
         for statement in &mut statements {
-            let mut rewriter = JsonValueRewriter::new(conn);
+            let mut rewriter = JsonValueRewriter::new(conn, param_types.clone());
             let _ = statement.visit(&mut rewriter);
             changed |= rewriter.changed;
         }
@@ -65,15 +79,17 @@ struct JsonValueRewriter<'a> {
     resolver: ExpressionTypeResolver<'a>,
     context: QueryContext,
     context_stack: Vec<QueryContext>,
+    param_types: HashMap<usize, PgType>,
     changed: bool,
 }
 
 impl<'a> JsonValueRewriter<'a> {
-    fn new(conn: &'a Connection) -> Self {
+    fn new(conn: &'a Connection, param_types: HashMap<usize, PgType>) -> Self {
         Self {
             resolver: ExpressionTypeResolver::new(conn),
             context: QueryContext::default(),
             context_stack: Vec::new(),
+            param_types,
             changed: false,
         }
     }
@@ -96,6 +112,12 @@ impl<'a> JsonValueRewriter<'a> {
     }
 
     fn type_kind(&mut self, expr: &Expr) -> Option<&'static str> {
+        if let Expr::Value(ValueWithSpan { value: Value::Placeholder(name), .. }) = expr
+            && let Some(index) = placeholder_index(name)
+            && let Some(pg_type) = self.param_types.get(&index)
+        {
+            return Self::kind_for_type(*pg_type);
+        }
         let pg_type = self.resolver.resolve_expr_type(expr, &self.context);
         Self::kind_for_type(pg_type)
     }
@@ -267,6 +289,11 @@ impl VisitorMut for JsonValueRewriter<'_> {
     }
 }
 
+fn placeholder_index(name: &str) -> Option<usize> {
+    let digits = name.trim_start_matches(['$', '?']).trim();
+    digits.parse::<usize>().ok().filter(|index| *index > 0)
+}
+
 fn object_name_lower(name: &ObjectName) -> String {
     name.0
         .last()
@@ -341,6 +368,18 @@ fn make_function(name: &str, args: Vec<Expr>) -> Expr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn placeholder_typed_by_parse_oid_is_wrapped() {
+        let conn = Connection::open_in_memory().unwrap();
+        let translated = JsonValueTranslator::translate_with_param_types(
+            "SELECT json_build_object('b', $1)",
+            &conn,
+            &[crate::types::PgType::Bool.to_oid()],
+        )
+        .unwrap();
+        assert!(translated.contains("'bool'"), "{translated}");
+    }
 
     #[test]
     fn unrelated_typed_string_is_not_lowered() {
