@@ -266,6 +266,39 @@ fn jsonb_build_object_impl(ctx: &rusqlite::functions::Context<'_>) -> Result<Str
     Ok(out)
 }
 
+fn parse_json_key_list(keys: &str) -> Vec<String> {
+    let trimmed = keys.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if trimmed.starts_with('[')
+        && trimmed.ends_with(']')
+        && let Ok(JsonValue::Array(values)) = serde_json::from_str::<JsonValue>(trimmed)
+    {
+        return values
+            .into_iter()
+            .filter_map(|value| match value {
+                JsonValue::String(s) => Some(s),
+                JsonValue::Number(n) => Some(n.to_string()),
+                JsonValue::Bool(b) => Some(b.to_string()),
+                _ => None,
+            })
+            .collect();
+    }
+    let inner = trimmed
+        .strip_prefix('{')
+        .and_then(|value| value.strip_suffix('}'))
+        .unwrap_or(trimmed);
+    if inner.trim().is_empty() {
+        return Vec::new();
+    }
+    inner
+        .split(',')
+        .map(|key| key.trim().trim_matches('"').to_string())
+        .filter(|key| !key.is_empty())
+        .collect()
+}
+
 /// Register JSON/JSONB-related functions in SQLite
 pub fn register_json_functions(conn: &Connection) -> Result<()> {
     // json_valid(text) - Validate JSON (SQLite built-in, but we override for consistency)
@@ -933,6 +966,9 @@ pub fn register_json_functions(conn: &Connection) -> Result<()> {
             
             match serde_json::from_str::<JsonValue>(&json_str) {
                 Ok(JsonValue::Object(map)) => Ok(map.contains_key(&key)),
+                Ok(JsonValue::Array(arr)) => Ok(arr
+                    .iter()
+                    .any(|value| matches!(value, JsonValue::String(s) if s == &key))),
                 _ => Ok(false),
             }
         },
@@ -953,12 +989,19 @@ pub fn register_json_functions(conn: &Connection) -> Result<()> {
             };
             
             let keys_str: String = ctx.get(1)?;
-            let keys: Vec<&str> = keys_str.split(',').map(|s| s.trim()).collect();
+            let keys = parse_json_key_list(&keys_str);
+            if keys.is_empty() {
+                return Ok(false);
+            }
             
             match serde_json::from_str::<JsonValue>(&json_str) {
                 Ok(JsonValue::Object(map)) => {
-                    Ok(keys.iter().any(|key| map.contains_key(*key)))
+                    Ok(keys.iter().any(|key| map.contains_key(key)))
                 }
+                Ok(JsonValue::Array(arr)) => Ok(keys.iter().any(|key| {
+                    arr.iter()
+                        .any(|value| matches!(value, JsonValue::String(s) if s == key))
+                })),
                 _ => Ok(false),
             }
         },
@@ -979,12 +1022,13 @@ pub fn register_json_functions(conn: &Connection) -> Result<()> {
             };
             
             let keys_str: String = ctx.get(1)?;
-            let keys: Vec<&str> = keys_str.split(',').map(|s| s.trim()).collect();
-            
+            let keys = parse_json_key_list(&keys_str);
             match serde_json::from_str::<JsonValue>(&json_str) {
-                Ok(JsonValue::Object(map)) => {
-                    Ok(keys.iter().all(|key| map.contains_key(*key)))
-                }
+                Ok(JsonValue::Object(map)) => Ok(keys.iter().all(|key| map.contains_key(key))),
+                Ok(JsonValue::Array(arr)) => Ok(keys.iter().all(|key| {
+                    arr.iter()
+                        .any(|value| matches!(value, JsonValue::String(s) if s == key))
+                })),
                 _ => Ok(false),
             }
         },

@@ -504,6 +504,16 @@ impl ExtendedQueryHandler {
             translated_for_analysis = PgTableIsVisibleTranslator::translate(&translated_for_analysis);
         }
         
+        // Translate JSON operators before the array translator so jsonb
+        // containment isn't hijacked by array_contained.
+        #[cfg(not(feature = "unified_processor"))]
+        if crate::translator::JsonTranslator::contains_json_operations(&translated_for_analysis)
+            && let Ok(translated) =
+                crate::translator::JsonTranslator::translate_json_operators(&translated_for_analysis)
+        {
+            translated_for_analysis = translated;
+        }
+
         // Translate array operators with metadata
         #[cfg(not(feature = "unified_processor"))] // Skip when using unified processor
         {

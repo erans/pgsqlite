@@ -1,0 +1,168 @@
+mod common;
+use common::setup_test_server;
+
+async fn raw_scalar(client: &tokio_postgres::Client, sql: &str) -> String {
+    let messages = client.simple_query(sql).await.unwrap();
+    messages
+        .iter()
+        .find_map(|msg| match msg {
+            tokio_postgres::SimpleQueryMessage::Row(row) => Some(row.get(0).unwrap().to_string()),
+            _ => None,
+        })
+        .expect("expected a row")
+}
+
+async fn assert_predicate(
+    client: &tokio_postgres::Client,
+    expr: &str,
+    expected: bool,
+) {
+    let raw = raw_scalar(
+        client,
+        &format!("SELECT CASE WHEN ({expr}) THEN 't' ELSE 'f' END"),
+    )
+    .await;
+    assert_eq!(raw, if expected { "t" } else { "f" }, "expr: {expr}");
+}
+
+#[tokio::test]
+async fn jsonb_containment_operators_work_for_objects_and_arrays() {
+    let server = setup_test_server().await;
+    let client = &server.client;
+
+    assert_predicate(
+        client,
+        "'{\"a\":1,\"b\":2}'::jsonb @> '{\"b\":2}'::jsonb",
+        true,
+    )
+    .await;
+    assert_predicate(
+        client,
+        "'{\"a\":1,\"b\":2}'::jsonb @> '{\"b\":3}'::jsonb",
+        false,
+    )
+    .await;
+    assert_predicate(
+        client,
+        "'{\"b\":2}'::jsonb <@ '{\"a\":1,\"b\":2}'::jsonb",
+        true,
+    )
+    .await;
+    assert_predicate(
+        client,
+        "'{\"a\":1}'::jsonb <@ '{\"a\":1}'::jsonb",
+        true,
+    )
+    .await;
+    assert_predicate(
+        client,
+        "'{\"c\":1}'::jsonb <@ '{\"a\":1}'::jsonb",
+        false,
+    )
+    .await;
+    assert_predicate(
+        client,
+        "'[1,2,3]'::jsonb @> '[2,3]'::jsonb",
+        true,
+    )
+    .await;
+    assert_predicate(client, "ARRAY[1] <@ ARRAY[1,2]", true).await;
+}
+
+#[tokio::test]
+async fn jsonb_existence_operators_follow_object_and_array_semantics() {
+    let server = setup_test_server().await;
+    let client = &server.client;
+
+    assert_predicate(client, "'{\"a\":null}'::jsonb ? 'a'", true).await;
+    assert_predicate(client, "'{\"a\":1}'::jsonb ? 'b'", false).await;
+    assert_predicate(client, "'[\"a\",\"b\"]'::jsonb ? 'a'", true).await;
+    assert_predicate(client, "'[1,2]'::jsonb ? '1'", false).await;
+
+    assert_predicate(
+        client,
+        "'{\"a\":1,\"b\":2}'::jsonb ?| ARRAY['b','d']",
+        true,
+    )
+    .await;
+    assert_predicate(
+        client,
+        "'{\"a\":1}'::jsonb ?| ARRAY['b','d']",
+        false,
+    )
+    .await;
+    assert_predicate(
+        client,
+        "'{\"a\":1}'::jsonb ?| ARRAY[]::text[]",
+        false,
+    )
+    .await;
+
+    assert_predicate(
+        client,
+        "'{\"a\":1,\"b\":2}'::jsonb ?& ARRAY['a','b']",
+        true,
+    )
+    .await;
+    assert_predicate(
+        client,
+        "'{\"a\":1}'::jsonb ?& ARRAY['a','b']",
+        false,
+    )
+    .await;
+    assert_predicate(
+        client,
+        "'{\"a\":1}'::jsonb ?& ARRAY[]::text[]",
+        true,
+    )
+    .await;
+    assert_predicate(
+        client,
+        "'[\"a\",\"b\",\"c\"]'::jsonb ?& ARRAY['a','b']",
+        true,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn jsonb_path_operators_work_on_literals() {
+    let server = setup_test_server().await;
+    let client = &server.client;
+
+    let json = raw_scalar(
+        client,
+        "SELECT '{\"a\":{\"b\":1}}'::jsonb #> '{a}'",
+    )
+    .await;
+    let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(parsed, serde_json::json!({"b": 1}));
+
+    assert_eq!(
+        raw_scalar(client, "SELECT '{\"a\":{\"b\":2}}'::jsonb #>> '{a,b}'").await,
+        "2"
+    );
+}
+
+#[tokio::test]
+async fn jsonb_operators_work_over_extended_protocol() {
+    let server = setup_test_server().await;
+    let client = &server.client;
+    client
+        .simple_query("CREATE TABLE jsonb_data (data JSONB)")
+        .await
+        .unwrap();
+    client
+        .simple_query("INSERT INTO jsonb_data VALUES ('{\"a\":1}')")
+        .await
+        .unwrap();
+
+    let row = client
+        .query(
+            "SELECT CASE WHEN (data @> '{\"a\":1}' AND data ? 'a') THEN 1 ELSE 0 END \
+             FROM jsonb_data",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(row[0].get::<_, i32>(0), 1);
+}

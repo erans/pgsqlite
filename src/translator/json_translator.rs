@@ -1,6 +1,5 @@
 use crate::PgSqliteError;
-use regex::Regex;
-use once_cell::sync::Lazy;
+use sqlparser::ast::VisitMut;
 
 /// Translates PostgreSQL JSON/JSONB types to SQLite-compatible types
 pub struct JsonTranslator;
@@ -61,34 +60,41 @@ impl JsonTranslator {
     
     /// Translate JSON operators in SQL to SQLite-compatible functions
     pub fn translate_json_operators(sql: &str) -> Result<String, PgSqliteError> {
-        // Quick check to avoid processing if no operators
         if !Self::contains_json_operators(sql) {
             return Ok(sql.to_string());
         }
-        
-        let mut result = sql.to_string();
-        
-        // Translate operators in order of precedence (longer operators first)
-        result = Self::translate_text_extract_operator(&result)?;
-        result = Self::translate_json_extract_operator(&result)?;
-        result = Self::translate_path_text_operator(&result)?;
-        result = Self::translate_path_json_operator(&result)?;
-        result = Self::translate_contains_operators(&result)?;
-        result = Self::translate_existence_operators(&result)?;
-        
-        Ok(result)
+        let Ok(mut statements) = sqlparser::parser::Parser::parse_sql(
+            &sqlparser::dialect::PostgreSqlDialect {},
+            sql,
+        ) else {
+            return Ok(sql.to_string());
+        };
+        let mut changed = false;
+        for statement in &mut statements {
+            let mut rewriter = JsonOperatorRewriter { changed: false };
+            let _ = statement.visit(&mut rewriter);
+            changed |= rewriter.changed;
+        }
+        if !changed {
+            return Ok(sql.to_string());
+        }
+        Ok(statements
+            .iter()
+            .map(|statement| statement.to_string())
+            .collect::<Vec<_>>()
+            .join("; "))
     }
-    
+
     /// No longer needed - we use custom functions instead of $ paths
     pub fn restore_json_path_root(sql: &str) -> String {
         sql.to_string()
     }
-    
+
     /// Check if SQL contains JSON operators
     fn contains_json_operators(sql: &str) -> bool {
-        sql.contains("->") || 
-        sql.contains("->>") || 
-        sql.contains("#>") || 
+        sql.contains("->") ||
+        sql.contains("->>") ||
+        sql.contains("#>") ||
         sql.contains("#>>") ||
         sql.contains("@>") ||
         sql.contains("<@") ||
@@ -96,148 +102,191 @@ impl JsonTranslator {
         sql.contains("?|") ||
         sql.contains("?&")
     }
-    
-    /// Translate ->> operator (extract JSON field as text)
-    fn translate_text_extract_operator(sql: &str) -> Result<String, PgSqliteError> {
-        static RE: Lazy<Regex> = Lazy::new(|| {
-            Regex::new(r"(\b\w+(?:\.\w+)?|pgsqlite_json_get_(?:json|array_json)\([^)]+\))\s*->>\s*'([^']+)'")
-                .expect("Invalid regex")
-        });
-        
-        static RE_INT: Lazy<Regex> = Lazy::new(|| {
-            Regex::new(r"(\b\w+(?:\.\w+)?|pgsqlite_json_get_(?:json|array_json)\([^)]+\))\s*->>\s*(\d+)")
-                .expect("Invalid regex")
-        });
-        
-        let mut result = sql.to_string();
-        
-        // Handle string keys
-        result = RE.replace_all(&result, r"pgsqlite_json_get_text($1, '$2')").to_string();
-        
-        // Handle integer indices
-        result = RE_INT.replace_all(&result, r"pgsqlite_json_get_array_text($1, $2)").to_string();
-        
-        Ok(result)
+}
+
+struct JsonOperatorRewriter {
+    changed: bool,
+}
+
+impl sqlparser::ast::VisitorMut for JsonOperatorRewriter {
+    type Break = ();
+
+    fn post_visit_expr(&mut self, expr: &mut sqlparser::ast::Expr) -> std::ops::ControlFlow<()> {
+        use sqlparser::ast::{BinaryOperator, Expr};
+
+        let Expr::BinaryOp { left, op, right } = expr else {
+            return std::ops::ControlFlow::Continue(());
+        };
+
+        let transformed = match op {
+            BinaryOperator::AtArrow => {
+                if is_array_expr(left) || is_array_expr(right) {
+                    None
+                } else {
+                    Some(make_function("jsonb_contains", vec![(**left).clone(), (**right).clone()]))
+                }
+            }
+            BinaryOperator::ArrowAt => {
+                if is_array_expr(left) || is_array_expr(right) {
+                    None
+                } else {
+                    Some(make_function("jsonb_contained", vec![(**left).clone(), (**right).clone()]))
+                }
+            }
+            BinaryOperator::Question => Some(make_function(
+                "pgsqlite_json_has_key",
+                vec![(**left).clone(), (**right).clone()],
+            )),
+            BinaryOperator::QuestionPipe => Some(make_function(
+                "pgsqlite_json_has_any_key",
+                vec![(**left).clone(), key_list_argument(right)],
+            )),
+            BinaryOperator::QuestionAnd => Some(make_function(
+                "pgsqlite_json_has_all_keys",
+                vec![(**left).clone(), key_list_argument(right)],
+            )),
+            BinaryOperator::Arrow | BinaryOperator::LongArrow => {
+                let numeric = is_numeric_literal(right);
+                let name = match (op, numeric) {
+                    (BinaryOperator::LongArrow, true) => "pgsqlite_json_get_array_text",
+                    (BinaryOperator::LongArrow, false) => "pgsqlite_json_get_text",
+                    (BinaryOperator::Arrow, true) => "pgsqlite_json_get_array_json",
+                    (BinaryOperator::Arrow, false) => "pgsqlite_json_get_json",
+                    _ => unreachable!(),
+                };
+                Some(make_function(name, vec![(**left).clone(), (**right).clone()]))
+            }
+            BinaryOperator::HashArrow => Some(make_function(
+                "pgsqlite_json_path_json",
+                vec![(**left).clone(), path_argument(right)],
+            )),
+            BinaryOperator::HashLongArrow => Some(make_function(
+                "pgsqlite_json_path_text",
+                vec![(**left).clone(), path_argument(right)],
+            )),
+            _ => None,
+        };
+
+        if let Some(new_expr) = transformed {
+            *expr = new_expr;
+            self.changed = true;
+        }
+        std::ops::ControlFlow::Continue(())
     }
-    
-    /// Translate -> operator (extract JSON field as JSON)
-    fn translate_json_extract_operator(sql: &str) -> Result<String, PgSqliteError> {
-        static RE: Lazy<Regex> = Lazy::new(|| {
-            Regex::new(r"(\b\w+(?:\.\w+)?|pgsqlite_json_get_(?:json|array_json)\([^)]+\))\s*->\s*'([^']+)'")
-                .expect("Invalid regex")
-        });
-        
-        static RE_INT: Lazy<Regex> = Lazy::new(|| {
-            Regex::new(r"(\b\w+(?:\.\w+)?|pgsqlite_json_get_(?:json|array_json)\([^)]+\))\s*->\s*(\d+)")
-                .expect("Invalid regex")
-        });
-        
-        let mut result = sql.to_string();
-        
-        // Handle string keys
-        result = RE.replace_all(&result, r"pgsqlite_json_get_json($1, '$2')").to_string();
-        
-        // Handle integer indices  
-        result = RE_INT.replace_all(&result, r"pgsqlite_json_get_array_json($1, $2)").to_string();
-        
-        Ok(result)
+}
+
+fn is_numeric_literal(expr: &sqlparser::ast::Expr) -> bool {
+    matches!(
+        expr,
+        sqlparser::ast::Expr::Value(sqlparser::ast::ValueWithSpan {
+            value: sqlparser::ast::Value::Number(_, _),
+            ..
+        })
+    )
+}
+
+fn is_array_expr(expr: &sqlparser::ast::Expr) -> bool {
+    match expr {
+        sqlparser::ast::Expr::Array(_) => true,
+        sqlparser::ast::Expr::Nested(inner)
+        | sqlparser::ast::Expr::Cast { expr: inner, .. } => is_array_expr(inner),
+        _ => false,
     }
-    
-    /// Translate #>> operator (extract JSON path as text)
-    fn translate_path_text_operator(sql: &str) -> Result<String, PgSqliteError> {
-        static RE: Lazy<Regex> = Lazy::new(|| {
-            Regex::new(r"(\b\w+(?:\.\w+)?)\s*#>>\s*'\{([^}]+)\}'")
-                .expect("Invalid regex")
-        });
-        
-        let result = RE.replace_all(sql, |caps: &regex::Captures| {
-            let json_col = &caps[1];
-            let path = &caps[2];
-            format!("pgsqlite_json_path_text({json_col}, '{path}')")
-        });
-        
-        Ok(result.to_string())
+}
+
+fn path_argument(expr: &sqlparser::ast::Expr) -> sqlparser::ast::Expr {
+    if let sqlparser::ast::Expr::Value(sqlparser::ast::ValueWithSpan {
+        value: sqlparser::ast::Value::SingleQuotedString(path),
+        ..
+    }) = expr
+    {
+        let trimmed = path.trim();
+        let inner = trimmed
+            .strip_prefix('{')
+            .and_then(|value| value.strip_suffix('}'))
+            .unwrap_or(trimmed);
+        return string_literal(inner);
     }
-    
-    /// Translate #> operator (extract JSON path as JSON)
-    fn translate_path_json_operator(sql: &str) -> Result<String, PgSqliteError> {
-        static RE: Lazy<Regex> = Lazy::new(|| {
-            Regex::new(r"(\b\w+(?:\.\w+)?)\s*#>\s*'\{([^}]+)\}'")
-                .expect("Invalid regex")
-        });
-        
-        let result = RE.replace_all(sql, |caps: &regex::Captures| {
-            let json_col = &caps[1];
-            let path = &caps[2];
-            format!("pgsqlite_json_path_json({json_col}, '{path}')")
-        });
-        
-        Ok(result.to_string())
+    expr.clone()
+}
+
+fn key_list_argument(expr: &sqlparser::ast::Expr) -> sqlparser::ast::Expr {
+    match expr {
+        sqlparser::ast::Expr::Array(array) => {
+            array_expr_to_json_literal(array).unwrap_or_else(|| expr.clone())
+        }
+        sqlparser::ast::Expr::Value(sqlparser::ast::ValueWithSpan {
+            value: sqlparser::ast::Value::SingleQuotedString(keys),
+            ..
+        }) => {
+            let trimmed = keys.trim();
+            if let Some(inner) = trimmed.strip_prefix('{').and_then(|v| v.strip_suffix('}')) {
+                string_literal(inner)
+            } else {
+                expr.clone()
+            }
+        }
+        _ => expr.clone(),
     }
-    
-    /// Translate @> and <@ operators (containment)
-    fn translate_contains_operators(sql: &str) -> Result<String, PgSqliteError> {
-        static RE_CONTAINS: Lazy<Regex> = Lazy::new(|| {
-            Regex::new(r"(\b\w+(?:\.\w+)?)\s*@>\s*'([^']+)'")
-                .expect("Invalid regex")
-        });
-        
-        static RE_CONTAINED: Lazy<Regex> = Lazy::new(|| {
-            Regex::new(r"(\b\w+(?:\.\w+)?)\s*<@\s*'([^']+)'")
-                .expect("Invalid regex")
-        });
-        
-        // Also handle reversed format: 'json' <@ column
-        static RE_CONTAINED_REV: Lazy<Regex> = Lazy::new(|| {
-            Regex::new(r"'([^']+)'\s*<@\s*(\b\w+(?:\.\w+)?)")
-                .expect("Invalid regex")
-        });
-        
-        let mut result = sql.to_string();
-        
-        // Translate @> (contains)
-        result = RE_CONTAINS.replace_all(&result, r"jsonb_contains($1, '$2')").to_string();
-        
-        // Translate <@ (is contained by) - normal format
-        result = RE_CONTAINED.replace_all(&result, r"jsonb_contained($1, '$2')").to_string();
-        
-        // Translate <@ (is contained by) - reversed format
-        result = RE_CONTAINED_REV.replace_all(&result, r"jsonb_contains($2, '$1')").to_string();
-        
-        Ok(result)
+}
+
+fn array_expr_to_json_literal(array: &sqlparser::ast::Array) -> Option<sqlparser::ast::Expr> {
+    use sqlparser::ast::{Value, ValueWithSpan};
+    fn convert(expr: &sqlparser::ast::Expr) -> Option<serde_json::Value> {
+        match expr {
+            sqlparser::ast::Expr::Value(ValueWithSpan { value, .. }) => match value {
+                Value::SingleQuotedString(s) => Some(serde_json::Value::String(s.clone())),
+                Value::Number(n, _) => serde_json::from_str(n).ok(),
+                Value::Boolean(b) => Some(serde_json::Value::Bool(*b)),
+                Value::Null => Some(serde_json::Value::Null),
+                _ => None,
+            },
+            sqlparser::ast::Expr::Array(inner) => inner
+                .elem
+                .iter()
+                .map(convert)
+                .collect::<Option<Vec<_>>>()
+                .map(serde_json::Value::Array),
+            _ => None,
+        }
     }
-    
-    /// Translate ?, ?|, ?& operators (existence checks)
-    fn translate_existence_operators(sql: &str) -> Result<String, PgSqliteError> {
-        static RE_HAS_KEY: Lazy<Regex> = Lazy::new(|| {
-            Regex::new(r"(\b\w+(?:\.\w+)?)\s*\?\s*'([^']+)'")
-                .expect("Invalid regex")
-        });
-        
-        static RE_HAS_ANY_KEY: Lazy<Regex> = Lazy::new(|| {
-            Regex::new(r"(\b\w+(?:\.\w+)?)\s*\?\|\s*'?\{([^}]+)\}'?")
-                .expect("Invalid regex")
-        });
-        
-        static RE_HAS_ALL_KEYS: Lazy<Regex> = Lazy::new(|| {
-            Regex::new(r"(\b\w+(?:\.\w+)?)\s*\?\&\s*'?\{([^}]+)\}'?")
-                .expect("Invalid regex")
-        });
-        
-        let mut result = sql.to_string();
-        
-        // Translate ? operator (has key)
-        result = RE_HAS_KEY.replace_all(&result, r"pgsqlite_json_has_key($1, '$2')").to_string();
-        
-        // Translate ?| operator (has any key)
-        result = RE_HAS_ANY_KEY.replace_all(&result, r"pgsqlite_json_has_any_key($1, '$2')").to_string();
-        
-        // Translate ?& operator (has all keys)
-        result = RE_HAS_ALL_KEYS.replace_all(&result, r"pgsqlite_json_has_all_keys($1, '$2')").to_string();
-        
-        Ok(result)
-    }
-    
+    let values = array.elem.iter().map(convert).collect::<Option<Vec<_>>>()?;
+    let json = serde_json::to_string(&serde_json::Value::Array(values)).ok()?;
+    Some(sqlparser::ast::Expr::Value(ValueWithSpan {
+        value: Value::SingleQuotedString(json),
+        span: sqlparser::tokenizer::Span::empty(),
+    }))
+}
+
+fn string_literal(value: &str) -> sqlparser::ast::Expr {
+    sqlparser::ast::Expr::Value(sqlparser::ast::ValueWithSpan {
+        value: sqlparser::ast::Value::SingleQuotedString(value.to_string()),
+        span: sqlparser::tokenizer::Span::empty(),
+    })
+}
+
+fn make_function(name: &str, args: Vec<sqlparser::ast::Expr>) -> sqlparser::ast::Expr {
+    use sqlparser::ast::{
+        Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments,
+        Ident, ObjectName, ObjectNamePart,
+    };
+    Expr::Function(Function {
+        name: ObjectName(vec![ObjectNamePart::Identifier(Ident::new(name))]),
+        uses_odbc_syntax: false,
+        parameters: FunctionArguments::None,
+        args: FunctionArguments::List(FunctionArgumentList {
+            duplicate_treatment: None,
+            args: args
+                .into_iter()
+                .map(|expr| FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)))
+                .collect(),
+            clauses: Vec::new(),
+        }),
+        filter: None,
+        null_treatment: None,
+        over: None,
+        within_group: Vec::new(),
+    })
 }
 
 #[cfg(test)]
@@ -287,7 +336,7 @@ mod tests {
         // Test with table alias
         let sql = "SELECT u.data->>'email' FROM users u";
         let translated = JsonTranslator::translate_json_operators(sql).unwrap();
-        assert_eq!(translated, "SELECT pgsqlite_json_get_text(u.data, 'email') FROM users u");
+        assert_eq!(translated, "SELECT pgsqlite_json_get_text(u.data, 'email') FROM users AS u");
     }
     
     #[test]
@@ -331,7 +380,7 @@ mod tests {
         // Test <@ operator with reversed operands
         let sql = "SELECT id FROM users WHERE '{\"name\": \"Bob\"}' <@ data";
         let translated = JsonTranslator::translate_json_operators(sql).unwrap();
-        assert_eq!(translated, "SELECT id FROM users WHERE jsonb_contains(data, '{\"name\": \"Bob\"}')");
+        assert_eq!(translated, "SELECT id FROM users WHERE jsonb_contained('{\"name\": \"Bob\"}', data)");
     }
     
     #[test]
@@ -377,6 +426,36 @@ mod tests {
         // Test with table alias
         let sql = "SELECT u.id FROM users u WHERE u.profile ? 'email'";
         let translated = JsonTranslator::translate_json_operators(sql).unwrap();
-        assert_eq!(translated, "SELECT u.id FROM users u WHERE pgsqlite_json_has_key(u.profile, 'email')");
+        assert_eq!(translated, "SELECT u.id FROM users AS u WHERE pgsqlite_json_has_key(u.profile, 'email')");
     }
+
+    #[test]
+    fn test_literal_jsonb_operators() {
+        let sql = "SELECT '{\"a\":1,\"b\":2}' @> '{\"b\":2}'";
+        let translated = JsonTranslator::translate_json_operators(sql).unwrap();
+        assert_eq!(
+            translated,
+            "SELECT jsonb_contains('{\"a\":1,\"b\":2}', '{\"b\":2}')"
+        );
+
+        let sql = "SELECT '{\"a\":1}' ? 'a'";
+        let translated = JsonTranslator::translate_json_operators(sql).unwrap();
+        assert_eq!(
+            translated,
+            "SELECT pgsqlite_json_has_key('{\"a\":1}', 'a')"
+        );
+
+        let sql = "SELECT '{\"a\":1}' ?& ARRAY['a', 'b']";
+        let translated = JsonTranslator::translate_json_operators(sql).unwrap();
+        assert!(
+            translated.contains("pgsqlite_json_has_all_keys")
+                && translated.contains("[\"a\",\"b\"]"),
+            "{translated}"
+        );
+
+        let sql = "SELECT ARRAY[1] <@ ARRAY[1,2]";
+        let translated = JsonTranslator::translate_json_operators(sql).unwrap();
+        assert_eq!(translated, sql);
+    }
+
 }
