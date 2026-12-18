@@ -98,6 +98,15 @@ async fn to_json_converts_literals_and_typed_columns() {
     .await;
     let literal_object: serde_json::Value = serde_json::from_str(&literal_object).unwrap();
     assert_eq!(literal_object, serde_json::json!({"b": true, "a": [1, 2, 3]}));
+
+    let cast_bool = raw_scalar(
+        client,
+        "SELECT json_build_object('b', CAST(true AS BOOLEAN), 'j', CAST('{\"a\":1}' AS JSONB))",
+    )
+    .await;
+    let cast_bool: serde_json::Value = serde_json::from_str(&cast_bool).unwrap();
+    assert_eq!(cast_bool, serde_json::json!({"b": true, "j": {"a": 1}}));
+
 }
 
 #[tokio::test]
@@ -149,6 +158,17 @@ async fn json_build_object_embeds_typed_values() {
         extended_value,
         serde_json::json!({"b": true, "d": "2024-01-15", "j": {"a": 1}, "a": [1, 2, 3]})
     );
+
+    let prepared_row = client
+        .query(
+            "SELECT json_build_object('b', active) FROM typed_json WHERE id = $1",
+            &[&1i32],
+        )
+        .await
+        .unwrap();
+    let prepared_value: String = prepared_row[0].get(0);
+    let prepared_value: serde_json::Value = serde_json::from_str(&prepared_value).unwrap();
+    assert_eq!(prepared_value, serde_json::json!({"b": true}));
 }
 
 #[tokio::test]

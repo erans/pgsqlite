@@ -422,12 +422,22 @@ impl ExtendedQueryHandler {
         };
         
         #[cfg(not(feature = "unified_processor"))]
-        let mut translated_for_analysis = if crate::translator::CastTranslator::needs_translation(&cleaned_query) {
-            db.with_session_connection(&session.id, |conn| {
-                Ok(crate::translator::CastTranslator::translate_query(&cleaned_query, Some(conn)))
-            }).await?
-        } else {
-            cleaned_query.clone()
+        let mut translated_for_analysis = {
+            let pre_translated = if crate::translator::JsonValueTranslator::needs_translation(&cleaned_query) {
+                db.with_session_connection(&session.id, |conn| {
+                    crate::translator::JsonValueTranslator::translate(&cleaned_query, conn)
+                        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
+                }).await?
+            } else {
+                cleaned_query.clone()
+            };
+            if crate::translator::CastTranslator::needs_translation(&pre_translated) {
+                db.with_session_connection(&session.id, |conn| {
+                    Ok(crate::translator::CastTranslator::translate_query(&pre_translated, Some(conn)))
+                }).await?
+            } else {
+                pre_translated
+            }
         };
         
         // === v47fix7: 去除 public. schema 前缀（与 execute_select 的 v47fix5 对齐）===
@@ -1905,6 +1915,17 @@ impl ExtendedQueryHandler {
             final_query = normalized;
         }
         
+        if crate::translator::JsonValueTranslator::needs_translation(&final_query)
+            && let Ok(translated) = db
+                .with_session_connection(&session.id, |conn| {
+                    crate::translator::JsonValueTranslator::translate(&final_query, conn)
+                        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
+                })
+                .await
+        {
+            final_query = translated;
+        }
+
         // Apply JSON operator translation if needed
         if JsonTranslator::contains_json_operations(&final_query) {
             debug!("Query needs JSON operator translation: {}", final_query);

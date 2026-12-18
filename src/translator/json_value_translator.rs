@@ -108,7 +108,7 @@ impl<'a> JsonValueRewriter<'a> {
         let Some(kind) = self.type_kind(expr) else {
             return false;
         };
-        let original = expr.clone();
+        let original = lower_typed_string(expr);
         let value_call = make_function(
             "__pgsqlite_json_value",
             vec![original, string_literal(kind)],
@@ -163,7 +163,7 @@ impl<'a> JsonValueRewriter<'a> {
                     self.changed = true;
                     return make_function(
                         "__pgsqlite_json_value",
-                        vec![expr.clone(), string_literal(kind)],
+                        vec![lower_typed_string(expr), string_literal(kind)],
                     );
                 }
             }
@@ -213,12 +213,18 @@ impl VisitorMut for JsonValueRewriter<'_> {
         let current = std::mem::replace(expr, placeholder);
         *expr = match current {
             Expr::Function(function) => self.rewrite_function(function),
-            Expr::TypedString { data_type, value } => {
-                rewrite_typed_string(&data_type, &value).unwrap_or(Expr::TypedString { data_type, value })
-            }
             other => other,
         };
         ControlFlow::Continue(())
+    }
+}
+
+fn lower_typed_string(expr: &Expr) -> Expr {
+    match expr {
+        Expr::TypedString { data_type, value } => {
+            rewrite_typed_string(data_type, value).unwrap_or_else(|| expr.clone())
+        }
+        other => other.clone(),
     }
 }
 
@@ -273,4 +279,25 @@ fn make_function(name: &str, args: Vec<Expr>) -> Expr {
         over: None,
         within_group: Vec::new(),
     })
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unrelated_typed_string_is_not_lowered() {
+        let conn = Connection::open_in_memory().unwrap();
+        let translated = JsonValueTranslator::translate(
+            "SELECT DATE '2024-01-15', to_json(true)",
+            &conn,
+        )
+        .unwrap();
+        assert!(translated.contains("DATE '2024-01-15'"), "{translated}");
+        assert!(
+            translated.contains("__pgsqlite_json_value(true, 'bool')"),
+            "{translated}"
+        );
+    }
 }
