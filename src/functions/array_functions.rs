@@ -380,10 +380,15 @@ fn parse_two_json_arrays(first: &str, second: &str) -> Option<(JsonValue, JsonVa
                 crate::functions::json_functions::parse_json_or_pg_array_typed(first, Some(&second))?;
             Some((first, second))
         }
-        (None, None) => Some((
-            crate::functions::json_functions::parse_json_or_pg_array_typed(first, None)?,
-            crate::functions::json_functions::parse_json_or_pg_array_typed(second, None)?,
-        )),
+        (None, None) => {
+            let first =
+                crate::functions::json_functions::parse_json_or_pg_array_typed(first, None)?;
+            let second = crate::functions::json_functions::parse_json_or_pg_array_typed(
+                second,
+                Some(&first),
+            )?;
+            Some((first, second))
+        }
     }
 }
 

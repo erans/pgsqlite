@@ -225,14 +225,22 @@ impl sqlparser::ast::VisitorMut for JsonOperatorRewriter<'_> {
 
         let transformed = match op {
             BinaryOperator::AtArrow => {
-                if self.operand_is_array(left) || self.operand_is_array(right) {
+                if self.operand_is_array(left)
+                    || self.operand_is_array(right)
+                    || is_brace_array_literal(left)
+                    || is_brace_array_literal(right)
+                {
                     None
                 } else {
                     Some(make_function("jsonb_contains", vec![(**left).clone(), (**right).clone()]))
                 }
             }
             BinaryOperator::ArrowAt => {
-                if self.operand_is_array(left) || self.operand_is_array(right) {
+                if self.operand_is_array(left)
+                    || self.operand_is_array(right)
+                    || is_brace_array_literal(left)
+                    || is_brace_array_literal(right)
+                {
                     None
                 } else {
                     Some(make_function("jsonb_contained", vec![(**left).clone(), (**right).clone()]))
@@ -299,6 +307,21 @@ fn integer_index_literal(expr: &sqlparser::ast::Expr) -> Option<i64> {
         }
         Expr::UnaryOp { op: UnaryOperator::Plus, expr } => integer_index_literal(expr),
         _ => None,
+    }
+}
+
+fn is_brace_array_literal(expr: &sqlparser::ast::Expr) -> bool {
+    if let sqlparser::ast::Expr::Value(sqlparser::ast::ValueWithSpan {
+        value: sqlparser::ast::Value::SingleQuotedString(value),
+        ..
+    }) = expr
+    {
+        let trimmed = value.trim();
+        trimmed.starts_with('{')
+            && trimmed.ends_with('}')
+            && serde_json::from_str::<serde_json::Value>(trimmed).is_err()
+    } else {
+        false
     }
 }
 

@@ -347,7 +347,7 @@ pub(crate) fn parse_json_or_pg_array_typed(
         return Some(JsonValue::Array(Vec::new()));
     }
     let template_element = template.and_then(|value| match value {
-        JsonValue::Array(values) => values.first(),
+        JsonValue::Array(values) => values.iter().find(|value| !value.is_null()),
         _ => None,
     });
     let values = parse_pg_text_list_entries(inner)

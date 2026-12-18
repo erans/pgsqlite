@@ -68,6 +68,13 @@ async fn jsonb_containment_operators_work_for_objects_and_arrays() {
     .await;
     assert_predicate(client, "ARRAY[1] <@ ARRAY[1,2]", true).await;
     assert_predicate(client, "ARRAY[1] <@ '{\"1\"}'", true).await;
+    assert_predicate(client, "'{1}'::int[] @> '{\"1\"}'::int[]", true).await;
+    assert_predicate(
+        client,
+        "array_contains('[null,1]', '{\"1\"}')",
+        true,
+    )
+    .await;
 
     client
         .simple_query("CREATE TABLE array_data (tags TEXT)")

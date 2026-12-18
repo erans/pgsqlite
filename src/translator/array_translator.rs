@@ -7,7 +7,7 @@ use tracing::debug;
 
 /// Regex patterns for array operators
 static ARRAY_CONTAINS_REGEX: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r#"(\b\w+(?:\.\w+)*)\s*@>\s*('[^']+'|"[^"]+"|'\[[^\]]+\]')"#).unwrap()
+    Regex::new(r#"(\b\w+(?:\.\w+)*|'[^']+'|"[^"]+")\s*@>\s*('[^']+'|"[^"]+"|'\[[^\]]+\]')"#).unwrap()
 });
 
 static ARRAY_CONTAINED_REGEX: Lazy<Regex> = Lazy::new(|| {
