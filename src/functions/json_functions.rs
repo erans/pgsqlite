@@ -91,7 +91,7 @@ fn json_value_impl(ctx: &rusqlite::functions::Context<'_>) -> Result<Option<Stri
     let kind = kind.to_ascii_lowercase();
     let value = ctx.get_raw(0);
     if matches!(value, ValueRef::Null) {
-        return Ok(None);
+        return Ok(Some("null".to_string()));
     }
     let json_text = match kind.as_str() {
         "bool" => {

@@ -68,6 +68,10 @@ async fn to_json_converts_literals_and_typed_columns() {
         "\"12:30:45+00:00\""
     );
     assert_eq!(
+        raw_scalar(client, "SELECT to_json(CAST(NULL AS BOOLEAN))").await,
+        "null"
+    );
+    assert_eq!(
         raw_scalar(client, "SELECT to_json(j) FROM typed_json WHERE id = 1").await,
         "{\"a\":1}"
     );
@@ -126,6 +130,14 @@ async fn json_build_object_embeds_typed_values() {
     assert_eq!(value["ts"], serde_json::json!("2024-01-15T14:30:45+00:00"));
     assert_eq!(value["j"], serde_json::json!({"a": 1}));
     assert_eq!(value["a"], serde_json::json!([1, 2, 3]));
+
+    let null_object = raw_scalar(
+        client,
+        "SELECT json_build_object('b', CAST(NULL AS BOOLEAN))",
+    )
+    .await;
+    let null_object: serde_json::Value = serde_json::from_str(&null_object).unwrap();
+    assert_eq!(null_object, serde_json::json!({"b": null}));
 
     let nested = raw_scalar(
         client,
@@ -228,4 +240,23 @@ async fn json_build_array_and_object_agg_convert_typed_values() {
     assert_eq!(row["ts"], serde_json::json!("2024-01-15T14:30:45+00:00"));
     assert_eq!(row["j"], serde_json::json!({"a": 1}));
     assert_eq!(row["arr"], serde_json::json!([1, 2, 3]));
+}
+
+
+#[tokio::test]
+async fn dml_returning_converts_typed_values() {
+    let server = setup_typed().await;
+    let client = &server.client;
+
+    let updated = raw_scalar(
+        client,
+        "UPDATE typed_json SET active = false WHERE id = 1 \
+         RETURNING json_build_object('active', active, 'd', d)",
+    )
+    .await;
+    let updated: serde_json::Value = serde_json::from_str(&updated).unwrap();
+    assert_eq!(
+        updated,
+        serde_json::json!({"active": false, "d": "2024-01-15"})
+    );
 }

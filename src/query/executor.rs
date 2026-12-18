@@ -964,6 +964,19 @@ impl QueryExecutor {
             debug!("RowToJson translation metadata: {} hints", metadata.column_mappings.len());
             translation_metadata.merge(metadata);
         }
+
+        // RowToJsonTranslator emits SQLite json_object(...) calls; run the
+        // type-aware conversion again so those generated calls get typed args.
+        if crate::translator::JsonValueTranslator::needs_translation(&translated_query)
+            && let Ok(translated) = db
+                .with_session_connection(&session.id, |conn| {
+                    crate::translator::JsonValueTranslator::translate(&translated_query, conn)
+                        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
+                })
+                .await
+        {
+            translated_query = translated;
+        }
         
         // Analyze arithmetic expressions for type metadata
         if translation_flags.contains(crate::translator::TranslationFlags::ARITHMETIC) {

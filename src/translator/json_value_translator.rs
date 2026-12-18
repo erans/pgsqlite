@@ -2,8 +2,9 @@ use std::ops::ControlFlow;
 
 use rusqlite::Connection;
 use sqlparser::ast::{
-    Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident,
-    ObjectName, ObjectNamePart, Query, Value, ValueWithSpan, VisitMut, VisitorMut,
+    Expr, FromTable, Function, FunctionArg, FunctionArgExpr, FunctionArgumentList,
+    FunctionArguments, Ident, ObjectName, ObjectNamePart, Query, Statement, TableObject, Value,
+    ValueWithSpan, VisitMut, VisitorMut,
 };
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
@@ -197,6 +198,45 @@ enum ArgumentMode {
 impl VisitorMut for JsonValueRewriter<'_> {
     type Break = ();
 
+    fn pre_visit_statement(&mut self, statement: &mut Statement) -> ControlFlow<()> {
+        self.context_stack.push(std::mem::take(&mut self.context));
+        let mut context = QueryContext::default();
+        match statement {
+            Statement::Update { table, .. } => {
+                self.resolver
+                    .process_table_with_joins(&table.relation, &table.joins, &mut context);
+            }
+            Statement::Insert(insert) => {
+                if let TableObject::TableName(name) = &insert.table {
+                    let table_name = object_name_lower(name);
+                    if let Some(alias) = &insert.table_alias {
+                        context
+                            .table_aliases
+                            .insert(alias.value.to_ascii_lowercase(), table_name.clone());
+                    }
+                    context.default_table = Some(table_name);
+                }
+            }
+            Statement::Delete(delete) => {
+                let tables = match &delete.from {
+                    FromTable::WithFromKeyword(tables) | FromTable::WithoutKeyword(tables) => tables,
+                };
+                for table in tables {
+                    self.resolver
+                        .process_table_with_joins(&table.relation, &table.joins, &mut context);
+                }
+            }
+            _ => {}
+        }
+        self.context = context;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_statement(&mut self, _statement: &mut Statement) -> ControlFlow<()> {
+        self.context = self.context_stack.pop().unwrap_or_default();
+        ControlFlow::Continue(())
+    }
+
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
         self.context_stack.push(std::mem::take(&mut self.context));
         self.context = self.resolver.build_context(query);
@@ -217,6 +257,14 @@ impl VisitorMut for JsonValueRewriter<'_> {
         };
         ControlFlow::Continue(())
     }
+}
+
+fn object_name_lower(name: &ObjectName) -> String {
+    name.0
+        .last()
+        .and_then(ObjectNamePart::as_ident)
+        .map(|ident| ident.value.to_ascii_lowercase())
+        .unwrap_or_else(|| name.to_string().to_ascii_lowercase())
 }
 
 fn lower_typed_string(expr: &Expr) -> Expr {
