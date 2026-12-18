@@ -15,7 +15,7 @@ use crate::PgSqliteError;
 
 pub struct JsonValueTranslator;
 
-const JSON_VALUE_TARGETS: [&str; 11] = [
+const JSON_VALUE_TARGETS: [&str; 13] = [
     "to_json",
     "json_build_object",
     "jsonb_build_object",
@@ -24,6 +24,8 @@ const JSON_VALUE_TARGETS: [&str; 11] = [
     "json_object",
     "json_object_agg",
     "jsonb_object_agg",
+    "json_agg",
+    "jsonb_agg",
     "array_to_json",
     "row_to_json",
     "json_array",
@@ -156,16 +158,19 @@ impl<'a> JsonValueRewriter<'a> {
 
         match name.as_str() {
             "to_json" | "to_jsonb" | "array_to_json" => {
-                if let FunctionArguments::List(list) = &function.args
+                if let FunctionArguments::List(list) = &mut function.args
                     && list.args.len() == 1
-                    && let FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) = &list.args[0]
-                    && let Some(kind) = self.type_kind(expr)
+                    && let FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) = &mut list.args[0]
                 {
-                    self.changed = true;
-                    return make_function(
-                        "__pgsqlite_json_value",
-                        vec![lower_typed_string(expr), string_literal(kind)],
-                    );
+                    let original = expr.clone();
+                    if let Some(kind) = self.type_kind(&original) {
+                        self.changed = true;
+                        let value_call = make_function(
+                            "__pgsqlite_json_value",
+                            vec![lower_typed_string(&original), string_literal(kind)],
+                        );
+                        *expr = make_function("__pgsqlite_json_raw", vec![value_call]);
+                    }
                 }
             }
             "json_build_object" | "jsonb_build_object" => {
@@ -179,6 +184,9 @@ impl<'a> JsonValueRewriter<'a> {
             }
             "json_object_agg" | "jsonb_object_agg" => {
                 self.changed |= self.rewrite_pair_values(&mut function.args, ArgumentMode::RawMarker);
+            }
+            "json_agg" | "jsonb_agg" => {
+                self.changed |= self.rewrite_all_args(&mut function.args, ArgumentMode::RawMarker);
             }
             "json_array" => {
                 self.changed |= self.rewrite_all_args(&mut function.args, ArgumentMode::SqliteJson);

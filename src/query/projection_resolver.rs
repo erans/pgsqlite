@@ -155,6 +155,10 @@ pub fn function_generic_oid(fn_name_lower: &str) -> Option<i32> {
         "json_extract" | "json_agg" | "jsonb_agg" | "json_object" | "json_object_agg"
         | "jsonb_object_agg" | "row_to_json" | "json_array" | "json_group_array"
         | "json_extract_path" | "json_extract_path_text" => PgType::Text.to_oid(),
+        "to_json" | "json_build_object" | "json_build_array" | "array_to_json" => {
+            PgType::Json.to_oid()
+        }
+        "to_jsonb" | "jsonb_build_object" | "jsonb_build_array" => PgType::Jsonb.to_oid(),
         "array_length" | "array_upper" | "array_lower" | "array_ndims"
         | "array_position" => PgType::Int4.to_oid(),
         "array_append" | "array_prepend" | "array_cat" | "array_remove"

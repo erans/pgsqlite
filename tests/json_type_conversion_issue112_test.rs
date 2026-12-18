@@ -178,9 +178,19 @@ async fn json_build_object_embeds_typed_values() {
         )
         .await
         .unwrap();
-    let prepared_value: String = prepared_row[0].get(0);
-    let prepared_value: serde_json::Value = serde_json::from_str(&prepared_value).unwrap();
+    let prepared_value: serde_json::Value = prepared_row[0].get(0);
     assert_eq!(prepared_value, serde_json::json!({"b": true}));
+
+    let to_json_row = client.query("SELECT to_json(true)", &[]).await.unwrap();
+    let to_json_value: serde_json::Value = to_json_row[0].get(0);
+    assert_eq!(to_json_value, serde_json::json!(true));
+
+    let array_row = client
+        .query("SELECT json_build_array(true, 1)", &[])
+        .await
+        .unwrap();
+    let array_value: serde_json::Value = array_row[0].get(0);
+    assert_eq!(array_value, serde_json::json!([true, 1]));
 }
 
 #[tokio::test]
@@ -219,6 +229,25 @@ async fn json_build_array_and_object_agg_convert_typed_values() {
     .await;
     let agg_ts: serde_json::Value = serde_json::from_str(&agg_ts).unwrap();
     assert_eq!(agg_ts, serde_json::json!({"ts": "2024-01-15T14:30:45+00:00"}));
+
+    let agg_bool = raw_scalar(
+        client,
+        "SELECT json_agg(active) FROM typed_json WHERE id = 1",
+    )
+    .await;
+    let agg_bool: serde_json::Value = serde_json::from_str(&agg_bool).unwrap();
+    assert_eq!(agg_bool, serde_json::json!([true]));
+
+    let agg_typed = raw_scalar(
+        client,
+        "SELECT jsonb_agg(json_build_object('d', d, 'j', j, 'a', arr)) FROM typed_json WHERE id = 1",
+    )
+    .await;
+    let agg_typed: serde_json::Value = serde_json::from_str(&agg_typed).unwrap();
+    assert_eq!(
+        agg_typed,
+        serde_json::json!([{"d": "2024-01-15", "j": {"a": 1}, "a": [1, 2, 3]}])
+    );
 
     let jsonb_agg = raw_scalar(
         client,

@@ -517,6 +517,17 @@ impl SchemaTypeMapper {
             return Some(PgType::Int4.to_oid()); // int4
         }
         
+        if upper.starts_with("TO_JSON(") || upper.starts_with("JSON_BUILD_OBJECT(")
+            || upper.starts_with("JSON_BUILD_ARRAY(") || upper.starts_with("ARRAY_TO_JSON(")
+        {
+            return Some(PgType::Json.to_oid());
+        }
+        if upper.starts_with("TO_JSONB(") || upper.starts_with("JSONB_BUILD_OBJECT(")
+            || upper.starts_with("JSONB_BUILD_ARRAY(")
+        {
+            return Some(PgType::Jsonb.to_oid());
+        }
+
         // JSON functions that return text
         if upper.starts_with("JSON_GROUP_ARRAY(") || upper.starts_with("JSON_ARRAY(") || 
            upper.starts_with("JSON_OBJECT(") || upper.starts_with("JSON_EXTRACT(") {

@@ -338,55 +338,38 @@ pub fn register_json_functions(conn: &Connection) -> Result<()> {
         json_build_array_impl,
     )?;
 
-    // to_json(anyelement) - Convert to JSON
-    conn.create_scalar_function(
-        "to_json",
-        1,
-        FunctionFlags::SQLITE_UTF8,
-        |ctx| {
-            // Try to get as string first
-            if let Ok(s) = ctx.get::<String>(0) {
-                Ok(serde_json::to_string(&s).unwrap())
-            } else {
-                match ctx.get_raw(0) {
-                    ValueRef::Null => Ok("null".to_string()),
-                    ValueRef::Integer(i) => Ok(i.to_string()),
-                    ValueRef::Real(f) => Ok(f.to_string()),
-                    ValueRef::Text(s) => Ok(serde_json::to_string(&s).unwrap()),
-                    ValueRef::Blob(b) => {
-                        // Convert blob to hex string for JSON
-                        let hex = b.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
-                        Ok(serde_json::to_string(&hex).unwrap())
-                    },
+    // to_json(anyelement) / to_jsonb - Convert to JSON
+    for name in ["to_json", "to_jsonb"] {
+        conn.create_scalar_function(
+            name,
+            1,
+            FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_SUBTYPE,
+            |ctx| {
+                if ctx.get_subtype(0) == RAW_JSON_SUBTYPE
+                    && let ValueRef::Text(bytes) = ctx.get_raw(0)
+                {
+                    let text = String::from_utf8_lossy(bytes);
+                    if serde_json::from_str::<JsonValue>(&text).is_ok() {
+                        return Ok(text.into_owned());
+                    }
                 }
-            }
-        },
-    )?;
-    
-    // to_jsonb(anyelement) - Alias for to_json
-    conn.create_scalar_function(
-        "to_jsonb",
-        1,
-        FunctionFlags::SQLITE_UTF8,
-        |ctx| {
-            // Try to get as string first
-            if let Ok(s) = ctx.get::<String>(0) {
-                Ok(serde_json::to_string(&s).unwrap())
-            } else {
-                match ctx.get_raw(0) {
-                    ValueRef::Null => Ok("null".to_string()),
-                    ValueRef::Integer(i) => Ok(i.to_string()),
-                    ValueRef::Real(f) => Ok(f.to_string()),
-                    ValueRef::Text(s) => Ok(serde_json::to_string(&s).unwrap()),
-                    ValueRef::Blob(b) => {
-                        // Convert blob to hex string for JSON
-                        let hex = b.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
-                        Ok(serde_json::to_string(&hex).unwrap())
-                    },
+                if let Ok(s) = ctx.get::<String>(0) {
+                    Ok(serde_json::to_string(&s).unwrap())
+                } else {
+                    match ctx.get_raw(0) {
+                        ValueRef::Null => Ok("null".to_string()),
+                        ValueRef::Integer(i) => Ok(i.to_string()),
+                        ValueRef::Real(f) => Ok(f.to_string()),
+                        ValueRef::Text(s) => Ok(serde_json::to_string(&s).unwrap()),
+                        ValueRef::Blob(b) => {
+                            let hex = b.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+                            Ok(serde_json::to_string(&hex).unwrap())
+                        }
+                    }
                 }
-            }
-        },
-    )?;
+            },
+        )?;
+    }
     
     // json_build_object(variadic "any") - Build JSON object from key-value pairs
     conn.create_scalar_function(
@@ -1138,8 +1121,14 @@ fn register_json_agg(conn: &Connection) -> Result<()> {
         }
         
         fn step(&self, ctx: &mut rusqlite::functions::Context<'_>, agg: &mut Vec<JsonValue>) -> Result<()> {
+            if ctx.get_subtype(0) == RAW_JSON_SUBTYPE
+                && let rusqlite::types::ValueRef::Text(bytes) = ctx.get_raw(0)
+                && let Ok(parsed) = serde_json::from_str::<JsonValue>(&String::from_utf8_lossy(bytes))
+            {
+                agg.push(parsed);
+                return Ok(());
+            }
             let value = ctx.get_raw(0);
-            
             let json_value = match value {
                 rusqlite::types::ValueRef::Null => JsonValue::Null,
                 rusqlite::types::ValueRef::Integer(i) => JsonValue::Number(serde_json::Number::from(i)),
@@ -1152,16 +1141,13 @@ fn register_json_agg(conn: &Connection) -> Result<()> {
                 }
                 rusqlite::types::ValueRef::Text(s) => {
                     let text = std::str::from_utf8(s).unwrap_or("");
-                    // Try to parse as JSON first, if it fails treat as string
                     serde_json::from_str(text)
                         .unwrap_or_else(|_| JsonValue::String(text.to_string()))
                 }
                 rusqlite::types::ValueRef::Blob(b) => {
-                    // Convert blob to hex string
                     JsonValue::String(format!("\\x{}", hex::encode(b)))
                 }
             };
-            
             agg.push(json_value);
             Ok(())
         }
@@ -1177,7 +1163,7 @@ fn register_json_agg(conn: &Connection) -> Result<()> {
     conn.create_aggregate_function(
         "json_agg",
         1,
-        FunctionFlags::SQLITE_UTF8,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_SUBTYPE,
         JsonAgg,
     )?;
     
@@ -1197,8 +1183,14 @@ fn register_jsonb_agg(conn: &Connection) -> Result<()> {
         }
         
         fn step(&self, ctx: &mut rusqlite::functions::Context<'_>, agg: &mut Vec<JsonValue>) -> Result<()> {
+            if ctx.get_subtype(0) == RAW_JSON_SUBTYPE
+                && let rusqlite::types::ValueRef::Text(bytes) = ctx.get_raw(0)
+                && let Ok(parsed) = serde_json::from_str::<JsonValue>(&String::from_utf8_lossy(bytes))
+            {
+                agg.push(parsed);
+                return Ok(());
+            }
             let value = ctx.get_raw(0);
-            
             let json_value = match value {
                 rusqlite::types::ValueRef::Null => JsonValue::Null,
                 rusqlite::types::ValueRef::Integer(i) => JsonValue::Number(serde_json::Number::from(i)),
@@ -1211,16 +1203,13 @@ fn register_jsonb_agg(conn: &Connection) -> Result<()> {
                 }
                 rusqlite::types::ValueRef::Text(s) => {
                     let text = std::str::from_utf8(s).unwrap_or("");
-                    // Try to parse as JSON first, if it fails treat as string
                     serde_json::from_str(text)
                         .unwrap_or_else(|_| JsonValue::String(text.to_string()))
                 }
                 rusqlite::types::ValueRef::Blob(b) => {
-                    // Convert blob to hex string
                     JsonValue::String(format!("\\x{}", hex::encode(b)))
                 }
             };
-            
             agg.push(json_value);
             Ok(())
         }
@@ -1236,7 +1225,7 @@ fn register_jsonb_agg(conn: &Connection) -> Result<()> {
     conn.create_aggregate_function(
         "jsonb_agg",
         1,
-        FunctionFlags::SQLITE_UTF8,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_SUBTYPE,
         JsonbAgg,
     )?;
     
