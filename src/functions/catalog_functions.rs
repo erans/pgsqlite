@@ -285,6 +285,21 @@ pub fn extract_view_definition(sql: &str) -> String {
             i += 1;
             continue;
         }
+        if ch == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if ch == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            continue;
+        }
         if matches!(ch, b'"' | b'\'' | b'`') {
             let quote = ch;
             i += 1;
@@ -376,6 +391,14 @@ mod view_definition_tests {
         );
         assert_eq!(
             extract_view_definition("CREATE VIEW v (a, b) AS\n SELECT 1"),
+            "SELECT 1"
+        );
+        assert_eq!(
+            extract_view_definition("CREATE VIEW v /* AS note */ AS SELECT 1"),
+            "SELECT 1"
+        );
+        assert_eq!(
+            extract_view_definition("CREATE VIEW v -- AS note\nAS SELECT 1"),
             "SELECT 1"
         );
     }

@@ -1,4 +1,5 @@
 use super::{Migration, MigrationAction};
+use rusqlite::Connection;
 use lazy_static::lazy_static;
 use std::collections::BTreeMap;
 
@@ -4447,7 +4448,13 @@ fn register_v37_info_schema_handler_views(registry: &mut BTreeMap<u32, Migration
         version: 37,
         name: "info_schema_handler_views",
         description: "Serve schemata, key_column_usage, table_constraints, referential_constraints, routines and views from SQLite views",
-        up: MigrationAction::SqlBatch(&[
+        up: MigrationAction::Function(migrate_v37_info_schema_handler_views),
+        down: None,
+        dependencies: vec![36],
+    });
+}
+
+const V37_INFO_SCHEMA_VIEW_SQL: &[&str] = &[
             r#"DROP VIEW IF EXISTS information_schema_schemata"#,
             r#"
 CREATE VIEW information_schema_schemata AS
@@ -4699,15 +4706,42 @@ FROM functions f;"#,
             SET value = '37', updated_at = strftime('%s', 'now')
             WHERE key = 'schema_version';
             "#,
-        ]),
-        down: None,
-        dependencies: vec![36],
-    });
+];
+
+fn migrate_v37_info_schema_handler_views(conn: &Connection) -> anyhow::Result<()> {
+    for name in ["information_schema_routines", "information_schema_views"] {
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE lower(name) = lower(?1))",
+            [name],
+            |row| row.get(0),
+        )?;
+        if exists {
+            anyhow::bail!(
+                "cannot create {name}: an object with that name already exists; rename or drop it before migrating to schema version 37"
+            );
+        }
+    }
+    for sql in V37_INFO_SCHEMA_VIEW_SQL {
+        conn.execute_batch(sql)
+            .map_err(|e| anyhow::anyhow!("migration v37 failed: {e}"))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::MIGRATIONS;
+    use super::{MIGRATIONS};
+    use rusqlite::Connection;
+
+    #[test]
+    fn migration_v37_refuses_to_overwrite_user_view() {
+        use super::migrate_v37_info_schema_handler_views;
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE VIEW information_schema_views AS SELECT 1")
+            .unwrap();
+        let err = migrate_v37_info_schema_handler_views(&conn).unwrap_err();
+        assert!(err.to_string().contains("rename or drop"), "{err}");
+    }
 
     #[test]
     fn migration_versions_are_contiguous() {
