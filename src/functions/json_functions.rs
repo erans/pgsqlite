@@ -253,7 +253,19 @@ fn jsonb_build_object_impl(ctx: &rusqlite::functions::Context<'_>) -> Result<Str
         object.insert(key, value);
         i += 2;
     }
-    Ok(serde_json::to_string(&object).unwrap_or_else(|_| "{}".to_string()))
+    let mut keys: Vec<String> = object.keys().cloned().collect();
+    keys.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.as_bytes().cmp(b.as_bytes())));
+    let mut out = String::from("{");
+    for (index, key) in keys.iter().enumerate() {
+        if index > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(&serde_json::to_string(key).unwrap());
+        out.push_str(": ");
+        out.push_str(&serde_json::to_string(&object[key]).unwrap());
+    }
+    out.push('}');
+    Ok(out)
 }
 
 /// Register JSON/JSONB-related functions in SQLite
@@ -2008,7 +2020,15 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(value, "{\"a\":2,\"b\":3}");
+        assert_eq!(value, "{\"a\": 2, \"b\": 3}");
+        let ordered: String = conn
+            .query_row(
+                "SELECT jsonb_build_object('b', 1, 'aa', 2)",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(ordered, "{\"b\": 1, \"aa\": 2}");
     }
 
     #[test]

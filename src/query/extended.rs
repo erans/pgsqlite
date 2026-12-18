@@ -7238,7 +7238,7 @@ fn parse_pg_text_array_to_json(text: &str, element_type: PgType) -> Result<Strin
                 }
             }
         }
-        fn parse_array(&mut self) -> Result<serde_json::Value, String> {
+        fn parse_array(&mut self) -> Result<String, String> {
             self.skip_ws();
             if !self.text[self.pos..].starts_with('{') {
                 return Err("array must start with {".to_string());
@@ -7248,7 +7248,7 @@ fn parse_pg_text_array_to_json(text: &str, element_type: PgType) -> Result<Strin
             self.skip_ws();
             if self.text[self.pos..].starts_with('}') {
                 self.pos += 1;
-                return Ok(serde_json::Value::Array(values));
+                return Ok("[]".to_string());
             }
             loop {
                 self.skip_ws();
@@ -7272,7 +7272,7 @@ fn parse_pg_text_array_to_json(text: &str, element_type: PgType) -> Result<Strin
                             value.push(c);
                         }
                     }
-                    values.push(convert_array_element_text(&value, self.element_type));
+                    values.push(convert_array_element_token(&value, self.element_type)?);
                 } else {
                     let start = self.pos;
                     while let Some(c) = self.text[self.pos..].chars().next() {
@@ -7283,9 +7283,9 @@ fn parse_pg_text_array_to_json(text: &str, element_type: PgType) -> Result<Strin
                     }
                     let raw = self.text[start..self.pos].trim();
                     if raw.eq_ignore_ascii_case("NULL") {
-                        values.push(serde_json::Value::Null);
+                        values.push("null".to_string());
                     } else {
-                        values.push(convert_array_element_text(raw, self.element_type));
+                        values.push(convert_array_element_token(raw, self.element_type)?);
                     }
                 }
                 self.skip_ws();
@@ -7301,7 +7301,7 @@ fn parse_pg_text_array_to_json(text: &str, element_type: PgType) -> Result<Strin
                     _ => return Err("malformed array separators".to_string()),
                 }
             }
-            Ok(serde_json::Value::Array(values))
+            Ok(format!("[{}]", values.join(",")))
         }
     }
     let array_start = text.find('{').ok_or_else(|| "missing array braces".to_string())?;
@@ -7311,28 +7311,85 @@ fn parse_pg_text_array_to_json(text: &str, element_type: PgType) -> Result<Strin
     if parser.pos != text.len() {
         return Err("trailing text after array".to_string());
     }
-    serde_json::to_string(&value).map_err(|e| e.to_string())
+    Ok(value)
 }
 
-fn convert_array_element_text(raw: &str, element_type: PgType) -> serde_json::Value {
+fn convert_array_element_token(raw: &str, element_type: PgType) -> Result<String, String> {
     match element_type {
-        PgType::Bool => serde_json::Value::Bool(matches!(
-            raw.to_ascii_lowercase().as_str(),
-            "t" | "true" | "1" | "yes" | "on"
-        )),
+        PgType::Bool => match raw.to_ascii_lowercase().as_str() {
+            "t" | "true" | "1" | "yes" | "on" => Ok("true".to_string()),
+            "f" | "false" | "0" | "no" | "off" => Ok("false".to_string()),
+            _ => Err(format!("invalid boolean array element: {raw}")),
+        },
         PgType::Int2 | PgType::Int4 | PgType::Int8 => raw
             .parse::<i64>()
-            .map(|v| serde_json::json!(v))
-            .unwrap_or_else(|_| serde_json::Value::String(raw.to_string())),
-        PgType::Float4 | PgType::Float8 | PgType::Numeric | PgType::Money => raw
-            .parse::<f64>()
-            .ok()
-            .and_then(serde_json::Number::from_f64)
-            .map(serde_json::Value::Number)
-            .unwrap_or_else(|| serde_json::Value::String(raw.to_string())),
-        PgType::Json | PgType::Jsonb => serde_json::from_str(raw)
-            .unwrap_or_else(|_| serde_json::Value::String(raw.to_string())),
-        _ => serde_json::Value::String(raw.to_string()),
+            .map(|value| value.to_string())
+            .map_err(|_| format!("invalid integer array element: {raw}")),
+        PgType::Float4 | PgType::Float8 => {
+            let value = raw
+                .trim()
+                .parse::<f64>()
+                .map_err(|_| format!("invalid float array element: {raw}"))?;
+            if !value.is_finite() {
+                return Err(format!("non-finite float array element: {raw}"));
+            }
+            Ok(raw.trim().trim_start_matches('+').to_string())
+        }
+        PgType::Numeric | PgType::Money => {
+            let token = raw.trim().trim_start_matches(['+', '$', '€', '£', '¥']);
+            let token = token.trim_end_matches(['€', '£', '¥']);
+            let valid_decimal = {
+                let bytes = token.as_bytes();
+                if bytes.is_empty() {
+                    false
+                } else {
+                    let mut i = 0usize;
+                    if bytes[0] == b'-' {
+                        i = 1;
+                    }
+                    let mut digits = 0usize;
+                    while i < bytes.len() && bytes[i].is_ascii_digit() {
+                        digits += 1;
+                        i += 1;
+                    }
+                    if i < bytes.len() && bytes[i] == b'.' {
+                        i += 1;
+                        while i < bytes.len() && bytes[i].is_ascii_digit() {
+                            digits += 1;
+                            i += 1;
+                        }
+                    }
+                    if digits == 0 {
+                        false
+                    } else {
+                        if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+                            i += 1;
+                            if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+                                i += 1;
+                            }
+                            let exp_start = i;
+                            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                                i += 1;
+                            }
+                            if i == exp_start {
+                                return Err(format!("invalid numeric array element: {raw}"));
+                            }
+                        }
+                        i == bytes.len()
+                    }
+                }
+            };
+            if !valid_decimal {
+                return Err(format!("invalid numeric array element: {raw}"));
+            }
+            Ok(token.to_string())
+        }
+        PgType::Json | PgType::Jsonb => {
+            let parsed: serde_json::Value = serde_json::from_str(raw)
+                .map_err(|_| format!("invalid json array element: {raw}"))?;
+            serde_json::to_string(&parsed).map_err(|e| e.to_string())
+        }
+        _ => serde_json::to_string(raw).map_err(|e| e.to_string()),
     }
 }
 
@@ -7519,6 +7576,12 @@ mod tests {
         assert_eq!(quoted_array, "[1,2]");
         let quoted_null = super::parse_pg_text_array_to_json("{\"NULL\"}", PgType::Text).unwrap();
         assert_eq!(quoted_null, "[\"NULL\"]");
+        assert!(super::parse_pg_text_array_to_json("{not_an_int}", PgType::Int4).is_err());
+        assert!(super::parse_pg_text_array_to_json("{maybe}", PgType::Bool).is_err());
+        let exact_numeric =
+            super::parse_pg_text_array_to_json("{12345678901234567890.123456789}", PgType::Numeric)
+                .unwrap();
+        assert_eq!(exact_numeric, "[12345678901234567890.123456789]");
     }
 
     #[test]
