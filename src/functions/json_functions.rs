@@ -193,19 +193,23 @@ fn format_temporal_text(text: &str, kind: &str) -> String {
             }
         }
         "time" => text.to_string(),
-        "timetz" => crate::types::value_converter::ValueConverter::pg_to_sqlite(
-            text,
-            crate::types::PgType::Timetz,
-        )
-        .ok()
-        .and_then(|stored| stored.parse::<i64>().ok())
-        .map(|micros| {
-            format!(
-                "{}+00:00",
-                format_microseconds_to_time(micros.rem_euclid(86_400_000_000))
+        "timetz" => {
+            if let Some(micros) = crate::types::value_converter::ValueConverter::pg_to_sqlite(
+                text,
+                crate::types::PgType::Timetz,
             )
-        })
-        .unwrap_or_else(|| text.to_string()),
+            .ok()
+            .and_then(|stored| stored.parse::<i64>().ok())
+            .or_else(|| crate::types::datetime_utils::time_text_to_micros(text))
+            {
+                format!(
+                    "{}+00:00",
+                    format_microseconds_to_time(micros.rem_euclid(86_400_000_000))
+                )
+            } else {
+                text.to_string()
+            }
+        }
         _ => text.to_string(),
     }
 }
@@ -1935,6 +1939,20 @@ mod tests {
         assert!(!not_contains);
     }
     
+    #[test]
+    fn test_bare_timetz_gets_utc_offset() {
+        let conn = Connection::open_in_memory().unwrap();
+        register_json_functions(&conn).unwrap();
+        let val: String = conn
+            .query_row(
+                "SELECT __pgsqlite_json_value('12:34:56', 'timetz')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(val, "\"12:34:56+00:00\"");
+    }
+
     #[test]
     fn test_temporal_infinity_has_no_utc_suffix() {
         let conn = Connection::open_in_memory().unwrap();

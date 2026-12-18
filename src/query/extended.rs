@@ -119,8 +119,22 @@ impl ExtendedQueryHandler {
                 // execution uses the normalized SQL.
                 let cleaned = crate::query::strip_sql_comments(&query);
                 if crate::translator::normalize_query(&cleaned).as_ref() == query {
-                    let translated_query = if CastTranslator::needs_translation(&query) {
-                        Some(CastTranslator::translate_query(&query, None))
+                    let pre_translated = if crate::translator::JsonValueTranslator::needs_translation(&query) {
+                        db.with_session_connection(&session.id, |conn| {
+                            crate::translator::JsonValueTranslator::translate_with_param_types(
+                                &query,
+                                conn,
+                                &cached_info.param_types,
+                            )
+                            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
+                        }).await?
+                    } else {
+                        query.clone()
+                    };
+                    let translated_query = if CastTranslator::needs_translation(&pre_translated) {
+                        Some(CastTranslator::translate_query(&pre_translated, None))
+                    } else if pre_translated != query {
+                        Some(pre_translated)
                     } else {
                         None
                     };
@@ -415,9 +429,21 @@ impl ExtendedQueryHandler {
         #[cfg(feature = "unified_processor")]
         #[allow(unused_mut)]
         let mut translated_for_analysis = {
+            let pre_translated = if crate::translator::JsonValueTranslator::needs_translation(&cleaned_query) {
+                db.with_session_connection(&session.id, |conn| {
+                    crate::translator::JsonValueTranslator::translate_with_param_types(
+                        &cleaned_query,
+                        conn,
+                        &actual_param_types,
+                    )
+                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
+                }).await?
+            } else {
+                cleaned_query.clone()
+            };
             // Use unified processor for translation - it handles ALL translations
             db.with_session_connection(&session.id, |conn| {
-                crate::query::process_query(&cleaned_query, conn, db.get_schema_cache())
+                crate::query::process_query(&pre_translated, conn, db.get_schema_cache())
             }).await?
         };
         
@@ -6881,8 +6907,11 @@ fn decode_pg_binary_array(bytes: &[u8]) -> Result<serde_json::Value, String> {
 
     fn read_element(bytes: &[u8], pos: &mut usize, elem_oid: i32) -> Result<serde_json::Value, String> {
         let len = read_i32(bytes, pos)?;
-        if len < 0 {
+        if len == -1 {
             return Ok(serde_json::Value::Null);
+        }
+        if len < -1 {
+            return Err("invalid negative array element length".to_string());
         }
         let len = len as usize;
         let end = *pos + len;
@@ -6970,10 +6999,7 @@ fn decode_pg_binary_array(bytes: &[u8]) -> Result<serde_json::Value, String> {
                 let micros = i64::from_be_bytes(data[0..8].try_into().map_err(|_| "bad interval".to_string())?);
                 let days = i32::from_be_bytes(data[8..12].try_into().map_err(|_| "bad interval".to_string())?);
                 let months = i32::from_be_bytes(data[12..16].try_into().map_err(|_| "bad interval".to_string())?);
-                let total = micros as i128
-                    + days as i128 * 86_400_000_000i128
-                    + months as i128 * 30 * 86_400_000_000i128;
-                serde_json::Value::String(format_array_interval(total))
+                serde_json::Value::String(format_array_interval(months, days, micros))
             }
             790 if data.len() == 8 => {
                 let cents = i64::from_be_bytes(data.try_into().map_err(|_| "bad money".to_string())?);
@@ -7033,31 +7059,45 @@ fn decode_pg_binary_array(bytes: &[u8]) -> Result<serde_json::Value, String> {
         return Err("array dimensions exceed payload".to_string());
     }
     if dims.is_empty() || total == 0 {
+        if pos != bytes.len() {
+            return Err("trailing bytes after empty array".to_string());
+        }
         return Ok(serde_json::Value::Array(Vec::new()));
     }
-    read_dimension(bytes, &mut pos, &dims, elem_oid)
+    let value = read_dimension(bytes, &mut pos, &dims, elem_oid)?;
+    if pos != bytes.len() {
+        return Err("trailing bytes after array payload".to_string());
+    }
+    Ok(value)
 }
 
-fn format_array_interval(total_micros: i128) -> String {
-    let sign = if total_micros < 0 { "-" } else { "" };
-    let abs = total_micros.unsigned_abs();
-    let micros_per_day = 86_400_000_000u128;
-    let days = abs / micros_per_day;
-    let rem = abs % micros_per_day;
-    let hours = rem / 3_600_000_000;
-    let minutes = (rem % 3_600_000_000) / 60_000_000;
-    let seconds = (rem % 60_000_000) / 1_000_000;
-    let fraction = rem % 1_000_000;
-    let time = if fraction > 0 {
-        format!("{hours:02}:{minutes:02}:{seconds:02}.{fraction:06}")
-    } else {
-        format!("{hours:02}:{minutes:02}:{seconds:02}")
-    };
-    if days > 0 {
-        format!("{sign}{days} days {time}")
-    } else {
-        format!("{sign}{time}")
+fn format_array_interval(months: i32, days: i32, micros: i64) -> String {
+    let mut parts = Vec::new();
+    if months != 0 {
+        parts.push(format!("{months} mon"));
     }
+    if days != 0 {
+        parts.push(if days.abs() == 1 {
+            format!("{days} day")
+        } else {
+            format!("{days} days")
+        });
+    }
+    if micros != 0 || parts.is_empty() {
+        let sign = if micros < 0 { "-" } else { "" };
+        let abs = micros.unsigned_abs();
+        let hours = abs / 3_600_000_000;
+        let minutes = (abs % 3_600_000_000) / 60_000_000;
+        let seconds = (abs % 60_000_000) / 1_000_000;
+        let fraction = abs % 1_000_000;
+        let time = if fraction > 0 {
+            format!("{hours:02}:{minutes:02}:{seconds:02}.{fraction:06}")
+        } else {
+            format!("{hours:02}:{minutes:02}:{seconds:02}")
+        };
+        parts.push(format!("{sign}{time}"));
+    }
+    parts.join(" ")
 }
 
 #[cfg(test)]
@@ -7187,6 +7227,17 @@ mod tests {
         timetz.extend_from_slice(&(-7200i32).to_be_bytes());
         let timetz_value = super::decode_pg_binary_array(&element_array(1266, &timetz)).unwrap();
         assert_eq!(timetz_value, serde_json::json!(["12:00:00+00:00"]));
+
+        let mut interval = Vec::new();
+        interval.extend_from_slice(&0i64.to_be_bytes());
+        interval.extend_from_slice(&0i32.to_be_bytes());
+        interval.extend_from_slice(&1i32.to_be_bytes());
+        let interval_value = super::decode_pg_binary_array(&element_array(1186, &interval)).unwrap();
+        assert_eq!(interval_value, serde_json::json!(["1 mon"]));
+
+        let mut trailing = element_array(23, &1i32.to_be_bytes());
+        trailing.push(0);
+        assert!(super::decode_pg_binary_array(&trailing).is_err());
     }
 
     #[test]

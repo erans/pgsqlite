@@ -157,6 +157,23 @@ async fn json_build_object_embeds_typed_values() {
     let cte_chain: serde_json::Value = serde_json::from_str(&cte_chain).unwrap();
     assert_eq!(cte_chain, serde_json::json!({"active": true}));
 
+    let qualified_table = raw_scalar(
+        client,
+        "SELECT json_build_object('b', active) FROM public.typed_json WHERE id = 1",
+    )
+    .await;
+    let qualified_table: serde_json::Value = serde_json::from_str(&qualified_table).unwrap();
+    assert_eq!(qualified_table, serde_json::json!({"b": true}));
+
+    let cte_wildcard = raw_scalar(
+        client,
+        "WITH a AS (SELECT active FROM typed_json WHERE id = 1), \
+         b AS (SELECT * FROM a) SELECT json_build_object('b', active) FROM b",
+    )
+    .await;
+    let cte_wildcard: serde_json::Value = serde_json::from_str(&cte_wildcard).unwrap();
+    assert_eq!(cte_wildcard, serde_json::json!({"b": true}));
+
     let null_object = raw_scalar(
         client,
         "SELECT json_build_object('b', CAST(NULL AS BOOLEAN))",

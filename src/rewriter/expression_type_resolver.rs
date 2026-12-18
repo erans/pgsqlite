@@ -125,11 +125,9 @@ impl<'a> ExpressionTypeResolver<'a> {
                         column_types.push((normalize_ident(alias), expr_type));
                     }
                     SelectItem::Wildcard(_) => {
-                        // For wildcards, we need to get all columns from the referenced tables
-                        if let Some(table) = &cte_context.default_table
-                            && let Ok(cols) = self.get_table_columns(table) {
-                                column_types.extend(cols);
-                            }
+                        if let Some(table) = self.wildcard_source(&cte_context) {
+                            column_types.extend(self.source_column_types(&table, &cte_context));
+                        }
                     }
                     SelectItem::QualifiedWildcard(name, _) => {
                         let table_name = match name {
@@ -143,9 +141,7 @@ impl<'a> ExpressionTypeResolver<'a> {
                         let actual_table = cte_context.table_aliases.get(&table_name)
                             .cloned()
                             .unwrap_or(table_name);
-                        if let Ok(cols) = self.get_table_columns(&actual_table) {
-                            column_types.extend(cols);
-                        }
+                        column_types.extend(self.source_column_types(&actual_table, &cte_context));
                     }
                 }
             }
@@ -158,7 +154,12 @@ impl<'a> ExpressionTypeResolver<'a> {
     pub fn process_table_with_joins(&mut self, table: &TableFactor, joins: &[Join], context: &mut QueryContext) {
         match table {
             TableFactor::Table { name, alias, .. } => {
-                let table_name = normalize_object_name(name);
+                let full_table_name = normalize_object_name(name);
+                let table_name = full_table_name
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or(full_table_name.as_str())
+                    .to_string();
                 
                 if let Some(alias) = alias {
                     let alias_name = normalize_ident(&alias.name);
@@ -207,7 +208,22 @@ impl<'a> ExpressionTypeResolver<'a> {
                                     let expr_type = self.resolve_expr_type(expr, &subquery_context);
                                     column_types.push((normalize_ident(col_alias), expr_type));
                                 }
-                                _ => {} // Handle other select items
+                                SelectItem::Wildcard(_) => {
+                                    if let Some(table) = self.wildcard_source(&subquery_context) {
+                                        column_types.extend(self.source_column_types(&table, &subquery_context));
+                                    }
+                                }
+                                SelectItem::QualifiedWildcard(name, _) => {
+                                    if let SelectItemQualifiedWildcardKind::ObjectName(obj_name) = name {
+                                        let table_name = obj_name.0.last().and_then(|p| match p {
+                                            ObjectNamePart::Identifier(ident) => Some(normalize_ident(ident)),
+                                        }).unwrap_or_default();
+                                        let actual_table = subquery_context.table_aliases.get(&table_name)
+                                            .cloned()
+                                            .unwrap_or(table_name);
+                                        column_types.extend(self.source_column_types(&actual_table, &subquery_context));
+                                    }
+                                }
                             }
                         }
                     }
@@ -242,6 +258,24 @@ impl<'a> ExpressionTypeResolver<'a> {
         }
     }
     
+    fn source_column_types(&mut self, table_name: &str, context: &QueryContext) -> Vec<(String, PgType)> {
+        if let Some(columns) = context.cte_columns.get(table_name) {
+            return columns.clone();
+        }
+        if let Some(columns) = context.derived_table_columns.get(table_name) {
+            return columns.clone();
+        }
+        self.get_table_columns(table_name).unwrap_or_default()
+    }
+
+    fn wildcard_source(&self, context: &QueryContext) -> Option<String> {
+        context
+            .default_table
+            .clone()
+            .or_else(|| context.table_aliases.values().next().cloned())
+            .or_else(|| context.derived_table_columns.keys().next().cloned())
+    }
+
     /// Get all columns from a table
     fn get_table_columns(&mut self, table_name: &str) -> Result<Vec<(String, PgType)>, String> {
         let mut columns = Vec::new();
