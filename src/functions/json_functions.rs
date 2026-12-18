@@ -311,18 +311,24 @@ fn json_array_index(length: usize, index: i64) -> Option<usize> {
 
 fn parse_json_path_segments(path: &str) -> Vec<String> {
     let trimmed = path.trim();
-    if trimmed.starts_with('[') {
-        if let Ok(JsonValue::Array(values)) = serde_json::from_str::<JsonValue>(trimmed) {
-            return values
-                .into_iter()
-                .map(|value| match value {
-                    JsonValue::String(s) => s,
-                    other => other.to_string(),
-                })
-                .collect();
-        }
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if trimmed.starts_with('[')
+        && let Ok(JsonValue::Array(values)) = serde_json::from_str::<JsonValue>(trimmed)
+    {
+        return values
+            .into_iter()
+            .map(|value| match value {
+                JsonValue::String(s) => s,
+                other => other.to_string(),
+            })
+            .collect();
     }
     if let Some(inner) = trimmed.strip_prefix('{').and_then(|v| v.strip_suffix('}')) {
+        if inner.trim().is_empty() {
+            return Vec::new();
+        }
         return inner
             .split(',')
             .map(|s| s.trim().trim_matches('"').to_string())
@@ -1865,8 +1871,8 @@ fn extract_json_path_by_parts(json: &JsonValue, path_parts: &[&str]) -> Option<J
                 current = map.get(part)?;
             }
             JsonValue::Array(arr) => {
-                let index: usize = part.parse().ok()?;
-                current = arr.get(index)?;
+                let index: i64 = part.parse().ok()?;
+                current = json_array_index(arr.len(), index).and_then(|idx| arr.get(idx))?;
             }
             _ => return None,
         }

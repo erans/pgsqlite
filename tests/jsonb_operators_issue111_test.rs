@@ -158,6 +158,17 @@ async fn jsonb_path_operators_work_on_literals() {
         .await,
         "2"
     );
+    assert_eq!(
+        raw_scalar(client, "SELECT '{\"a,b\":1}'::jsonb #> ARRAY['a,b']").await,
+        "1"
+    );
+    assert_eq!(
+        raw_scalar(client, "SELECT '[\"a\",\"b\"]'::jsonb #>> '{-1}'").await,
+        "b"
+    );
+    let root = raw_scalar(client, "SELECT '{\"a\":1}'::jsonb #> ARRAY[]::text[]").await;
+    let root: serde_json::Value = serde_json::from_str(&root).unwrap();
+    assert_eq!(root, serde_json::json!({"a": 1}));
 }
 
 #[tokio::test]

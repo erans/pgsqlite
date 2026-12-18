@@ -228,7 +228,8 @@ fn path_argument(expr: &sqlparser::ast::Expr) -> sqlparser::ast::Expr {
                 })
                 .collect::<Option<Vec<_>>>();
             parts
-                .map(|parts| string_literal(&parts.join(",")))
+                .and_then(|parts| serde_json::to_string(&parts).ok())
+                .map(|json| string_literal(&json))
                 .unwrap_or_else(|| expr.clone())
         }
         _ => expr.clone(),
