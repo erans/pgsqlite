@@ -7272,7 +7272,7 @@ fn parse_pg_text_array_to_json(text: &str, element_type: PgType) -> Result<Strin
                             value.push(c);
                         }
                     }
-                    values.push(serde_json::Value::String(value));
+                    values.push(convert_array_element_text(&value, self.element_type));
                 } else {
                     let start = self.pos;
                     while let Some(c) = self.text[self.pos..].chars().next() {
@@ -7515,6 +7515,10 @@ mod tests {
 
         let text_array = super::parse_pg_text_array_to_json("{1,2,NULL}", PgType::Int4).unwrap();
         assert_eq!(text_array, "[1,2,null]");
+        let quoted_array = super::parse_pg_text_array_to_json("{\"1\",\"2\"}", PgType::Int4).unwrap();
+        assert_eq!(quoted_array, "[1,2]");
+        let quoted_null = super::parse_pg_text_array_to_json("{\"NULL\"}", PgType::Text).unwrap();
+        assert_eq!(quoted_null, "[\"NULL\"]");
     }
 
     #[test]

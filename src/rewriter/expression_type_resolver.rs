@@ -365,13 +365,27 @@ impl<'a> ExpressionTypeResolver<'a> {
             }
             Expr::Array(_) => PgType::TextArray,
             Expr::Interval(_) => PgType::Interval,
-            Expr::Case { else_result, .. } => {
-                // For CASE expressions, use the type of else_result or Text
-                if let Some(else_expr) = else_result {
-                    self.resolve_expr_type(else_expr, context)
-                } else {
-                    PgType::Text
+            Expr::Case { conditions, else_result, .. } => {
+                let is_untyped_null = |expr: &Expr| {
+                    matches!(
+                        expr,
+                        Expr::Value(ValueWithSpan { value: Value::Null, .. })
+                    )
+                };
+                let mut inferred = None;
+                for case_when in conditions {
+                    if !is_untyped_null(&case_when.result) {
+                        inferred = Some(self.resolve_expr_type(&case_when.result, context));
+                        break;
+                    }
                 }
+                if inferred.is_none()
+                    && let Some(else_expr) = else_result
+                    && !is_untyped_null(else_expr)
+                {
+                    inferred = Some(self.resolve_expr_type(else_expr, context));
+                }
+                inferred.unwrap_or(PgType::Text)
             }
             Expr::Nested(expr) => self.resolve_expr_type(expr, context),
             Expr::Subquery(subquery) => {

@@ -222,6 +222,15 @@ async fn json_build_object_embeds_typed_values() {
     let coalesce_bool: serde_json::Value = serde_json::from_str(&coalesce_bool).unwrap();
     assert_eq!(coalesce_bool, serde_json::json!({"b": true}));
 
+    let case_bool = raw_scalar(
+        client,
+        "SELECT json_build_object('v', CASE WHEN active THEN active ELSE NULL END) \
+         FROM typed_json WHERE id = 1",
+    )
+    .await;
+    let case_bool: serde_json::Value = serde_json::from_str(&case_bool).unwrap();
+    assert_eq!(case_bool, serde_json::json!({"v": true}));
+
     let null_object = raw_scalar(
         client,
         "SELECT json_build_object('b', CAST(NULL AS BOOLEAN))",
