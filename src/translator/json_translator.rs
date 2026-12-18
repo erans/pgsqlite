@@ -198,6 +198,55 @@ fn is_array_expr(expr: &sqlparser::ast::Expr) -> bool {
     }
 }
 
+fn normalize_braced_list(inner: &str) -> String {
+    if !inner.contains('"') && !inner.contains('\\') {
+        return inner.to_string();
+    }
+    let mut values = Vec::new();
+    let mut current = String::new();
+    let mut chars = inner.chars().peekable();
+    let mut quoted = false;
+    while let Some(c) = chars.next() {
+        if quoted {
+            if c == '\\' {
+                if let Some(next) = chars.next() {
+                    current.push(next);
+                }
+            } else if c == '"' {
+                quoted = false;
+            } else {
+                current.push(c);
+            }
+        } else {
+            match c {
+                '"' => quoted = true,
+                ',' => {
+                    values.push(current.trim().to_string());
+                    current.clear();
+                }
+                _ => current.push(c),
+            }
+        }
+    }
+    values.push(current.trim().to_string());
+    serde_json::to_string(&values).unwrap_or_else(|_| inner.to_string())
+}
+
+fn array_argument_expr(array: &sqlparser::ast::Array) -> sqlparser::ast::Expr {
+    if let Some(literal) = array_expr_to_json_literal(array) {
+        return literal;
+    }
+    let args = array
+        .elem
+        .iter()
+        .map(|element| match element {
+            sqlparser::ast::Expr::Array(inner) => array_argument_expr(inner),
+            other => other.clone(),
+        })
+        .collect();
+    make_function("json_array", args)
+}
+
 fn path_argument(expr: &sqlparser::ast::Expr) -> sqlparser::ast::Expr {
     match expr {
         sqlparser::ast::Expr::Value(sqlparser::ast::ValueWithSpan {
@@ -209,45 +258,23 @@ fn path_argument(expr: &sqlparser::ast::Expr) -> sqlparser::ast::Expr {
                 .strip_prefix('{')
                 .and_then(|value| value.strip_suffix('}'))
                 .unwrap_or(trimmed);
-            string_literal(inner)
+            string_literal(&normalize_braced_list(inner))
         }
-        sqlparser::ast::Expr::Array(array) => {
-            let parts = array
-                .elem
-                .iter()
-                .map(|element| match element {
-                    sqlparser::ast::Expr::Value(sqlparser::ast::ValueWithSpan {
-                        value: sqlparser::ast::Value::SingleQuotedString(value),
-                        ..
-                    }) => Some(value.clone()),
-                    sqlparser::ast::Expr::Value(sqlparser::ast::ValueWithSpan {
-                        value: sqlparser::ast::Value::Number(value, _),
-                        ..
-                    }) => Some(value.clone()),
-                    _ => None,
-                })
-                .collect::<Option<Vec<_>>>();
-            parts
-                .and_then(|parts| serde_json::to_string(&parts).ok())
-                .map(|json| string_literal(&json))
-                .unwrap_or_else(|| expr.clone())
-        }
+        sqlparser::ast::Expr::Array(array) => array_argument_expr(array),
         _ => expr.clone(),
     }
 }
 
 fn key_list_argument(expr: &sqlparser::ast::Expr) -> sqlparser::ast::Expr {
     match expr {
-        sqlparser::ast::Expr::Array(array) => {
-            array_expr_to_json_literal(array).unwrap_or_else(|| expr.clone())
-        }
+        sqlparser::ast::Expr::Array(array) => array_argument_expr(array),
         sqlparser::ast::Expr::Value(sqlparser::ast::ValueWithSpan {
             value: sqlparser::ast::Value::SingleQuotedString(keys),
             ..
         }) => {
             let trimmed = keys.trim();
             if let Some(inner) = trimmed.strip_prefix('{').and_then(|v| v.strip_suffix('}')) {
-                string_literal(inner)
+                string_literal(&normalize_braced_list(inner))
             } else {
                 expr.clone()
             }

@@ -266,6 +266,74 @@ fn jsonb_build_object_impl(ctx: &rusqlite::functions::Context<'_>) -> Result<Str
     Ok(out)
 }
 
+fn parse_pg_text_list(inner: &str) -> Vec<String> {
+    let mut values = Vec::new();
+    let mut current = String::new();
+    let mut chars = inner.chars().peekable();
+    let mut quoted = false;
+    let mut saw_quote = false;
+    while let Some(c) = chars.next() {
+        if quoted {
+            if c == '\\' {
+                if let Some(next) = chars.next() {
+                    current.push(next);
+                }
+            } else if c == '"' {
+                quoted = false;
+            } else {
+                current.push(c);
+            }
+        } else {
+            match c {
+                '"' => {
+                    quoted = true;
+                    saw_quote = true;
+                }
+                ',' => {
+                    values.push(current.trim().to_string());
+                    current.clear();
+                }
+                _ => current.push(c),
+            }
+        }
+    }
+    if saw_quote || !current.trim().is_empty() || !values.is_empty() {
+        values.push(current.trim().to_string());
+    }
+    values
+}
+
+fn parse_json_or_pg_array(text: &str) -> Option<JsonValue> {
+    if let Ok(value) = serde_json::from_str::<JsonValue>(text) {
+        return Some(value);
+    }
+    let trimmed = text.trim();
+    let inner = trimmed.strip_prefix('{')?.strip_suffix('}')?;
+    if inner.trim().is_empty() {
+        return Some(JsonValue::Array(Vec::new()));
+    }
+    let values = parse_pg_text_list(inner)
+        .into_iter()
+        .map(|value| {
+            let trimmed = value.trim();
+            if trimmed.eq_ignore_ascii_case("NULL") {
+                JsonValue::Null
+            } else if trimmed.eq_ignore_ascii_case("true") {
+                JsonValue::Bool(true)
+            } else if trimmed.eq_ignore_ascii_case("false") {
+                JsonValue::Bool(false)
+            } else if let Ok(number) = serde_json::from_str::<JsonValue>(trimmed)
+                && number.is_number()
+            {
+                number
+            } else {
+                JsonValue::String(value)
+            }
+        })
+        .collect();
+    Some(JsonValue::Array(values))
+}
+
 fn parse_json_key_list(keys: &str) -> Vec<String> {
     let trimmed = keys.trim();
     if trimmed.is_empty() {
@@ -292,9 +360,8 @@ fn parse_json_key_list(keys: &str) -> Vec<String> {
     if inner.trim().is_empty() {
         return Vec::new();
     }
-    inner
-        .split(',')
-        .map(|key| key.trim().trim_matches('"').to_string())
+    parse_pg_text_list(inner)
+        .into_iter()
         .filter(|key| !key.is_empty())
         .collect()
 }
@@ -329,10 +396,7 @@ fn parse_json_path_segments(path: &str) -> Vec<String> {
         if inner.trim().is_empty() {
             return Vec::new();
         }
-        return inner
-            .split(',')
-            .map(|s| s.trim().trim_matches('"').to_string())
-            .collect();
+        return parse_pg_text_list(inner);
     }
     trimmed.split(',').map(|s| s.trim().to_string()).collect()
 }
@@ -596,12 +660,19 @@ pub fn register_json_functions(conn: &Connection) -> Result<()> {
         2,
         FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
         |ctx| {
-            let json1: String = ctx.get(0)?;
-            let json2: String = ctx.get(1)?;
-            
-            match (serde_json::from_str::<JsonValue>(&json1), serde_json::from_str::<JsonValue>(&json2)) {
-                (Ok(container), Ok(contained)) => Ok(json_contains(&container, &contained)),
-                _ => Ok(false),
+            let json1: String = match ctx.get_raw(0) {
+                ValueRef::Null => return Ok(None),
+                ValueRef::Text(s) => String::from_utf8_lossy(s).into_owned(),
+                _ => return Ok(None),
+            };
+            let json2: String = match ctx.get_raw(1) {
+                ValueRef::Null => return Ok(None),
+                ValueRef::Text(s) => String::from_utf8_lossy(s).into_owned(),
+                _ => return Ok(None),
+            };
+            match (parse_json_or_pg_array(&json1), parse_json_or_pg_array(&json2)) {
+                (Some(container), Some(contained)) => Ok(Some(json_contains(&container, &contained))),
+                _ => Ok(Some(false)),
             }
         },
     )?;
@@ -612,12 +683,19 @@ pub fn register_json_functions(conn: &Connection) -> Result<()> {
         2,
         FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
         |ctx| {
-            let json1: String = ctx.get(0)?;
-            let json2: String = ctx.get(1)?;
-            
-            match (serde_json::from_str::<JsonValue>(&json1), serde_json::from_str::<JsonValue>(&json2)) {
-                (Ok(contained), Ok(container)) => Ok(json_contains(&container, &contained)),
-                _ => Ok(false),
+            let json1: String = match ctx.get_raw(0) {
+                ValueRef::Null => return Ok(None),
+                ValueRef::Text(s) => String::from_utf8_lossy(s).into_owned(),
+                _ => return Ok(None),
+            };
+            let json2: String = match ctx.get_raw(1) {
+                ValueRef::Null => return Ok(None),
+                ValueRef::Text(s) => String::from_utf8_lossy(s).into_owned(),
+                _ => return Ok(None),
+            };
+            match (parse_json_or_pg_array(&json1), parse_json_or_pg_array(&json2)) {
+                (Some(contained), Some(container)) => Ok(Some(json_contains(&container, &contained))),
+                _ => Ok(Some(false)),
             }
         },
     )?;
@@ -998,18 +1076,21 @@ pub fn register_json_functions(conn: &Connection) -> Result<()> {
                 ValueRef::Text(s) => String::from_utf8_lossy(s).to_string(),
                 ValueRef::Integer(i) => i.to_string(),
                 ValueRef::Real(r) => r.to_string(),
-                ValueRef::Null => return Ok(false),
-                ValueRef::Blob(_) => return Ok(false),
+                ValueRef::Null => return Ok(None),
+                ValueRef::Blob(_) => return Ok(None),
             };
             
-            let key: String = ctx.get(1)?;
+            let key: String = match ctx.get_raw(1) {
+                ValueRef::Null => return Ok(None),
+                _ => ctx.get(1)?,
+            };
             
-            match serde_json::from_str::<JsonValue>(&json_str) {
-                Ok(JsonValue::Object(map)) => Ok(map.contains_key(&key)),
-                Ok(JsonValue::Array(arr)) => Ok(arr
+            match parse_json_or_pg_array(&json_str) {
+                Some(JsonValue::Object(map)) => Ok(Some(map.contains_key(&key))),
+                Some(JsonValue::Array(arr)) => Ok(Some(arr
                     .iter()
-                    .any(|value| matches!(value, JsonValue::String(s) if s == &key))),
-                _ => Ok(false),
+                    .any(|value| matches!(value, JsonValue::String(s) if s == &key)))),
+                _ => Ok(Some(false)),
             }
         },
     )?;
@@ -1024,25 +1105,28 @@ pub fn register_json_functions(conn: &Connection) -> Result<()> {
                 ValueRef::Text(s) => String::from_utf8_lossy(s).to_string(),
                 ValueRef::Integer(i) => i.to_string(),
                 ValueRef::Real(r) => r.to_string(),
-                ValueRef::Null => return Ok(false),
-                ValueRef::Blob(_) => return Ok(false),
+                ValueRef::Null => return Ok(None),
+                ValueRef::Blob(_) => return Ok(None),
             };
             
-            let keys_str: String = ctx.get(1)?;
+            let keys_str: String = match ctx.get_raw(1) {
+                ValueRef::Null => return Ok(None),
+                _ => ctx.get(1)?,
+            };
             let keys = parse_json_key_list(&keys_str);
             if keys.is_empty() {
-                return Ok(false);
+                return Ok(Some(false));
             }
             
-            match serde_json::from_str::<JsonValue>(&json_str) {
-                Ok(JsonValue::Object(map)) => {
-                    Ok(keys.iter().any(|key| map.contains_key(key)))
+            match parse_json_or_pg_array(&json_str) {
+                Some(JsonValue::Object(map)) => {
+                    Ok(Some(keys.iter().any(|key| map.contains_key(key))))
                 }
-                Ok(JsonValue::Array(arr)) => Ok(keys.iter().any(|key| {
+                Some(JsonValue::Array(arr)) => Ok(Some(keys.iter().any(|key| {
                     arr.iter()
                         .any(|value| matches!(value, JsonValue::String(s) if s == key))
-                })),
-                _ => Ok(false),
+                }))),
+                _ => Ok(Some(false)),
             }
         },
     )?;
@@ -1057,19 +1141,22 @@ pub fn register_json_functions(conn: &Connection) -> Result<()> {
                 ValueRef::Text(s) => String::from_utf8_lossy(s).to_string(),
                 ValueRef::Integer(i) => i.to_string(),
                 ValueRef::Real(r) => r.to_string(),
-                ValueRef::Null => return Ok(false),
-                ValueRef::Blob(_) => return Ok(false),
+                ValueRef::Null => return Ok(None),
+                ValueRef::Blob(_) => return Ok(None),
             };
             
-            let keys_str: String = ctx.get(1)?;
+            let keys_str: String = match ctx.get_raw(1) {
+                ValueRef::Null => return Ok(None),
+                _ => ctx.get(1)?,
+            };
             let keys = parse_json_key_list(&keys_str);
-            match serde_json::from_str::<JsonValue>(&json_str) {
-                Ok(JsonValue::Object(map)) => Ok(keys.iter().all(|key| map.contains_key(key))),
-                Ok(JsonValue::Array(arr)) => Ok(keys.iter().all(|key| {
+            match parse_json_or_pg_array(&json_str) {
+                Some(JsonValue::Object(map)) => Ok(Some(keys.iter().all(|key| map.contains_key(key)))),
+                Some(JsonValue::Array(arr)) => Ok(Some(keys.iter().all(|key| {
                     arr.iter()
                         .any(|value| matches!(value, JsonValue::String(s) if s == key))
-                })),
-                _ => Ok(false),
+                }))),
+                _ => Ok(Some(false)),
             }
         },
     )?;

@@ -67,6 +67,38 @@ async fn jsonb_containment_operators_work_for_objects_and_arrays() {
     )
     .await;
     assert_predicate(client, "ARRAY[1] <@ ARRAY[1,2]", true).await;
+
+    client
+        .simple_query("CREATE TABLE array_data (tags TEXT)")
+        .await
+        .unwrap();
+    client
+        .simple_query("INSERT INTO array_data VALUES ('{\"electronics\",\"portable\"}')")
+        .await
+        .unwrap();
+    assert_eq!(
+        raw_scalar(
+            client,
+            "SELECT CASE WHEN (tags @> '{\"electronics\",\"portable\"}') \
+             THEN 't' ELSE 'f' END FROM array_data",
+        )
+        .await,
+        "t"
+    );
+
+    let null_containment = raw_scalar(
+        client,
+        "SELECT CASE WHEN ('{\"a\":1}'::jsonb @> CAST(NULL AS JSONB)) IS NULL THEN 't' ELSE 'f' END",
+    )
+    .await;
+    assert_eq!(null_containment, "t");
+
+    let null_existence = raw_scalar(
+        client,
+        "SELECT CASE WHEN ('{\"a\":1}'::jsonb ? CAST(NULL AS TEXT)) IS NULL THEN 't' ELSE 'f' END",
+    )
+    .await;
+    assert_eq!(null_existence, "t");
 }
 
 #[tokio::test]
@@ -169,6 +201,22 @@ async fn jsonb_path_operators_work_on_literals() {
     let root = raw_scalar(client, "SELECT '{\"a\":1}'::jsonb #> ARRAY[]::text[]").await;
     let root: serde_json::Value = serde_json::from_str(&root).unwrap();
     assert_eq!(root, serde_json::json!({"a": 1}));
+
+    assert_eq!(
+        raw_scalar(client, "SELECT '{\"a,b\":1}'::jsonb #> '{\"a,b\"}'").await,
+        "1"
+    );
+
+    let param_stmt = client
+        .prepare_typed(
+            "SELECT '{\"a\":1}'::jsonb #> ARRAY[$1]",
+            &[tokio_postgres::types::Type::TEXT],
+        )
+        .await
+        .unwrap();
+    let param_row = client.query(&param_stmt, &[&"a"]).await.unwrap();
+    let param_value: serde_json::Value = param_row[0].get(0);
+    assert_eq!(param_value, serde_json::json!(1));
 }
 
 #[tokio::test]
