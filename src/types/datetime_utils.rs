@@ -44,8 +44,8 @@ pub fn time_to_microseconds(hours: u32, minutes: u32, seconds: u32, microseconds
 
 /// Convert microseconds since epoch to NaiveDateTime
 pub fn microseconds_to_datetime(micros: i64) -> Option<NaiveDateTime> {
-    let seconds = micros / 1_000_000;
-    let nanoseconds = ((micros % 1_000_000) * 1000) as u32;
+    let seconds = micros.div_euclid(1_000_000);
+    let nanoseconds = (micros.rem_euclid(1_000_000) * 1000) as u32;
     use chrono::DateTime;
     DateTime::from_timestamp(seconds, nanoseconds).map(|dt| dt.naive_utc())
 }
@@ -314,6 +314,10 @@ mod tests {
     fn test_timestamp_conversions() {
         // Test epoch timestamp
         assert_eq!(format_microseconds_to_timestamp(0), "1970-01-01 00:00:00");
+        assert_eq!(
+            format_microseconds_to_timestamp(-500_000),
+            "1969-12-31 23:59:59.500000"
+        );
         
         // Test a specific timestamp (2023-06-15 14:30:45.123456)
         let timestamp_micros = 1_686_839_445_123_456;

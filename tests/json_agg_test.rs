@@ -59,10 +59,7 @@ async fn test_json_agg_integration() {
     ).await.unwrap();
     
     assert_eq!(rows.len(), 1);
-    let json_result: String = rows[0].get("names");
-    
-    // Parse and verify it's a valid JSON array
-    let parsed: serde_json::Value = serde_json::from_str(&json_result).unwrap();
+    let parsed: serde_json::Value = rows[0].get("names");
     match parsed {
         serde_json::Value::Array(arr) => {
             assert_eq!(arr.len(), 5);
@@ -86,8 +83,7 @@ async fn test_json_agg_integration() {
     ).await.unwrap();
     
     assert_eq!(rows.len(), 1);
-    let json_result: String = rows[0].get("salaries");
-    let parsed: serde_json::Value = serde_json::from_str(&json_result).unwrap();
+    let parsed: serde_json::Value = rows[0].get("salaries");
     
     match parsed {
         serde_json::Value::Array(arr) => {
@@ -108,8 +104,7 @@ async fn test_json_agg_integration() {
     ).await.unwrap();
     
     assert_eq!(rows.len(), 1);
-    let json_result: String = rows[0].get("names");
-    let parsed: serde_json::Value = serde_json::from_str(&json_result).unwrap();
+    let parsed: serde_json::Value = rows[0].get("names");
     
     match parsed {
         serde_json::Value::Array(arr) => {
@@ -130,8 +125,8 @@ async fn test_json_agg_integration() {
     ).await.unwrap();
     
     assert_eq!(rows.len(), 1);
-    let json_result: String = rows[0].get("names");
-    assert_eq!(json_result, "[]");
+    let json_result: serde_json::Value = rows[0].get("names");
+    assert_eq!(json_result, serde_json::json!([]));
     
     // Test with GROUP BY
     let rows = client.query(
@@ -144,10 +139,8 @@ async fn test_json_agg_integration() {
     // Check Engineering department
     let eng_row = &rows[0];
     let dept: String = eng_row.get("department");
-    let names: String = eng_row.get("names");
+    let parsed: serde_json::Value = eng_row.get("names");
     assert_eq!(dept, "Engineering");
-    
-    let parsed: serde_json::Value = serde_json::from_str(&names).unwrap();
     match parsed {
         serde_json::Value::Array(arr) => {
             assert_eq!(arr.len(), 2);
@@ -213,8 +206,7 @@ async fn test_json_agg_with_nulls() {
     ).await.unwrap();
     
     assert_eq!(rows.len(), 1);
-    let json_result: String = rows[0].get("value_list");
-    let parsed: serde_json::Value = serde_json::from_str(&json_result).unwrap();
+    let parsed: serde_json::Value = rows[0].get("value_list");
     
     match parsed {
         serde_json::Value::Array(arr) => {

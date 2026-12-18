@@ -624,8 +624,8 @@ impl<'a> ExpressionTypeResolver<'a> {
             "JSON_BUILD_OBJECT" | "JSON_OBJECT" | "JSON_BUILD_ARRAY" | "ROW_TO_JSON"
             | "PGSQLITE_JSON_GET_JSON" | "PGSQLITE_JSON_GET_ARRAY_JSON" => PgType::Json,
             "JSONB_BUILD_OBJECT" | "JSONB_OBJECT" | "JSONB_BUILD_ARRAY" => PgType::Jsonb,
-            "JSON_OBJECT_AGG" => PgType::Json,
-            "JSONB_OBJECT_AGG" => PgType::Jsonb,
+            "JSON_AGG" | "JSON_OBJECT_AGG" => PgType::Json,
+            "JSONB_AGG" | "JSONB_OBJECT_AGG" => PgType::Jsonb,
             "ARRAY_TO_JSON" => PgType::Json,
             // Array functions
             "ARRAY_AGG" => PgType::TextArray, // Generic array aggregate

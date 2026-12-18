@@ -3659,19 +3659,26 @@ impl ExtendedQueryHandler {
                                             }
                                         }
                                     }
-                                    t if t == PgType::Timestamp.to_oid() || t == PgType::Timestamptz.to_oid() => {
-                                        // TIMESTAMP types - check if this is a VALUES clause that will be rewritten
-                                        // If so, keep as formatted string to avoid double conversion
+                                    t if t == PgType::Timestamp.to_oid() => {
                                         if query.contains("FROM (VALUES") && query.contains("SELECT CAST(p0") {
-                                            // SQLAlchemy VALUES pattern - keep as formatted string
                                             format!("'{}'", s.replace('\'', "''"))
                                         } else {
-                                            // Normal query - convert to Unix timestamp
                                             match crate::types::ValueConverter::convert_timestamp_to_unix(&s) {
                                                 Ok(unix_timestamp) => unix_timestamp,
                                                 Err(e) => {
-                                                    // Invalid TIMESTAMP parameter
                                                     return Err(PgSqliteError::InvalidParameter(format!("Invalid TIMESTAMP value: {e}")));
+                                                }
+                                            }
+                                        }
+                                    }
+                                    t if t == PgType::Timestamptz.to_oid() => {
+                                        if query.contains("FROM (VALUES") && query.contains("SELECT CAST(p0") {
+                                            format!("'{}'", s.replace('\'', "''"))
+                                        } else {
+                                            match crate::types::ValueConverter::pg_to_sqlite(&s, PgType::Timestamptz) {
+                                                Ok(unix_timestamp) => unix_timestamp,
+                                                Err(e) => {
+                                                    return Err(PgSqliteError::InvalidParameter(format!("Invalid TIMESTAMPTZ value: {e}")));
                                                 }
                                             }
                                         }
@@ -3686,13 +3693,19 @@ impl ExtendedQueryHandler {
                                             }
                                         }
                                     }
-                                    t if t == PgType::Time.to_oid() || t == PgType::Timetz.to_oid() => {
-                                        // TIME types - convert to seconds since midnight
+                                    t if t == PgType::Time.to_oid() => {
                                         match crate::types::ValueConverter::convert_time_to_seconds(&s) {
                                             Ok(seconds) => seconds,
                                             Err(e) => {
-                                                // Invalid TIME parameter
                                                 return Err(PgSqliteError::InvalidParameter(format!("Invalid TIME value: {e}")));
+                                            }
+                                        }
+                                    }
+                                    t if t == PgType::Timetz.to_oid() => {
+                                        match crate::types::ValueConverter::pg_to_sqlite(&s, PgType::Timetz) {
+                                            Ok(seconds) => seconds,
+                                            Err(e) => {
+                                                return Err(PgSqliteError::InvalidParameter(format!("Invalid TIMETZ value: {e}")));
                                             }
                                         }
                                     }

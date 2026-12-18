@@ -87,6 +87,10 @@ async fn to_json_converts_literals_and_typed_columns() {
         raw_scalar(client, "SELECT to_json(DATE '2024-01-15')").await,
         "\"2024-01-15\""
     );
+    assert_eq!(
+        raw_scalar(client, "SELECT to_json(TIMESTAMP '1969-12-31 23:59:59.500000')").await,
+        "\"1969-12-31T23:59:59.500000\""
+    );
     let control_text = raw_scalar(
         client,
         "SELECT json_build_object('v', CAST(char(30) || 'false' AS TEXT))",
@@ -321,6 +325,22 @@ async fn json_build_array_and_object_agg_convert_typed_values() {
     .await;
     let agg_bool: serde_json::Value = serde_json::from_str(&agg_bool).unwrap();
     assert_eq!(agg_bool, serde_json::json!([true]));
+
+    let nested_agg = raw_scalar(
+        client,
+        "SELECT json_build_object('items', json_agg(active)) FROM typed_json WHERE id = 1",
+    )
+    .await;
+    let nested_agg: serde_json::Value = serde_json::from_str(&nested_agg).unwrap();
+    assert_eq!(nested_agg, serde_json::json!({"items": [true]}));
+
+    let jsonb_obj = raw_scalar(
+        client,
+        "SELECT jsonb_build_object('b', active, 'b', false, 'j', j) FROM typed_json WHERE id = 1",
+    )
+    .await;
+    let jsonb_obj: serde_json::Value = serde_json::from_str(&jsonb_obj).unwrap();
+    assert_eq!(jsonb_obj, serde_json::json!({"b": false, "j": {"a": 1}}));
 
     let agg_typed = raw_scalar(
         client,

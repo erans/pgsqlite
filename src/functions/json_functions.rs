@@ -236,6 +236,26 @@ fn format_interval_microseconds(micros: i64) -> String {
     }
 }
 
+fn jsonb_build_object_impl(ctx: &rusqlite::functions::Context<'_>) -> Result<String> {
+    let len = ctx.len();
+    if !len.is_multiple_of(2) {
+        return Err(rusqlite::Error::UserFunctionError(
+            "argument list must have even number of elements".into(),
+        ));
+    }
+    let mut object = std::collections::BTreeMap::new();
+    let mut i = 0;
+    while i < len {
+        let key = value_ref_to_key(ctx.get_raw(i))?;
+        let raw = json_argument_to_json(ctx, i + 1);
+        let value = serde_json::from_str::<JsonValue>(&raw)
+            .unwrap_or_else(|_| JsonValue::String(raw));
+        object.insert(key, value);
+        i += 2;
+    }
+    Ok(serde_json::to_string(&object).unwrap_or_else(|_| "{}".to_string()))
+}
+
 /// Register JSON/JSONB-related functions in SQLite
 pub fn register_json_functions(conn: &Connection) -> Result<()> {
     // json_valid(text) - Validate JSON (SQLite built-in, but we override for consistency)
@@ -388,6 +408,12 @@ pub fn register_json_functions(conn: &Connection) -> Result<()> {
         -1,
         FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_SUBTYPE,
         json_build_object_impl,
+    )?;
+    conn.create_scalar_function(
+        "jsonb_build_object",
+        -1,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_SUBTYPE,
+        jsonb_build_object_impl,
     )?;
     
     // json_extract_scalar(json, path) - Extract scalar value from JSON path
@@ -1972,20 +1998,17 @@ mod tests {
     }
 
     #[test]
-    fn test_jsonb_build_object_is_not_registered() {
+    fn test_jsonb_build_object_sorts_and_deduplicates_keys() {
         let conn = Connection::open_in_memory().unwrap();
         register_json_functions(&conn).unwrap();
-
-        // jsonb has different key ordering and duplicate-key semantics; do not
-        // expose it as an alias for json_build_object.
-        assert!(
-            conn.query_row::<String, _, _>(
-                "SELECT jsonb_build_object('a', 1)",
+        let value: String = conn
+            .query_row(
+                "SELECT jsonb_build_object('b', 1, 'a', 2, 'b', 3)",
                 [],
-                |row| row.get(0)
+                |row| row.get(0),
             )
-            .is_err()
-        );
+            .unwrap();
+        assert_eq!(value, "{\"a\":2,\"b\":3}");
     }
 
     #[test]
