@@ -1152,8 +1152,7 @@ fn register_json_agg(conn: &Connection) -> Result<()> {
                 }
                 rusqlite::types::ValueRef::Text(s) => {
                     let text = std::str::from_utf8(s).unwrap_or("");
-                    serde_json::from_str(text)
-                        .unwrap_or_else(|_| JsonValue::String(text.to_string()))
+                    JsonValue::String(text.to_string())
                 }
                 rusqlite::types::ValueRef::Blob(b) => {
                     JsonValue::String(format!("\\x{}", hex::encode(b)))
@@ -1214,8 +1213,7 @@ fn register_jsonb_agg(conn: &Connection) -> Result<()> {
                 }
                 rusqlite::types::ValueRef::Text(s) => {
                     let text = std::str::from_utf8(s).unwrap_or("");
-                    serde_json::from_str(text)
-                        .unwrap_or_else(|_| JsonValue::String(text.to_string()))
+                    JsonValue::String(text.to_string())
                 }
                 rusqlite::types::ValueRef::Blob(b) => {
                     JsonValue::String(format!("\\x{}", hex::encode(b)))

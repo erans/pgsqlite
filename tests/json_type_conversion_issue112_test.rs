@@ -183,6 +183,15 @@ async fn json_build_object_embeds_typed_values() {
     let qualified_wildcard: serde_json::Value = serde_json::from_str(&qualified_wildcard).unwrap();
     assert_eq!(qualified_wildcard, serde_json::json!({"b": true}));
 
+    let derived_cte = raw_scalar(
+        client,
+        "WITH a AS (SELECT true::boolean AS active) \
+         SELECT json_build_object('v', b.active) FROM (SELECT active FROM a) b",
+    )
+    .await;
+    let derived_cte: serde_json::Value = serde_json::from_str(&derived_cte).unwrap();
+    assert_eq!(derived_cte, serde_json::json!({"v": true}));
+
     let coalesce_bool = raw_scalar(
         client,
         "SELECT json_build_object('b', COALESCE(active, false)) FROM typed_json WHERE id = 1",
@@ -300,6 +309,10 @@ async fn json_build_array_and_object_agg_convert_typed_values() {
     .await;
     let agg_ts: serde_json::Value = serde_json::from_str(&agg_ts).unwrap();
     assert_eq!(agg_ts, serde_json::json!({"ts": "2024-01-15T14:30:45+00:00"}));
+
+    let agg_text = raw_scalar(client, "SELECT json_agg('true')").await;
+    let agg_text: serde_json::Value = serde_json::from_str(&agg_text).unwrap();
+    assert_eq!(agg_text, serde_json::json!(["true"]));
 
     let agg_bool = raw_scalar(
         client,
