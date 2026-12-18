@@ -290,7 +290,14 @@ fn parse_pg_text_list_entries(inner: &str) -> Vec<(String, bool)> {
                     saw_quote = true;
                 }
                 ',' => {
-                    values.push((current.trim().to_string(), saw_quote));
+                    values.push((
+                        if saw_quote {
+                            current.clone()
+                        } else {
+                            current.trim().to_string()
+                        },
+                        saw_quote,
+                    ));
                     current.clear();
                     saw_quote = false;
                 }
@@ -299,7 +306,14 @@ fn parse_pg_text_list_entries(inner: &str) -> Vec<(String, bool)> {
         }
     }
     if saw_quote || !current.trim().is_empty() || !values.is_empty() {
-        values.push((current.trim().to_string(), saw_quote));
+        values.push((
+            if saw_quote {
+                current.clone()
+            } else {
+                current.trim().to_string()
+            },
+            saw_quote,
+        ));
     }
     values
 }
@@ -320,9 +334,12 @@ fn parse_json_or_pg_array(text: &str) -> Option<JsonValue> {
     if inner.trim().is_empty() {
         return Some(JsonValue::Array(Vec::new()));
     }
-    let values = parse_pg_text_list(inner)
+    let values = parse_pg_text_list_entries(inner)
         .into_iter()
-        .map(|value| {
+        .map(|(value, quoted)| {
+            if quoted {
+                return JsonValue::String(value);
+            }
             let trimmed = value.trim();
             if trimmed.eq_ignore_ascii_case("NULL") {
                 JsonValue::Null
@@ -876,12 +893,12 @@ pub fn register_json_functions(conn: &Connection) -> Result<()> {
             match serde_json::from_str::<JsonValue>(&json_str) {
                 Ok(json) => {
                     let result = extract_json_path(&json, &path);
-                    Ok(result.map(|v| match v {
-                        JsonValue::String(s) => s,
-                        JsonValue::Null => "null".to_string(),
-                        JsonValue::Bool(b) => b.to_string(),
-                        JsonValue::Number(n) => n.to_string(),
-                        _ => serde_json::to_string(&v).unwrap_or_default(),
+                    Ok(result.and_then(|v| match v {
+                        JsonValue::String(s) => Some(s),
+                        JsonValue::Null => None,
+                        JsonValue::Bool(b) => Some(b.to_string()),
+                        JsonValue::Number(n) => Some(n.to_string()),
+                        other => Some(serde_json::to_string(&other).unwrap_or_default()),
                     }))
                 }
                 Err(_) => Ok(None),
@@ -1101,12 +1118,12 @@ pub fn register_json_functions(conn: &Connection) -> Result<()> {
                     let path_owned = parse_json_path_segments(&path_str);
                     let path_parts: Vec<&str> = path_owned.iter().map(String::as_str).collect();
                     let result = extract_json_path_by_parts(&json, &path_parts);
-                    Ok(result.map(|v| match v {
-                        JsonValue::String(s) => s,
-                        JsonValue::Null => "null".to_string(),
-                        JsonValue::Bool(b) => b.to_string(),
-                        JsonValue::Number(n) => n.to_string(),
-                        _ => serde_json::to_string(&v).unwrap_or_default(),
+                    Ok(result.and_then(|v| match v {
+                        JsonValue::String(s) => Some(s),
+                        JsonValue::Null => None,
+                        JsonValue::Bool(b) => Some(b.to_string()),
+                        JsonValue::Number(n) => Some(n.to_string()),
+                        other => Some(serde_json::to_string(&other).unwrap_or_default()),
                     }))
                 }
                 Err(_) => Ok(None),
@@ -2035,7 +2052,7 @@ fn extract_json_path_by_parts(json: &JsonValue, path_parts: &[&str]) -> Option<J
     let mut current = json;
     
     for part in path_parts {
-        let part = part.trim();
+        let part = *part;
         match current {
             JsonValue::Object(map) => {
                 current = map.get(part)?;

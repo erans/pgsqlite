@@ -85,6 +85,28 @@ async fn jsonb_containment_operators_work_for_objects_and_arrays() {
         .await,
         "t"
     );
+    client
+        .simple_query("INSERT INTO array_data VALUES ('{\"NULL\"}')")
+        .await
+        .unwrap();
+    assert_eq!(
+        raw_scalar(
+            client,
+            "SELECT CASE WHEN COUNT(*) = 1 THEN 't' ELSE 'f' END \
+             FROM array_data WHERE tags @> '{\"NULL\"}'",
+        )
+        .await,
+        "t"
+    );
+    assert_eq!(
+        raw_scalar(
+            client,
+            "SELECT CASE WHEN COUNT(*) = 0 THEN 't' ELSE 'f' END \
+             FROM array_data WHERE tags = '{\"NULL\"}' AND tags @> '{NULL}'",
+        )
+        .await,
+        "t"
+    );
 
     let null_containment = raw_scalar(
         client,
@@ -218,6 +240,16 @@ async fn jsonb_path_operators_work_on_literals() {
         raw_scalar(client, "SELECT '{\"a,b\":1}'::jsonb #> '{\"a,b\"}'").await,
         "1"
     );
+    assert_eq!(
+        raw_scalar(client, "SELECT '{\" a \":1}'::jsonb #> '{\" a \"}'").await,
+        "1"
+    );
+    let json_null_text = raw_scalar(
+        client,
+        "SELECT CASE WHEN ('{\"a\":null}'::jsonb #>> '{a}') IS NULL THEN 't' ELSE 'f' END",
+    )
+    .await;
+    assert_eq!(json_null_text, "t");
 
     let param_stmt = client
         .prepare_typed(

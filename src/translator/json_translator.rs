@@ -224,6 +224,7 @@ fn normalize_braced_list(inner: &str) -> String {
     let mut current = String::new();
     let mut chars = inner.chars().peekable();
     let mut quoted = false;
+    let mut token_quoted = false;
     while let Some(c) = chars.next() {
         if quoted {
             if c == '\\' {
@@ -237,16 +238,28 @@ fn normalize_braced_list(inner: &str) -> String {
             }
         } else {
             match c {
-                '"' => quoted = true,
+                '"' => {
+                    quoted = true;
+                    token_quoted = true;
+                }
                 ',' => {
-                    values.push(current.trim().to_string());
+                    values.push(if token_quoted {
+                        current.clone()
+                    } else {
+                        current.trim().to_string()
+                    });
                     current.clear();
+                    token_quoted = false;
                 }
                 _ => current.push(c),
             }
         }
     }
-    values.push(current.trim().to_string());
+    values.push(if token_quoted {
+        current.clone()
+    } else {
+        current.trim().to_string()
+    });
     serde_json::to_string(&values).unwrap_or_else(|_| inner.to_string())
 }
 
