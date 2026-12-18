@@ -83,7 +83,8 @@ impl<'a> JsonValueRewriter<'a> {
             PgType::Bool => Some("bool"),
             PgType::Json | PgType::Jsonb => Some("json"),
             PgType::Date => Some("date"),
-            PgType::Time | PgType::Timetz => Some("time"),
+            PgType::Time => Some("time"),
+            PgType::Timetz => Some("timetz"),
             PgType::Timestamp => Some("timestamp"),
             PgType::Timestamptz => Some("timestamptz"),
             PgType::Interval => Some("interval"),
@@ -226,16 +227,25 @@ fn rewrite_typed_string(data_type: &sqlparser::ast::DataType, value: &Value) -> 
         return None;
     };
     let upper = data_type.to_string().to_ascii_uppercase();
-    let function = if upper.starts_with("DATE") && !upper.contains("TIME") {
-        "pg_date_from_text"
+    let pg_type = if upper.starts_with("DATE") && !upper.contains("TIME") {
+        crate::types::PgType::Date
+    } else if upper.contains("TIMETZ") || upper.contains("TIME WITH TIME ZONE") {
+        crate::types::PgType::Timetz
     } else if upper.starts_with("TIME") && !upper.contains("STAMP") {
-        "pg_time_from_text"
+        crate::types::PgType::Time
+    } else if upper.contains("TIMESTAMPTZ") || upper.contains("TIMESTAMP WITH TIME ZONE") {
+        crate::types::PgType::Timestamptz
     } else if upper.contains("TIMESTAMP") {
-        "pg_timestamp_from_text"
+        crate::types::PgType::Timestamp
     } else {
         return None;
     };
-    Some(make_function(function, vec![string_literal(text)]))
+    let stored = crate::types::value_converter::ValueConverter::pg_to_sqlite(text, pg_type).ok()?;
+    stored.parse::<i128>().ok()?;
+    Some(Expr::Value(ValueWithSpan {
+        value: Value::Number(stored, false),
+        span: sqlparser::tokenizer::Span::empty(),
+    }))
 }
 
 fn string_literal(value: &str) -> Expr {

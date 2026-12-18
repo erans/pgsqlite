@@ -25,15 +25,26 @@ fn value_ref_to_key(value: ValueRef<'_>) -> Result<String> {
     }
 }
 
-const RAW_JSON_PREFIX: &str = "\u{001e}";
+const RAW_JSON_SUBTYPE: std::ffi::c_uint = 1;
 
-fn value_ref_to_json_with_raw(value: ValueRef<'_>) -> String {
-    if let ValueRef::Text(bytes) = value
-        && let Some(rest) = bytes.strip_prefix(RAW_JSON_PREFIX.as_bytes())
-    {
-        return String::from_utf8_lossy(rest).into_owned();
+fn raw_json_text(value: ValueRef<'_>) -> Option<String> {
+    match value {
+        ValueRef::Text(bytes) => Some(String::from_utf8_lossy(bytes).into_owned()),
+        ValueRef::Integer(i) => Some(i.to_string()),
+        ValueRef::Real(f) => Some(f.to_string()),
+        _ => None,
     }
-    value_ref_to_json(value)
+}
+
+fn json_argument_to_json(ctx: &rusqlite::functions::Context<'_>, index: usize) -> String {
+    if ctx.get_subtype(index) == RAW_JSON_SUBTYPE {
+        if let Some(raw) = raw_json_text(ctx.get_raw(index))
+            && serde_json::from_str::<JsonValue>(&raw).is_ok()
+        {
+            return raw;
+        }
+    }
+    value_ref_to_json(ctx.get_raw(index))
 }
 
 fn json_build_array_impl(ctx: &rusqlite::functions::Context<'_>) -> Result<String> {
@@ -42,7 +53,7 @@ fn json_build_array_impl(ctx: &rusqlite::functions::Context<'_>) -> Result<Strin
         if i > 0 {
             out.push_str(", ");
         }
-        out.push_str(&value_ref_to_json_with_raw(ctx.get_raw(i)));
+        out.push_str(&json_argument_to_json(ctx, i));
     }
     out.push(']');
     Ok(out)
@@ -67,7 +78,7 @@ fn json_build_object_impl(ctx: &rusqlite::functions::Context<'_>) -> Result<Stri
         let key = value_ref_to_key(ctx.get_raw(i))?;
         out.push_str(&serde_json::to_string(&key).unwrap());
         out.push_str(": ");
-        out.push_str(&value_ref_to_json_with_raw(ctx.get_raw(i + 1)));
+        out.push_str(&json_argument_to_json(ctx, i + 1));
         i += 2;
     }
     out.push('}');
@@ -131,13 +142,7 @@ fn format_temporal_json_value(value: ValueRef<'_>, kind: &str) -> String {
             let text = String::from_utf8_lossy(bytes);
             match text.trim().parse::<i64>() {
                 Ok(parsed) => Some(parsed),
-                Err(_) => {
-                    return if matches!(kind, "timestamp" | "timestamptz") {
-                        text.replacen(' ', "T", 1)
-                    } else {
-                        text.into_owned()
-                    };
-                }
+                Err(_) => return format_temporal_text(&text, kind),
             }
         }
         _ => None,
@@ -145,27 +150,56 @@ fn format_temporal_json_value(value: ValueRef<'_>, kind: &str) -> String {
     if let Some(int_value) = integer {
         return match kind {
             "date" => format_days_to_date(int_value),
-            "time" | "timetz" => format_microseconds_to_time(int_value),
-            "timestamp" | "timestamptz" => {
+            "time" => format_microseconds_to_time(int_value),
+            "timetz" => format!(
+                "{}+00:00",
+                format_microseconds_to_time(int_value.rem_euclid(86_400_000_000))
+            ),
+            "timestamp" => format_microseconds_to_timestamp(int_value).replacen(' ', "T", 1),
+            "timestamptz" => format!(
+                "{}+00:00",
                 format_microseconds_to_timestamp(int_value).replacen(' ', "T", 1)
-            }
+            ),
             "interval" => format_interval_microseconds(int_value),
             _ => format_microseconds_to_timestamp(int_value).replacen(' ', "T", 1),
         };
     }
     match value {
-        ValueRef::Text(bytes) => {
-            let text = String::from_utf8_lossy(bytes);
-            if matches!(kind, "timestamp" | "timestamptz") {
-                text.replacen(' ', "T", 1)
-            } else {
-                text.into_owned()
-            }
-        }
+        ValueRef::Text(bytes) => format_temporal_text(&String::from_utf8_lossy(bytes), kind),
         ValueRef::Real(f) => f.to_string(),
         ValueRef::Integer(i) => i.to_string(),
         ValueRef::Blob(b) => format!("\\x{}", hex::encode(b)),
         ValueRef::Null => String::new(),
+    }
+}
+
+fn format_temporal_text(text: &str, kind: &str) -> String {
+    use crate::types::datetime_utils::format_microseconds_to_time;
+    match kind {
+        "timestamp" => text.replacen(' ', "T", 1),
+        "timestamptz" => {
+            let normalized = text.replacen(' ', "T", 1);
+            if normalized.contains('+') || normalized.matches('-').count() > 2 {
+                normalized
+            } else {
+                format!("{normalized}+00:00")
+            }
+        }
+        "time" => text.to_string(),
+        "timetz" => crate::types::value_converter::ValueConverter::pg_to_sqlite(
+            text,
+            crate::types::PgType::Timetz,
+        )
+        .ok()
+        .and_then(|stored| stored.parse::<i64>().ok())
+        .map(|micros| {
+            format!(
+                "{}+00:00",
+                format_microseconds_to_time(micros.rem_euclid(86_400_000_000))
+            )
+        })
+        .unwrap_or_else(|| text.to_string()),
+        _ => text.to_string(),
     }
 }
 
@@ -274,23 +308,12 @@ pub fn register_json_functions(conn: &Connection) -> Result<()> {
     conn.create_scalar_function(
         "__pgsqlite_json_raw",
         1,
-        FunctionFlags::SQLITE_UTF8,
-        |ctx| {
-            match ctx.get_raw(0) {
-                ValueRef::Null => Ok(None),
-                ValueRef::Text(bytes) => {
-                    if bytes.starts_with(RAW_JSON_PREFIX.as_bytes()) {
-                        Ok(Some(String::from_utf8_lossy(bytes).into_owned()))
-                    } else {
-                        Ok(Some(format!(
-                            "{RAW_JSON_PREFIX}{}",
-                            String::from_utf8_lossy(bytes)
-                        )))
-                    }
-                }
-                ValueRef::Integer(value) => Ok(Some(format!("{RAW_JSON_PREFIX}{value}"))),
-                ValueRef::Real(value) => Ok(Some(format!("{RAW_JSON_PREFIX}{value}"))),
-                ValueRef::Blob(_) => Ok(None),
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_RESULT_SUBTYPE,
+        |ctx| -> Result<(rusqlite::functions::SqlFnArg, rusqlite::functions::SubType)> {
+            if matches!(ctx.get_raw(0), ValueRef::Null) {
+                Ok((ctx.get_arg(0), None))
+            } else {
+                Ok((ctx.get_arg(0), Some(RAW_JSON_SUBTYPE)))
             }
         },
     )?;
@@ -305,13 +328,13 @@ pub fn register_json_functions(conn: &Connection) -> Result<()> {
     conn.create_scalar_function(
         "json_build_array",
         -1,
-        FunctionFlags::SQLITE_UTF8,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_SUBTYPE,
         json_build_array_impl,
     )?;
     conn.create_scalar_function(
         "jsonb_build_array",
         -1,
-        FunctionFlags::SQLITE_UTF8,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_SUBTYPE,
         json_build_array_impl,
     )?;
 
@@ -369,7 +392,7 @@ pub fn register_json_functions(conn: &Connection) -> Result<()> {
     conn.create_scalar_function(
         "json_build_object",
         -1,
-        FunctionFlags::SQLITE_UTF8,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_SUBTYPE,
         json_build_object_impl,
     )?;
     
@@ -1258,9 +1281,9 @@ fn register_json_object_agg(conn: &Connection) -> Result<()> {
                 }
                 rusqlite::types::ValueRef::Text(s) => {
                     let text = std::str::from_utf8(s).unwrap_or("");
-                    if let Some(raw) = text.strip_prefix(RAW_JSON_PREFIX) {
-                        serde_json::from_str(raw)
-                            .unwrap_or_else(|_| JsonValue::String(raw.to_string()))
+                    if ctx.get_subtype(1) == RAW_JSON_SUBTYPE {
+                        serde_json::from_str(text)
+                            .unwrap_or_else(|_| JsonValue::String(text.to_string()))
                     } else {
                         // For json_object_agg, treat text as literal strings (not JSON)
                         JsonValue::String(text.to_string())
@@ -1291,7 +1314,7 @@ fn register_json_object_agg(conn: &Connection) -> Result<()> {
     conn.create_aggregate_function(
         "json_object_agg",
         2,
-        FunctionFlags::SQLITE_UTF8,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_SUBTYPE,
         JsonObjectAgg,
     )?;
     
@@ -1336,9 +1359,9 @@ fn register_jsonb_object_agg(conn: &Connection) -> Result<()> {
                 }
                 rusqlite::types::ValueRef::Text(s) => {
                     let text = std::str::from_utf8(s).unwrap_or("");
-                    if let Some(raw) = text.strip_prefix(RAW_JSON_PREFIX) {
-                        serde_json::from_str(raw)
-                            .unwrap_or_else(|_| JsonValue::String(raw.to_string()))
+                    if ctx.get_subtype(1) == RAW_JSON_SUBTYPE {
+                        serde_json::from_str(text)
+                            .unwrap_or_else(|_| JsonValue::String(text.to_string()))
                     } else {
                         // For jsonb_object_agg, try to parse as JSON first, if it fails treat as string
                         serde_json::from_str(text)
@@ -1370,7 +1393,7 @@ fn register_jsonb_object_agg(conn: &Connection) -> Result<()> {
     conn.create_aggregate_function(
         "jsonb_object_agg",
         2,
-        FunctionFlags::SQLITE_UTF8,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_SUBTYPE,
         JsonbObjectAgg,
     )?;
     

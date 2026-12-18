@@ -61,7 +61,11 @@ async fn to_json_converts_literals_and_typed_columns() {
     );
     assert_eq!(
         raw_scalar(client, "SELECT to_json(ts) FROM typed_json WHERE id = 1").await,
-        "\"2024-01-15T14:30:45\""
+        "\"2024-01-15T14:30:45+00:00\""
+    );
+    assert_eq!(
+        raw_scalar(client, "SELECT to_json(TIMETZ '14:30:45+02:00')").await,
+        "\"12:30:45+00:00\""
     );
     assert_eq!(
         raw_scalar(client, "SELECT to_json(j) FROM typed_json WHERE id = 1").await,
@@ -79,6 +83,14 @@ async fn to_json_converts_literals_and_typed_columns() {
         raw_scalar(client, "SELECT to_json(DATE '2024-01-15')").await,
         "\"2024-01-15\""
     );
+    let control_text = raw_scalar(
+        client,
+        "SELECT json_build_object('v', CAST(char(30) || 'false' AS TEXT))",
+    )
+    .await;
+    let control_value: serde_json::Value = serde_json::from_str(&control_text).unwrap();
+    assert_eq!(control_value, serde_json::json!({"v": "\u{001e}false"}));
+
     let literal_object = raw_scalar(
         client,
         "SELECT json_build_object('b', true, 'a', ARRAY[1,2,3])",
@@ -102,7 +114,7 @@ async fn json_build_object_embeds_typed_values() {
     let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(value["b"], serde_json::json!(true));
     assert_eq!(value["d"], serde_json::json!("2024-01-15"));
-    assert_eq!(value["ts"], serde_json::json!("2024-01-15T14:30:45"));
+    assert_eq!(value["ts"], serde_json::json!("2024-01-15T14:30:45+00:00"));
     assert_eq!(value["j"], serde_json::json!({"a": 1}));
     assert_eq!(value["a"], serde_json::json!([1, 2, 3]));
 
@@ -174,7 +186,7 @@ async fn json_build_array_and_object_agg_convert_typed_values() {
     )
     .await;
     let agg_ts: serde_json::Value = serde_json::from_str(&agg_ts).unwrap();
-    assert_eq!(agg_ts, serde_json::json!({"ts": "2024-01-15T14:30:45"}));
+    assert_eq!(agg_ts, serde_json::json!({"ts": "2024-01-15T14:30:45+00:00"}));
 
     let jsonb_agg = raw_scalar(
         client,
@@ -193,7 +205,7 @@ async fn json_build_array_and_object_agg_convert_typed_values() {
     let row: serde_json::Value = serde_json::from_str(&row).unwrap();
     assert_eq!(row["active"], serde_json::json!(true));
     assert_eq!(row["d"], serde_json::json!("2024-01-15"));
-    assert_eq!(row["ts"], serde_json::json!("2024-01-15T14:30:45"));
+    assert_eq!(row["ts"], serde_json::json!("2024-01-15T14:30:45+00:00"));
     assert_eq!(row["j"], serde_json::json!({"a": 1}));
     assert_eq!(row["arr"], serde_json::json!([1, 2, 3]));
 }
