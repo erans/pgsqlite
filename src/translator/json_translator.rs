@@ -251,6 +251,11 @@ fn normalize_braced_list(inner: &str) -> String {
                     current.clear();
                     token_quoted = false;
                 }
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        current.push(next);
+                    }
+                }
                 _ => current.push(c),
             }
         }

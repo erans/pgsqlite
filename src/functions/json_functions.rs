@@ -301,6 +301,11 @@ fn parse_pg_text_list_entries(inner: &str) -> Vec<(String, bool)> {
                     current.clear();
                     saw_quote = false;
                 }
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        current.push(next);
+                    }
+                }
                 _ => current.push(c),
             }
         }

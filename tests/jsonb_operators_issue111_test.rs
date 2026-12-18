@@ -244,6 +244,10 @@ async fn jsonb_path_operators_work_on_literals() {
         raw_scalar(client, "SELECT '{\" a \":1}'::jsonb #> '{\" a \"}'").await,
         "1"
     );
+    assert_eq!(
+        raw_scalar(client, "SELECT '{\"a,b\":1}'::jsonb #> '{a\\,b}'").await,
+        "1"
+    );
     let json_null_text = raw_scalar(
         client,
         "SELECT CASE WHEN ('{\"a\":null}'::jsonb #>> '{a}') IS NULL THEN 't' ELSE 'f' END",
@@ -279,6 +283,17 @@ async fn jsonb_path_operators_work_on_literals() {
         .unwrap();
     let index_row = client.query(&index_stmt, &[&0i32]).await.unwrap();
     assert_eq!(index_row[0].get::<_, String>(0), "a");
+
+    let json_result_stmt = client
+        .prepare_typed(
+            "SELECT data -> $1 FROM jsonb_array_data",
+            &[tokio_postgres::types::Type::INT4],
+        )
+        .await
+        .unwrap();
+    let json_result_row = client.query(&json_result_stmt, &[&1i32]).await.unwrap();
+    let json_result: serde_json::Value = json_result_row[0].get(0);
+    assert_eq!(json_result, serde_json::json!("b"));
 }
 
 #[tokio::test]

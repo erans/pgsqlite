@@ -746,6 +746,15 @@ impl ExtendedQueryHandler {
                                 // First priority: Check if this column has an explicit cast
                                 if let Some(cast_type) = cast_info.get(&i) {
                                     Self::cast_type_to_oid(cast_type)
+                                } else if let Some(oid) = infer_json_operator_result_oid(
+                                    &cleaned_query,
+                                    i,
+                                    db,
+                                    &session.id,
+                                )
+                                .await
+                                {
+                                    oid
                                 }
                                 // For parameter columns (NULL from SELECT $1), try to match with parameters
                                 else if col_name == "NULL" || (col_name == "?column?" && is_simple_param_select) {
@@ -7631,6 +7640,51 @@ fn format_array_interval(months: i32, days: i32, micros: i64) -> String {
         parts.push(format!("{sign}{time}"));
     }
     parts.join(" ")
+}
+
+async fn infer_json_operator_result_oid(
+    query: &str,
+    column_index: usize,
+    db: &Arc<DbHandler>,
+    session_id: &uuid::Uuid,
+) -> Option<i32> {
+    use sqlparser::ast::{BinaryOperator, Expr, SelectItem, SetExpr, Statement};
+    let statements = sqlparser::parser::Parser::parse_sql(
+        &sqlparser::dialect::PostgreSqlDialect {},
+        query,
+    )
+    .ok()?;
+    let Statement::Query(parsed_query) = statements.first()? else {
+        return None;
+    };
+    let SetExpr::Select(select) = &*parsed_query.body else {
+        return None;
+    };
+    let expr = match select.projection.get(column_index)? {
+        SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => expr,
+        _ => return None,
+    };
+    let Expr::BinaryOp { left, op, .. } = expr else {
+        return None;
+    };
+    if !matches!(op, BinaryOperator::Arrow | BinaryOperator::HashArrow) {
+        return None;
+    }
+    let left = (**left).clone();
+    let parsed_query = parsed_query.clone();
+    let pg_type = db
+        .with_session_connection(session_id, |conn| {
+            let mut resolver = crate::rewriter::ExpressionTypeResolver::new(conn);
+            let context = resolver.build_context(&parsed_query);
+            Ok(resolver.resolve_expr_type(&left, &context))
+        })
+        .await
+        .ok()?;
+    Some(match pg_type {
+        crate::types::PgType::Json => crate::types::PgType::Json.to_oid(),
+        crate::types::PgType::Jsonb => crate::types::PgType::Jsonb.to_oid(),
+        _ => crate::types::PgType::Json.to_oid(),
+    })
 }
 
 #[cfg(test)]
