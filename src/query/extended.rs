@@ -3500,11 +3500,8 @@ impl ExtendedQueryHandler {
                                     
                                     // Convert PostgreSQL microseconds to Unix microseconds
                                     const PG_EPOCH_OFFSET: i64 = 946684800 * 1_000_000; // microseconds between 1970-01-01 and 2000-01-01
-                                    let unix_micros = match pg_micros {
-                                        i64::MAX => i64::MAX,
-                                        i64::MIN => i64::MIN,
-                                        _ => pg_micros.saturating_add(PG_EPOCH_OFFSET),
-                                    };
+                                    let unix_micros = unix_micros_from_pg_timestamp(pg_micros, PG_EPOCH_OFFSET)
+                                        .map_err(PgSqliteError::InvalidParameter)?;
                                     
                                     info!("Decoded binary timestamp parameter {}: {} PG microseconds = {} Unix microseconds", 
                                           i + 1, pg_micros, unix_micros);
@@ -3537,11 +3534,8 @@ impl ExtendedQueryHandler {
                                 // date - int4 days since 2000-01-01; pgsqlite stores days since 1970-01-01
                                 if bytes.len() == 4 {
                                     let days = i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-                                    let unix_days: i64 = match days {
-                                        i32::MAX => i64::MAX / 86_400_000_000,
-                                        i32::MIN => i64::MIN / 86_400_000_000,
-                                        _ => i64::from(days) + 10_957,
-                                    };
+                                    let unix_days = unix_days_from_pg_date(days)
+                                        .map_err(PgSqliteError::InvalidParameter)?;
                                     info!("Decoded binary date parameter {}: {} days (Unix {})", i + 1, days, unix_days);
                                     unix_days.to_string()
                                 } else {
@@ -6897,6 +6891,39 @@ fn is_bare_aggregate_candidate(col_lower: &str) -> bool {
         || col_lower == "sum" || col_lower == "avg"
 }
 
+fn unix_days_from_pg_date(days: i32) -> Result<i64, String> {
+    const DATE_INFINITY_MAX: i64 = i64::MAX / 86_400_000_000;
+    const DATE_INFINITY_MIN: i64 = i64::MIN / 86_400_000_000;
+    match days {
+        i32::MAX => Ok(DATE_INFINITY_MAX),
+        i32::MIN => Ok(DATE_INFINITY_MIN),
+        _ => {
+            let unix = i64::from(days) + 10_957;
+            if unix >= DATE_INFINITY_MAX || unix <= DATE_INFINITY_MIN {
+                Err("date outside supported internal range".to_string())
+            } else {
+                Ok(unix)
+            }
+        }
+    }
+}
+
+fn unix_micros_from_pg_timestamp(pg_micros: i64, epoch_offset: i64) -> Result<i64, String> {
+    match pg_micros {
+        i64::MAX | i64::MIN => Ok(pg_micros),
+        _ => {
+            let unix = pg_micros
+                .checked_add(epoch_offset)
+                .ok_or_else(|| "timestamp outside supported internal range".to_string())?;
+            if unix == i64::MAX || unix == i64::MIN {
+                Err("timestamp outside supported internal range".to_string())
+            } else {
+                Ok(unix)
+            }
+        }
+    }
+}
+
 fn decode_pg_binary_array(bytes: &[u8]) -> Result<serde_json::Value, String> {
     fn read_i32(bytes: &[u8], pos: &mut usize) -> Result<i32, String> {
         let end = *pos + 4;
@@ -6948,11 +6975,7 @@ fn decode_pg_binary_array(bytes: &[u8]) -> Result<serde_json::Value, String> {
             }
             1082 if data.len() == 4 => {
                 let days = i32::from_be_bytes(data.try_into().map_err(|_| "bad date".to_string())?);
-                let unix_days = match days {
-                    i32::MAX => i64::MAX / 86_400_000_000,
-                    i32::MIN => i64::MIN / 86_400_000_000,
-                    _ => i64::from(days) + 10_957,
-                };
+                let unix_days = unix_days_from_pg_date(days)?;
                 serde_json::Value::String(crate::types::datetime_utils::format_days_to_date(unix_days))
             }
             1083 if data.len() == 8 => {
@@ -6972,14 +6995,14 @@ fn decode_pg_binary_array(bytes: &[u8]) -> Result<serde_json::Value, String> {
             }
             1114 | 1184 if data.len() == 8 => {
                 let micros = i64::from_be_bytes(data.try_into().map_err(|_| "bad timestamp".to_string())?);
-                let formatted = match micros {
-                    i64::MAX => "infinity".to_string(),
-                    i64::MIN => "-infinity".to_string(),
-                    _ => {
-                        let unix = micros.saturating_add(946_684_800_000_000);
-                        crate::types::datetime_utils::format_microseconds_to_timestamp(unix)
-                            .replacen(' ', "T", 1)
-                    }
+                let unix = unix_micros_from_pg_timestamp(micros, 946_684_800_000_000)?;
+                let formatted = if unix == i64::MAX {
+                    "infinity".to_string()
+                } else if unix == i64::MIN {
+                    "-infinity".to_string()
+                } else {
+                    crate::types::datetime_utils::format_microseconds_to_timestamp(unix)
+                        .replacen(' ', "T", 1)
                 };
                 serde_json::Value::String(
                     if elem_oid == 1184 && !formatted.ends_with("infinity") {
@@ -7238,6 +7261,9 @@ mod tests {
         let mut trailing = element_array(23, &1i32.to_be_bytes());
         trailing.push(0);
         assert!(super::decode_pg_binary_array(&trailing).is_err());
+
+        assert!(super::unix_days_from_pg_date(i32::MAX - 1).is_err());
+        assert!(super::unix_micros_from_pg_timestamp(i64::MAX - 1, 946_684_800_000_000).is_err());
     }
 
     #[test]

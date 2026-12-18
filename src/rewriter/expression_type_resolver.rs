@@ -133,7 +133,7 @@ impl<'a> ExpressionTypeResolver<'a> {
                         let table_name = match name {
                             SelectItemQualifiedWildcardKind::ObjectName(obj_name) => {
                                 obj_name.0.last().map(|p| match p {
-                                    ObjectNamePart::Identifier(i) => i.value.clone(),
+                                    ObjectNamePart::Identifier(i) => normalize_ident(i),
                                 }).unwrap_or_default()
                             }
                             SelectItemQualifiedWildcardKind::Expr(_) => String::new(),
@@ -628,6 +628,32 @@ impl<'a> ExpressionTypeResolver<'a> {
             "ARRAY_POSITIONS" => PgType::Int4Array,
             "ARRAY_TO_STRING" => PgType::Text,
             "STRING_TO_ARRAY" => PgType::TextArray,
+            "COALESCE" | "IFNULL" => {
+                if let FunctionArguments::List(list) = &func.args {
+                    let mut result = PgType::Text;
+                    for arg in &list.args {
+                        if let FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) = arg {
+                            let arg_type = self.resolve_expr_type(expr, context);
+                            if arg_type != PgType::Text {
+                                result = arg_type;
+                                break;
+                            }
+                        }
+                    }
+                    result
+                } else {
+                    PgType::Text
+                }
+            }
+            "NULLIF" => {
+                if let FunctionArguments::List(list) = &func.args
+                    && let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(expr))) = list.args.first()
+                {
+                    self.resolve_expr_type(expr, context)
+                } else {
+                    PgType::Text
+                }
+            }
             "UNNEST" => PgType::Text, // Simplified scalar version
             // Array operators (these are handled differently but included for completeness)
             "ARRAY_CONTAINS" | "ARRAY_CONTAINED" | "ARRAY_OVERLAP" => PgType::Bool,

@@ -174,6 +174,23 @@ async fn json_build_object_embeds_typed_values() {
     let cte_wildcard: serde_json::Value = serde_json::from_str(&cte_wildcard).unwrap();
     assert_eq!(cte_wildcard, serde_json::json!({"b": true}));
 
+    let qualified_wildcard = raw_scalar(
+        client,
+        "WITH a AS (SELECT active FROM typed_json WHERE id = 1), \
+         b AS (SELECT A.* FROM a AS A) SELECT json_build_object('b', active) FROM b",
+    )
+    .await;
+    let qualified_wildcard: serde_json::Value = serde_json::from_str(&qualified_wildcard).unwrap();
+    assert_eq!(qualified_wildcard, serde_json::json!({"b": true}));
+
+    let coalesce_bool = raw_scalar(
+        client,
+        "SELECT json_build_object('b', COALESCE(active, false)) FROM typed_json WHERE id = 1",
+    )
+    .await;
+    let coalesce_bool: serde_json::Value = serde_json::from_str(&coalesce_bool).unwrap();
+    assert_eq!(coalesce_bool, serde_json::json!({"b": true}));
+
     let null_object = raw_scalar(
         client,
         "SELECT json_build_object('b', CAST(NULL AS BOOLEAN))",
@@ -342,6 +359,15 @@ async fn dml_returning_converts_typed_values() {
         updated,
         serde_json::json!({"active": false, "d": "2024-01-15"})
     );
+
+    let quoted = raw_scalar(
+        client,
+        "UPDATE \"typed_json\" SET active = true WHERE id = 1 \
+         RETURNING json_build_object('b', active)",
+    )
+    .await;
+    let quoted: serde_json::Value = serde_json::from_str(&quoted).unwrap();
+    assert_eq!(quoted, serde_json::json!({"b": true}));
 }
 
 #[tokio::test]

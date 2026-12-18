@@ -240,9 +240,12 @@ impl VisitorMut for JsonValueRewriter<'_> {
                 if let TableObject::TableName(name) = &insert.table {
                     let table_name = object_name_lower(name);
                     if let Some(alias) = &insert.table_alias {
-                        context
-                            .table_aliases
-                            .insert(alias.value.to_ascii_lowercase(), table_name.clone());
+                        let alias_name = if alias.quote_style.is_some() {
+                            alias.value.clone()
+                        } else {
+                            alias.value.to_ascii_lowercase()
+                        };
+                        context.table_aliases.insert(alias_name, table_name.clone());
                     }
                     context.default_table = Some(table_name);
                 }
@@ -307,8 +310,14 @@ fn object_name_lower(name: &ObjectName) -> String {
     name.0
         .last()
         .and_then(ObjectNamePart::as_ident)
-        .map(|ident| ident.value.to_ascii_lowercase())
-        .unwrap_or_else(|| name.to_string().to_ascii_lowercase())
+        .map(|ident| {
+            if ident.quote_style.is_some() {
+                ident.value.clone()
+            } else {
+                ident.value.to_ascii_lowercase()
+            }
+        })
+        .unwrap_or_else(|| name.to_string())
 }
 
 fn lower_typed_string(expr: &Expr) -> Expr {
