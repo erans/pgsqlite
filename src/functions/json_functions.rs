@@ -327,12 +327,6 @@ pub(crate) fn parse_pg_text_list_entries(inner: &str) -> Vec<(String, bool)> {
     values
 }
 
-fn parse_pg_text_list(inner: &str) -> Vec<String> {
-    parse_pg_text_list_entries(inner)
-        .into_iter()
-        .map(|(value, _)| value)
-        .collect()
-}
 
 pub(crate) fn parse_json_or_pg_array_typed(
     text: &str,
