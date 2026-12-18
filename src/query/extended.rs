@@ -3474,7 +3474,11 @@ impl ExtendedQueryHandler {
                                     
                                     // Convert PostgreSQL microseconds to Unix microseconds
                                     const PG_EPOCH_OFFSET: i64 = 946684800 * 1_000_000; // microseconds between 1970-01-01 and 2000-01-01
-                                    let unix_micros = pg_micros + PG_EPOCH_OFFSET;
+                                    let unix_micros = match pg_micros {
+                                        i64::MAX => i64::MAX,
+                                        i64::MIN => i64::MIN,
+                                        _ => pg_micros.saturating_add(PG_EPOCH_OFFSET),
+                                    };
                                     
                                     info!("Decoded binary timestamp parameter {}: {} PG microseconds = {} Unix microseconds", 
                                           i + 1, pg_micros, unix_micros);
@@ -3507,7 +3511,11 @@ impl ExtendedQueryHandler {
                                 // date - int4 days since 2000-01-01; pgsqlite stores days since 1970-01-01
                                 if bytes.len() == 4 {
                                     let days = i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-                                    let unix_days = days + 10_957;
+                                    let unix_days: i64 = match days {
+                                        i32::MAX => i64::MAX / 86_400_000_000,
+                                        i32::MIN => i64::MIN / 86_400_000_000,
+                                        _ => i64::from(days) + 10_957,
+                                    };
                                     info!("Decoded binary date parameter {}: {} days (Unix {})", i + 1, days, unix_days);
                                     unix_days.to_string()
                                 } else {
@@ -3540,14 +3548,24 @@ impl ExtendedQueryHandler {
                                 }
                             }
                             t if t == PgType::Time.to_oid() || t == PgType::Timetz.to_oid() => {
-                                // time - int8 microseconds since midnight
-                                if bytes.len() == 8 {
+                                // time is int8 microseconds; timetz adds an int4 zone offset (12 bytes)
+                                if bytes.len() == 8 || (t == PgType::Timetz.to_oid() && bytes.len() == 12) {
                                     let micros = i64::from_be_bytes([
                                         bytes[0], bytes[1], bytes[2], bytes[3],
                                         bytes[4], bytes[5], bytes[6], bytes[7]
                                     ]);
-                                    info!("Decoded binary time parameter {}: {} microseconds", i + 1, micros);
-                                    micros.to_string()
+                                    if t == PgType::Timetz.to_oid() && bytes.len() == 12 {
+                                        let zone = i32::from_be_bytes([
+                                            bytes[8], bytes[9], bytes[10], bytes[11]
+                                        ]);
+                                        let utc_micros = micros
+                                            .saturating_add(i64::from(zone).saturating_mul(1_000_000));
+                                        info!("Decoded binary timetz parameter {}: {} microseconds zone {} -> {}", i + 1, micros, zone, utc_micros);
+                                        utc_micros.rem_euclid(86_400_000_000).to_string()
+                                    } else {
+                                        info!("Decoded binary time parameter {}: {} microseconds", i + 1, micros);
+                                        micros.to_string()
+                                    }
                                 } else {
                                     format!("X'{}'", hex::encode(bytes))
                                 }
@@ -6901,33 +6919,46 @@ fn decode_pg_binary_array(bytes: &[u8]) -> Result<serde_json::Value, String> {
             }
             1082 if data.len() == 4 => {
                 let days = i32::from_be_bytes(data.try_into().map_err(|_| "bad date".to_string())?);
-                serde_json::Value::String(crate::types::datetime_utils::format_days_to_date(
-                    i64::from(days) + 10_957,
-                ))
+                let unix_days = match days {
+                    i32::MAX => i64::MAX / 86_400_000_000,
+                    i32::MIN => i64::MIN / 86_400_000_000,
+                    _ => i64::from(days) + 10_957,
+                };
+                serde_json::Value::String(crate::types::datetime_utils::format_days_to_date(unix_days))
             }
             1083 if data.len() == 8 => {
                 let micros = i64::from_be_bytes(data.try_into().map_err(|_| "bad time".to_string())?);
                 serde_json::Value::String(crate::types::datetime_utils::format_microseconds_to_time(micros))
             }
-            1266 if data.len() == 8 => {
-                let micros = i64::from_be_bytes(data.try_into().map_err(|_| "bad timetz".to_string())?);
+            1266 if data.len() == 12 => {
+                let micros = i64::from_be_bytes(data[0..8].try_into().map_err(|_| "bad timetz".to_string())?);
+                let zone = i32::from_be_bytes(data[8..12].try_into().map_err(|_| "bad timetz zone".to_string())?);
+                let utc_micros = micros.saturating_add(i64::from(zone).saturating_mul(1_000_000));
                 serde_json::Value::String(format!(
                     "{}+00:00",
                     crate::types::datetime_utils::format_microseconds_to_time(
-                        micros.rem_euclid(86_400_000_000)
+                        utc_micros.rem_euclid(86_400_000_000)
                     )
                 ))
             }
             1114 | 1184 if data.len() == 8 => {
-                let micros = i64::from_be_bytes(data.try_into().map_err(|_| "bad timestamp".to_string())?)
-                    + 946_684_800_000_000;
-                let formatted = crate::types::datetime_utils::format_microseconds_to_timestamp(micros)
-                    .replacen(' ', "T", 1);
-                serde_json::Value::String(if elem_oid == 1184 {
-                    format!("{formatted}+00:00")
-                } else {
-                    formatted
-                })
+                let micros = i64::from_be_bytes(data.try_into().map_err(|_| "bad timestamp".to_string())?);
+                let formatted = match micros {
+                    i64::MAX => "infinity".to_string(),
+                    i64::MIN => "-infinity".to_string(),
+                    _ => {
+                        let unix = micros.saturating_add(946_684_800_000_000);
+                        crate::types::datetime_utils::format_microseconds_to_timestamp(unix)
+                            .replacen(' ', "T", 1)
+                    }
+                };
+                serde_json::Value::String(
+                    if elem_oid == 1184 && !formatted.ends_with("infinity") {
+                        format!("{formatted}+00:00")
+                    } else {
+                        formatted
+                    },
+                )
             }
             1700 => {
                 let decimal = DecimalHandler::decode_numeric(data)
@@ -7132,6 +7163,30 @@ mod tests {
         // Aliased non-aggregate upper(name) AS count must NOT be int8.
         assert!(!count_backstop_applies("count", "SELECT upper(name) AS count FROM t"));
         assert!(!count_backstop_applies("count", "SELECT max(x) AS count FROM t"));
+    }
+
+    #[test]
+    fn binary_array_temporal_edge_cases_decode() {
+        fn element_array(elem_oid: i32, elem: &[u8]) -> Vec<u8> {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(&1i32.to_be_bytes());
+            bytes.extend_from_slice(&0i32.to_be_bytes());
+            bytes.extend_from_slice(&elem_oid.to_be_bytes());
+            bytes.extend_from_slice(&1i32.to_be_bytes());
+            bytes.extend_from_slice(&1i32.to_be_bytes());
+            bytes.extend_from_slice(&(elem.len() as i32).to_be_bytes());
+            bytes.extend_from_slice(elem);
+            bytes
+        }
+        let ts_inf = super::decode_pg_binary_array(&element_array(1184, &i64::MAX.to_be_bytes())).unwrap();
+        assert_eq!(ts_inf, serde_json::json!(["infinity"]));
+        let date_inf = super::decode_pg_binary_array(&element_array(1082, &i32::MAX.to_be_bytes())).unwrap();
+        assert_eq!(date_inf, serde_json::json!(["infinity"]));
+        let mut timetz = Vec::new();
+        timetz.extend_from_slice(&(14i64 * 3_600_000_000).to_be_bytes());
+        timetz.extend_from_slice(&(-7200i32).to_be_bytes());
+        let timetz_value = super::decode_pg_binary_array(&element_array(1266, &timetz)).unwrap();
+        assert_eq!(timetz_value, serde_json::json!(["12:00:00+00:00"]));
     }
 
     #[test]

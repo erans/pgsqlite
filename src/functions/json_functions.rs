@@ -156,10 +156,14 @@ fn format_temporal_json_value(value: ValueRef<'_>, kind: &str) -> String {
                 format_microseconds_to_time(int_value.rem_euclid(86_400_000_000))
             ),
             "timestamp" => format_microseconds_to_timestamp(int_value).replacen(' ', "T", 1),
-            "timestamptz" => format!(
-                "{}+00:00",
-                format_microseconds_to_timestamp(int_value).replacen(' ', "T", 1)
-            ),
+            "timestamptz" => {
+                let formatted = format_microseconds_to_timestamp(int_value).replacen(' ', "T", 1);
+                if formatted.ends_with("infinity") {
+                    formatted
+                } else {
+                    format!("{formatted}+00:00")
+                }
+            }
             "interval" => format_interval_microseconds(int_value),
             _ => format_microseconds_to_timestamp(int_value).replacen(' ', "T", 1),
         };
@@ -179,7 +183,10 @@ fn format_temporal_text(text: &str, kind: &str) -> String {
         "timestamp" => text.replacen(' ', "T", 1),
         "timestamptz" => {
             let normalized = text.replacen(' ', "T", 1);
-            if normalized.contains('+') || normalized.matches('-').count() > 2 {
+            if normalized.ends_with("infinity")
+                || normalized.contains('+')
+                || normalized.matches('-').count() > 2
+            {
                 normalized
             } else {
                 format!("{normalized}+00:00")
@@ -1928,6 +1935,20 @@ mod tests {
         assert!(!not_contains);
     }
     
+    #[test]
+    fn test_temporal_infinity_has_no_utc_suffix() {
+        let conn = Connection::open_in_memory().unwrap();
+        register_json_functions(&conn).unwrap();
+        let val: String = conn
+            .query_row(
+                "SELECT __pgsqlite_json_value(?, 'timestamptz')",
+                [i64::MAX],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(val, "\"infinity\"");
+    }
+
     #[test]
     fn test_interval_format_handles_i64_min() {
         let formatted = format_interval_microseconds(i64::MIN);

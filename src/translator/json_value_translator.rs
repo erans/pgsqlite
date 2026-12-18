@@ -268,8 +268,17 @@ impl VisitorMut for JsonValueRewriter<'_> {
     }
 
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
-        self.context_stack.push(std::mem::take(&mut self.context));
-        self.context = self.resolver.build_context(query);
+        let parent = std::mem::take(&mut self.context);
+        self.context_stack.push(parent.clone());
+        let child = self.resolver.build_context(query);
+        let mut merged = parent;
+        merged.table_aliases.extend(child.table_aliases);
+        merged.cte_columns.extend(child.cte_columns);
+        merged.derived_table_columns.extend(child.derived_table_columns);
+        if child.default_table.is_some() {
+            merged.default_table = child.default_table;
+        }
+        self.context = merged;
         ControlFlow::Continue(())
     }
 

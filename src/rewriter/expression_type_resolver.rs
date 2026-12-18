@@ -94,8 +94,13 @@ impl<'a> ExpressionTypeResolver<'a> {
         
         // Analyze the CTE query to determine column types
         if let SetExpr::Select(select) = &*cte.query.body {
-            // Build a temporary context for the CTE
-            let mut cte_context = QueryContext::default();
+            // Build a temporary context for the CTE, inheriting earlier CTEs.
+            let mut cte_context = QueryContext {
+                cte_columns: context.cte_columns.clone(),
+                table_aliases: context.table_aliases.clone(),
+                derived_table_columns: context.derived_table_columns.clone(),
+                default_table: None,
+            };
             
             // Process tables in the CTE
             for table in &select.from {
