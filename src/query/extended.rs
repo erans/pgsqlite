@@ -6945,29 +6945,18 @@ fn decode_pg_binary_array(bytes: &[u8]) -> Result<serde_json::Value, String> {
         Ok(i32::from_be_bytes(data.try_into().map_err(|_| "invalid array header".to_string())?))
     }
 
-    fn read_element(bytes: &[u8], pos: &mut usize, elem_oid: i32) -> Result<serde_json::Value, String> {
-        let len = read_i32(bytes, pos)?;
-        if len == -1 {
-            return Ok(serde_json::Value::Null);
-        }
-        if len < -1 {
-            return Err("invalid negative array element length".to_string());
-        }
-        let len = len as usize;
-        let end = *pos + len;
-        let data = bytes.get(*pos..end).ok_or_else(|| "truncated array element".to_string())?;
-        *pos = end;
-        let value = match elem_oid {
-            16 if data.len() == 1 => serde_json::Value::Bool(data[0] != 0),
-            21 if data.len() == 2 => serde_json::json!(i16::from_be_bytes(data.try_into().map_err(|_| "bad int2".to_string())?)),
-            23 if data.len() == 4 => serde_json::json!(i32::from_be_bytes(data.try_into().map_err(|_| "bad int4".to_string())?)),
-            20 if data.len() == 8 => serde_json::json!(i64::from_be_bytes(data.try_into().map_err(|_| "bad int8".to_string())?)),
-            700 if data.len() == 4 => serde_json::json!(f32::from_be_bytes(data.try_into().map_err(|_| "bad float4".to_string())?)),
-            701 if data.len() == 8 => serde_json::json!(f64::from_be_bytes(data.try_into().map_err(|_| "bad float8".to_string())?)),
-            25 | 1043 | 1042 | 18 | 19 => serde_json::Value::String(
+    fn decode_scalar(elem_oid: i32, data: &[u8]) -> Result<serde_json::Value, String> {
+        match elem_oid {
+            16 if data.len() == 1 => Ok(serde_json::Value::Bool(data[0] != 0)),
+            21 if data.len() == 2 => Ok(serde_json::json!(i16::from_be_bytes(data.try_into().map_err(|_| "bad int2".to_string())?))),
+            23 if data.len() == 4 => Ok(serde_json::json!(i32::from_be_bytes(data.try_into().map_err(|_| "bad int4".to_string())?))),
+            20 if data.len() == 8 => Ok(serde_json::json!(i64::from_be_bytes(data.try_into().map_err(|_| "bad int8".to_string())?))),
+            700 if data.len() == 4 => Ok(serde_json::json!(f32::from_be_bytes(data.try_into().map_err(|_| "bad float4".to_string())?))),
+            701 if data.len() == 8 => Ok(serde_json::json!(f64::from_be_bytes(data.try_into().map_err(|_| "bad float8".to_string())?))),
+            25 | 1043 | 1042 | 18 | 19 => Ok(serde_json::Value::String(
                 String::from_utf8(data.to_vec()).map_err(|_| "invalid utf8".to_string())?,
-            ),
-            17 => serde_json::Value::String(format!("\\x{}", hex::encode(data))),
+            )),
+            17 => Ok(serde_json::Value::String(format!("\\x{}", hex::encode(data)))),
             2950 if data.len() == 16 => {
                 let mut uuid = String::new();
                 for (i, byte) in data.iter().enumerate() {
@@ -6976,7 +6965,7 @@ fn decode_pg_binary_array(bytes: &[u8]) -> Result<serde_json::Value, String> {
                     }
                     uuid.push_str(&format!("{byte:02x}"));
                 }
-                serde_json::Value::String(uuid)
+                Ok(serde_json::Value::String(uuid))
             }
             114 | 3802 => {
                 let raw = if elem_oid == 3802 && data.first() == Some(&1) {
@@ -6984,27 +6973,27 @@ fn decode_pg_binary_array(bytes: &[u8]) -> Result<serde_json::Value, String> {
                 } else {
                     data
                 };
-                serde_json::from_slice(raw).map_err(|_| "invalid json array element".to_string())?
+                serde_json::from_slice(raw).map_err(|_| "invalid json array element".to_string())
             }
             1082 if data.len() == 4 => {
                 let days = i32::from_be_bytes(data.try_into().map_err(|_| "bad date".to_string())?);
                 let unix_days = unix_days_from_pg_date(days)?;
-                serde_json::Value::String(crate::types::datetime_utils::format_days_to_date(unix_days))
+                Ok(serde_json::Value::String(crate::types::datetime_utils::format_days_to_date(unix_days)))
             }
             1083 if data.len() == 8 => {
                 let micros = i64::from_be_bytes(data.try_into().map_err(|_| "bad time".to_string())?);
-                serde_json::Value::String(crate::types::datetime_utils::format_microseconds_to_time(micros))
+                Ok(serde_json::Value::String(crate::types::datetime_utils::format_microseconds_to_time(micros)))
             }
             1266 if data.len() == 12 => {
                 let micros = i64::from_be_bytes(data[0..8].try_into().map_err(|_| "bad timetz".to_string())?);
                 let zone = i32::from_be_bytes(data[8..12].try_into().map_err(|_| "bad timetz zone".to_string())?);
                 let utc_micros = micros.saturating_add(i64::from(zone).saturating_mul(1_000_000));
-                serde_json::Value::String(format!(
+                Ok(serde_json::Value::String(format!(
                     "{}+00:00",
                     crate::types::datetime_utils::format_microseconds_to_time(
                         utc_micros.rem_euclid(86_400_000_000)
                     )
-                ))
+                )))
             }
             1114 | 1184 if data.len() == 8 => {
                 let micros = i64::from_be_bytes(data.try_into().map_err(|_| "bad timestamp".to_string())?);
@@ -7017,33 +7006,145 @@ fn decode_pg_binary_array(bytes: &[u8]) -> Result<serde_json::Value, String> {
                     crate::types::datetime_utils::format_microseconds_to_timestamp(unix)
                         .replacen(' ', "T", 1)
                 };
-                serde_json::Value::String(
+                Ok(serde_json::Value::String(
                     if elem_oid == 1184 && !formatted.ends_with("infinity") {
                         format!("{formatted}+00:00")
                     } else {
                         formatted
                     },
-                )
+                ))
             }
             1700 => {
                 let decimal = DecimalHandler::decode_numeric(data)
                     .map_err(|e| format!("invalid numeric array element: {e}"))?;
                 let text = decimal.to_string();
-                serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text))
+                Ok(serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text)))
             }
             1186 if data.len() == 16 => {
                 let micros = i64::from_be_bytes(data[0..8].try_into().map_err(|_| "bad interval".to_string())?);
                 let days = i32::from_be_bytes(data[8..12].try_into().map_err(|_| "bad interval".to_string())?);
                 let months = i32::from_be_bytes(data[12..16].try_into().map_err(|_| "bad interval".to_string())?);
-                serde_json::Value::String(format_array_interval(months, days, micros))
+                Ok(serde_json::Value::String(format_array_interval(months, days, micros)))
             }
             790 if data.len() == 8 => {
                 let cents = i64::from_be_bytes(data.try_into().map_err(|_| "bad money".to_string())?);
-                serde_json::Value::String(format!("{:.2}", cents as f64 / 100.0))
+                Ok(serde_json::Value::String(format!("{:.2}", cents as f64 / 100.0)))
             }
-            _ => return Err(format!("unsupported array element type OID {elem_oid}")),
-        };
-        Ok(value)
+            869 | 650 => {
+                if data.len() < 4 {
+                    return Err("bad inet element".to_string());
+                }
+                let family = data[0];
+                let bits = data[1];
+                let addr_len = data[3] as usize;
+                if data.len() < 4 + addr_len {
+                    return Err("truncated inet element".to_string());
+                }
+                let addr = match (family, addr_len) {
+                    (2, 4) => {
+                        let octets: [u8; 4] = data[4..8].try_into().map_err(|_| "bad ipv4".to_string())?;
+                        std::net::Ipv4Addr::from(octets).to_string()
+                    }
+                    (3, 16) => {
+                        let octets: [u8; 16] = data[4..20].try_into().map_err(|_| "bad ipv6".to_string())?;
+                        std::net::Ipv6Addr::from(octets).to_string()
+                    }
+                    _ => return Err("unsupported inet address length".to_string()),
+                };
+                Ok(serde_json::Value::String(format!("{addr}/{bits}")))
+            }
+            829 if data.len() == 6 => Ok(serde_json::Value::String(
+                data.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":"),
+            )),
+            774 if data.len() == 8 => Ok(serde_json::Value::String(
+                data.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":"),
+            )),
+            1560 | 1562 if data.len() >= 4 => {
+                let bit_len = i32::from_be_bytes(data[0..4].try_into().map_err(|_| "bad bit".to_string())?);
+                if bit_len < 0 {
+                    return Err("negative bit length".to_string());
+                }
+                let bit_len = bit_len as usize;
+                let needed = bit_len.div_ceil(8);
+                if data.len() < 4 + needed {
+                    return Err("truncated bit string".to_string());
+                }
+                let mut bits = String::with_capacity(bit_len);
+                for index in 0..bit_len {
+                    let byte = data[4 + index / 8];
+                    let mask = 0x80u8 >> (index % 8);
+                    bits.push(if byte & mask != 0 { '1' } else { '0' });
+                }
+                Ok(serde_json::Value::String(bits))
+            }
+            3904 | 3926 | 3906 if !data.is_empty() => {
+                let bound_oid = match elem_oid {
+                    3904 => 23,
+                    3926 => 20,
+                    _ => 1700,
+                };
+                decode_pg_range(data, bound_oid)
+            }
+            _ => Err(format!("unsupported array element type OID {elem_oid}")),
+        }
+    }
+
+    fn decode_pg_range(data: &[u8], bound_oid: i32) -> Result<serde_json::Value, String> {
+        fn read_bound(data: &[u8], pos: &mut usize, bound_oid: i32) -> Result<String, String> {
+            let len = i32::from_be_bytes(
+                data.get(*pos..*pos + 4)
+                    .ok_or_else(|| "truncated range bound".to_string())?
+                    .try_into()
+                    .map_err(|_| "bad range bound".to_string())?,
+            );
+            *pos += 4;
+            if len < 0 {
+                return Ok(String::new());
+            }
+            let end = *pos + len as usize;
+            let bytes = data.get(*pos..end).ok_or_else(|| "truncated range bound".to_string())?;
+            *pos = end;
+            let value = decode_scalar(bound_oid, bytes)?;
+            Ok(match value {
+                serde_json::Value::String(s) => s,
+                other => other.to_string(),
+            })
+        }
+        let flags = *data.first().ok_or_else(|| "empty range".to_string())?;
+        if flags & 0x01 != 0 {
+            return Ok(serde_json::Value::String("empty".to_string()));
+        }
+        let mut pos = 1usize;
+        let mut out = String::new();
+        if flags & (0x08 | 0x20) != 0 {
+            out.push('(');
+        } else {
+            out.push(if flags & 0x02 != 0 { '[' } else { '(' });
+            out.push_str(&read_bound(data, &mut pos, bound_oid)?);
+            out.push(',');
+        }
+        if flags & (0x10 | 0x40) != 0 {
+            out.push(')');
+        } else {
+            out.push_str(&read_bound(data, &mut pos, bound_oid)?);
+            out.push(if flags & 0x04 != 0 { ']' } else { ')' });
+        }
+        Ok(serde_json::Value::String(out))
+    }
+
+    fn read_element(bytes: &[u8], pos: &mut usize, elem_oid: i32) -> Result<serde_json::Value, String> {
+        let len = read_i32(bytes, pos)?;
+        if len == -1 {
+            return Ok(serde_json::Value::Null);
+        }
+        if len < -1 {
+            return Err("invalid negative array element length".to_string());
+        }
+        let len = len as usize;
+        let end = *pos + len;
+        let data = bytes.get(*pos..end).ok_or_else(|| "truncated array element".to_string())?;
+        *pos = end;
+        decode_scalar(elem_oid, data)
     }
 
     fn read_dimension(

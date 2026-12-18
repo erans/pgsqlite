@@ -356,6 +356,7 @@ impl<'a> ExpressionTypeResolver<'a> {
                 self.sql_type_to_pg_type(&data_type.to_string())
             }
             Expr::Array(_) => PgType::TextArray,
+            Expr::Interval(_) => PgType::Interval,
             Expr::Case { else_result, .. } => {
                 // For CASE expressions, use the type of else_result or Text
                 if let Some(else_expr) = else_result {

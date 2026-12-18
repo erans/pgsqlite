@@ -133,6 +133,16 @@ impl<'a> JsonValueRewriter<'a> {
         let Some(kind) = self.type_kind(expr) else {
             return false;
         };
+        if kind == "interval"
+            && let Some(json_literal) = interval_typed_string_json(expr)
+        {
+            let literal = string_literal(&json_literal);
+            *expr = match mode {
+                ArgumentMode::RawMarker => make_function("__pgsqlite_json_raw", vec![literal]),
+                ArgumentMode::SqliteJson => make_function("json", vec![literal]),
+            };
+            return true;
+        }
         let original = lower_typed_string(expr);
         let value_call = make_function(
             "__pgsqlite_json_value",
@@ -187,11 +197,20 @@ impl<'a> JsonValueRewriter<'a> {
                     let original = expr.clone();
                     if let Some(kind) = self.type_kind(&original) {
                         self.changed = true;
-                        let value_call = make_function(
-                            "__pgsqlite_json_value",
-                            vec![lower_typed_string(&original), string_literal(kind)],
-                        );
-                        *expr = make_function("__pgsqlite_json_raw", vec![value_call]);
+                        if kind == "interval"
+                            && let Some(json_literal) = interval_typed_string_json(&original)
+                        {
+                            *expr = make_function(
+                                "__pgsqlite_json_raw",
+                                vec![string_literal(&json_literal)],
+                            );
+                        } else {
+                            let value_call = make_function(
+                                "__pgsqlite_json_value",
+                                vec![lower_typed_string(&original), string_literal(kind)],
+                            );
+                            *expr = make_function("__pgsqlite_json_raw", vec![value_call]);
+                        }
                     }
                 }
             }
@@ -318,6 +337,125 @@ fn object_name_lower(name: &ObjectName) -> String {
             }
         })
         .unwrap_or_else(|| name.to_string())
+}
+
+fn interval_typed_string_json(expr: &Expr) -> Option<String> {
+    let text = match expr {
+        Expr::TypedString { data_type, value }
+            if data_type.to_string().to_ascii_uppercase().starts_with("INTERVAL") =>
+        {
+            let Value::SingleQuotedString(text) = value else {
+                return None;
+            };
+            text.clone()
+        }
+        Expr::Interval(interval) => {
+            let Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(text), .. }) =
+                interval.value.as_ref()
+            else {
+                return None;
+            };
+            match &interval.leading_field {
+                Some(field) if text.trim().parse::<f64>().is_ok() => {
+                    format!("{text} {}", field.to_string().to_ascii_lowercase())
+                }
+                _ => text.clone(),
+            }
+        }
+        _ => return None,
+    };
+    serde_json::to_string(&format_interval_literal(&text)).ok()
+}
+
+fn format_interval_literal(text: &str) -> String {
+    let trimmed = text.trim().trim_start_matches('@').trim();
+    let mut months = 0i64;
+    let mut days = 0i64;
+    let mut micros = 0i128;
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    let mut i = 0usize;
+    let mut parsed_any = false;
+    while i < tokens.len() {
+        if let Some(micros_time) = parse_clock_interval(tokens[i]) {
+            micros += micros_time;
+            parsed_any = true;
+            i += 1;
+            continue;
+        }
+        if i + 1 < tokens.len()
+            && let Ok(number) = tokens[i].parse::<f64>()
+        {
+            let unit = tokens[i + 1].trim_end_matches(',').to_ascii_lowercase();
+            let unit = unit.trim_end_matches('s');
+            match unit {
+                "year" | "yr" | "y" => months += (number * 12.0).round() as i64,
+                "month" | "mon" | "mo" => months += number.round() as i64,
+                "week" | "wk" | "w" => days += (number * 7.0).round() as i64,
+                "day" | "d" => days += number.round() as i64,
+                "hour" | "hr" | "h" => micros += (number * 3_600_000_000.0) as i128,
+                "minute" | "min" => micros += (number * 60_000_000.0) as i128,
+                "second" | "sec" => micros += (number * 1_000_000.0) as i128,
+                "millisecond" | "msec" | "ms" => micros += (number * 1_000.0) as i128,
+                "microsecond" | "usec" | "us" => micros += number as i128,
+                _ => return text.trim().to_string(),
+            }
+            parsed_any = true;
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    if !parsed_any {
+        return text.trim().to_string();
+    }
+    let mut parts = Vec::new();
+    if months != 0 {
+        parts.push(format!("{months} mon"));
+    }
+    if days != 0 {
+        parts.push(if days.abs() == 1 {
+            format!("{days} day")
+        } else {
+            format!("{days} days")
+        });
+    }
+    if micros != 0 || parts.is_empty() {
+        let sign = if micros < 0 { "-" } else { "" };
+        let abs = micros.unsigned_abs();
+        let hours = abs / 3_600_000_000;
+        let minutes = (abs % 3_600_000_000) / 60_000_000;
+        let seconds = (abs % 60_000_000) / 1_000_000;
+        let fraction = abs % 1_000_000;
+        let time = if fraction > 0 {
+            format!("{hours:02}:{minutes:02}:{seconds:02}.{fraction:06}")
+        } else {
+            format!("{hours:02}:{minutes:02}:{seconds:02}")
+        };
+        parts.push(format!("{sign}{time}"));
+    }
+    parts.join(" ")
+}
+
+fn parse_clock_interval(token: &str) -> Option<i128> {
+    let parts: Vec<&str> = token.split(':').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let hours: i128 = parts[0].parse().ok()?;
+    let minutes: i128 = parts[1].parse().ok()?;
+    let sec_parts: Vec<&str> = parts[2].split('.').collect();
+    let seconds: i128 = sec_parts[0].parse().ok()?;
+    let fraction: i128 = if sec_parts.len() > 1 {
+        let frac = sec_parts[1];
+        let mut padded = frac.to_string();
+        while padded.len() < 6 {
+            padded.push('0');
+        }
+        padded[..6].parse().ok()?
+    } else {
+        0
+    };
+    Some((hours * 3600 + minutes * 60 + seconds) * 1_000_000 + fraction)
 }
 
 fn lower_typed_string(expr: &Expr) -> Expr {

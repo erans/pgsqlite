@@ -91,6 +91,10 @@ async fn to_json_converts_literals_and_typed_columns() {
         raw_scalar(client, "SELECT to_json(TIMESTAMP '1969-12-31 23:59:59.500000')").await,
         "\"1969-12-31T23:59:59.500000\""
     );
+    assert_eq!(
+        raw_scalar(client, "SELECT to_json(INTERVAL '1 month')").await,
+        "\"1 mon\""
+    );
     let control_text = raw_scalar(
         client,
         "SELECT json_build_object('v', CAST(char(30) || 'false' AS TEXT))",
