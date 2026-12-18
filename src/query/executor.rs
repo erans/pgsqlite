@@ -699,6 +699,19 @@ impl QueryExecutor {
         let translation_flags = crate::translator::QueryAnalyzer::analyze(query);
         debug!("Query analysis flags: {:?}", translation_flags);
         
+        let query_for_cast = if crate::translator::JsonValueTranslator::needs_translation(query)
+            && let Ok(translated) = db
+                .with_session_connection(&session.id, |conn| {
+                    crate::translator::JsonValueTranslator::translate(query, conn)
+                        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
+                })
+                .await
+        {
+            translated
+        } else {
+            query.to_string()
+        };
+
         // Translate PostgreSQL cast syntax if present and collect metadata
         let mut translation_metadata = crate::translator::TranslationMetadata::new();
         let mut translated_query = if translation_flags.contains(crate::translator::TranslationFlags::CAST) {
@@ -706,7 +719,7 @@ impl QueryExecutor {
                 crate::time_cast_translation!({
                     use crate::translator::CastTranslator;
                     let (translated, metadata) = db.with_session_connection(&session.id, |conn| {
-                        Ok(CastTranslator::translate_with_metadata(query, Some(conn)))
+                        Ok(CastTranslator::translate_with_metadata(&query_for_cast, Some(conn)))
                     }).await?;
                     translation_metadata.merge(metadata);
                     translated
@@ -714,13 +727,13 @@ impl QueryExecutor {
             } else {
                 use crate::translator::CastTranslator;
                 let (translated, metadata) = db.with_session_connection(&session.id, |conn| {
-                    Ok(CastTranslator::translate_with_metadata(query, Some(conn)))
+                    Ok(CastTranslator::translate_with_metadata(&query_for_cast, Some(conn)))
                 }).await?;
                 translation_metadata.merge(metadata);
                 translated
             }
         } else {
-            query.to_string()
+            query_for_cast
         };
         
         // Translate NUMERIC to TEXT casts with proper formatting
@@ -950,6 +963,19 @@ impl QueryExecutor {
             }
             debug!("RowToJson translation metadata: {} hints", metadata.column_mappings.len());
             translation_metadata.merge(metadata);
+        }
+
+        // RowToJsonTranslator emits SQLite json_object(...) calls; run the
+        // type-aware conversion again so those generated calls get typed args.
+        if crate::translator::JsonValueTranslator::needs_translation(&translated_query)
+            && let Ok(translated) = db
+                .with_session_connection(&session.id, |conn| {
+                    crate::translator::JsonValueTranslator::translate(&translated_query, conn)
+                        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
+                })
+                .await
+        {
+            translated_query = translated;
         }
         
         // Analyze arithmetic expressions for type metadata

@@ -19,6 +19,9 @@ pub fn process_query(
     conn: &Connection,
     schema_cache: &SchemaCache,
 ) -> Result<String, rusqlite::Error> {
+    let translated_json = crate::translator::JsonValueTranslator::translate(query, conn)
+        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+    let query = translated_json.as_str();
     // Handle CREATE TABLE statements first - they need special translation regardless of processor type
     if query.trim_start().to_uppercase().starts_with("CREATE TABLE") {
         use crate::translator::CreateTableTranslator;
