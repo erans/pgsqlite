@@ -382,7 +382,7 @@ pub fn register_json_functions(conn: &Connection) -> Result<()> {
     )?;
 
     // to_json(anyelement) / to_jsonb - Convert to JSON
-    for name in ["to_json", "to_jsonb"] {
+    for name in ["to_json", "to_jsonb", "array_to_json"] {
         conn.create_scalar_function(
             name,
             1,

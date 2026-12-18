@@ -3566,7 +3566,10 @@ impl ExtendedQueryHandler {
                                 format!("'{}'", s.replace('\'', "''"))
                             }
                             t if PgType::from_oid(t).is_some_and(|pg_type| pg_type.is_array()) => {
-                                match decode_pg_binary_array(bytes) {
+                                let expected_elem_oid = PgType::from_oid(t)
+                                    .and_then(|pg_type| pg_type.element_type())
+                                    .map(|pg_type| pg_type.to_oid());
+                                match decode_pg_binary_array(bytes, expected_elem_oid) {
                                     Ok(value) => {
                                         let text = serde_json::to_string(&value)
                                             .unwrap_or_else(|_| "[]".to_string());
@@ -6962,7 +6965,10 @@ fn unix_micros_from_pg_timestamp(pg_micros: i64, epoch_offset: i64) -> Result<i6
     }
 }
 
-fn decode_pg_binary_array(bytes: &[u8]) -> Result<serde_json::Value, String> {
+fn decode_pg_binary_array(
+    bytes: &[u8],
+    expected_elem_oid: Option<i32>,
+) -> Result<serde_json::Value, String> {
     fn read_i32(bytes: &[u8], pos: &mut usize) -> Result<i32, String> {
         let end = *pos + 4;
         let data = bytes.get(*pos..end).ok_or_else(|| "truncated array header".to_string())?;
@@ -6992,13 +6998,13 @@ fn decode_pg_binary_array(bytes: &[u8]) -> Result<serde_json::Value, String> {
                 }
                 Ok(serde_json::Value::String(uuid))
             }
-            114 | 3802 => {
-                let raw = if elem_oid == 3802 && data.first() == Some(&1) {
-                    &data[1..]
-                } else {
-                    data
-                };
-                serde_json::from_slice(raw).map_err(|_| "invalid json array element".to_string())
+            114 => serde_json::from_slice(data).map_err(|_| "invalid json array element".to_string()),
+            3802 => {
+                if data.first() != Some(&1) {
+                    return Err("invalid jsonb array element: missing version byte 1".to_string());
+                }
+                serde_json::from_slice(&data[1..])
+                    .map_err(|_| "invalid json array element".to_string())
             }
             1082 if data.len() == 4 => {
                 let days = i32::from_be_bytes(data.try_into().map_err(|_| "bad date".to_string())?);
@@ -7196,6 +7202,13 @@ fn decode_pg_binary_array(bytes: &[u8]) -> Result<serde_json::Value, String> {
     }
     let _has_null = read_i32(bytes, &mut pos)?;
     let elem_oid = read_i32(bytes, &mut pos)?;
+    if let Some(expected) = expected_elem_oid
+        && elem_oid != expected
+    {
+        return Err(format!(
+            "array element OID mismatch: expected {expected}, got {elem_oid}"
+        ));
+    }
     let mut dims = Vec::with_capacity(ndim as usize);
     let mut total: usize = 0;
     for i in 0..ndim {
@@ -7382,6 +7395,69 @@ fn convert_array_element_token(raw: &str, element_type: PgType) -> Result<String
                 .map_err(|_| format!("invalid json array element: {raw}"))?;
             serde_json::to_string(&parsed).map_err(|e| e.to_string())
         }
+        PgType::Date => {
+            let stored = crate::types::ValueConverter::pg_to_sqlite(raw.trim(), PgType::Date)
+                .map_err(|e| format!("invalid date array element: {e}"))?;
+            let days: i64 = stored.parse().map_err(|_| "invalid date array element".to_string())?;
+            serde_json::to_string(&crate::types::datetime_utils::format_days_to_date(days))
+                .map_err(|e| e.to_string())
+        }
+        PgType::Time => {
+            let stored = crate::types::ValueConverter::convert_time_to_seconds(raw.trim())
+                .map_err(|e| format!("invalid time array element: {e}"))?;
+            let micros: i64 = stored.parse().map_err(|_| "invalid time array element".to_string())?;
+            serde_json::to_string(&crate::types::datetime_utils::format_microseconds_to_time(micros))
+                .map_err(|e| e.to_string())
+        }
+        PgType::Timetz => {
+            let stored = crate::types::ValueConverter::pg_to_sqlite(raw.trim(), PgType::Timetz)
+                .map_err(|e| format!("invalid timetz array element: {e}"))?;
+            let micros: i64 = stored.parse().map_err(|_| "invalid timetz array element".to_string())?;
+            let text = format!(
+                "{}+00:00",
+                crate::types::datetime_utils::format_microseconds_to_time(
+                    micros.rem_euclid(86_400_000_000)
+                )
+            );
+            serde_json::to_string(&text).map_err(|e| e.to_string())
+        }
+        PgType::Timestamp => {
+            let stored = crate::types::ValueConverter::convert_timestamp_to_unix(raw.trim())
+                .map_err(|e| format!("invalid timestamp array element: {e}"))?;
+            let micros: i64 = stored.parse().map_err(|_| "invalid timestamp array element".to_string())?;
+            let text = if micros == i64::MAX {
+                "infinity".to_string()
+            } else if micros == i64::MIN {
+                "-infinity".to_string()
+            } else {
+                crate::types::datetime_utils::format_microseconds_to_timestamp(micros)
+                    .replacen(' ', "T", 1)
+            };
+            serde_json::to_string(&text).map_err(|e| e.to_string())
+        }
+        PgType::Timestamptz => {
+            let stored = crate::types::ValueConverter::pg_to_sqlite(raw.trim(), PgType::Timestamptz)
+                .map_err(|e| format!("invalid timestamptz array element: {e}"))?;
+            let micros: i64 = stored.parse().map_err(|_| "invalid timestamptz array element".to_string())?;
+            let text = if micros == i64::MAX {
+                "infinity".to_string()
+            } else if micros == i64::MIN {
+                "-infinity".to_string()
+            } else {
+                format!(
+                    "{}+00:00",
+                    crate::types::datetime_utils::format_microseconds_to_timestamp(micros)
+                        .replacen(' ', "T", 1)
+                )
+            };
+            serde_json::to_string(&text).map_err(|e| e.to_string())
+        }
+        PgType::Interval => {
+            let stored = crate::types::ValueConverter::pg_to_sqlite(raw.trim(), PgType::Interval)
+                .map_err(|e| format!("invalid interval array element: {e}"))?;
+            let micros: i64 = stored.parse().map_err(|_| "invalid interval array element".to_string())?;
+            serde_json::to_string(&format_array_interval(0, 0, micros)).map_err(|e| e.to_string())
+        }
         _ => serde_json::to_string(raw).map_err(|e| e.to_string()),
     }
 }
@@ -7533,26 +7609,26 @@ mod tests {
             bytes.extend_from_slice(elem);
             bytes
         }
-        let ts_inf = super::decode_pg_binary_array(&element_array(1184, &i64::MAX.to_be_bytes())).unwrap();
+        let ts_inf = super::decode_pg_binary_array(&element_array(1184, &i64::MAX.to_be_bytes()), None).unwrap();
         assert_eq!(ts_inf, serde_json::json!(["infinity"]));
-        let date_inf = super::decode_pg_binary_array(&element_array(1082, &i32::MAX.to_be_bytes())).unwrap();
+        let date_inf = super::decode_pg_binary_array(&element_array(1082, &i32::MAX.to_be_bytes()), None).unwrap();
         assert_eq!(date_inf, serde_json::json!(["infinity"]));
         let mut timetz = Vec::new();
         timetz.extend_from_slice(&(14i64 * 3_600_000_000).to_be_bytes());
         timetz.extend_from_slice(&(-7200i32).to_be_bytes());
-        let timetz_value = super::decode_pg_binary_array(&element_array(1266, &timetz)).unwrap();
+        let timetz_value = super::decode_pg_binary_array(&element_array(1266, &timetz), None).unwrap();
         assert_eq!(timetz_value, serde_json::json!(["12:00:00+00:00"]));
 
         let mut interval = Vec::new();
         interval.extend_from_slice(&0i64.to_be_bytes());
         interval.extend_from_slice(&0i32.to_be_bytes());
         interval.extend_from_slice(&1i32.to_be_bytes());
-        let interval_value = super::decode_pg_binary_array(&element_array(1186, &interval)).unwrap();
+        let interval_value = super::decode_pg_binary_array(&element_array(1186, &interval), None).unwrap();
         assert_eq!(interval_value, serde_json::json!(["1 mon"]));
 
         let mut trailing = element_array(23, &1i32.to_be_bytes());
         trailing.push(0);
-        assert!(super::decode_pg_binary_array(&trailing).is_err());
+        assert!(super::decode_pg_binary_array(&trailing, None).is_err());
 
         assert!(super::unix_days_from_pg_date(i32::MAX - 1).is_err());
         assert!(super::unix_micros_from_pg_timestamp(i64::MAX - 1, 946_684_800_000_000).is_err());
@@ -7560,9 +7636,13 @@ mod tests {
         let mut range = vec![0x08u8]; // lower infinite
         range.extend_from_slice(&4i32.to_be_bytes());
         range.extend_from_slice(&5i32.to_be_bytes());
-        let range_value = super::decode_pg_binary_array(&element_array(3904, &range)).unwrap();
+        let range_value = super::decode_pg_binary_array(&element_array(3904, &range), None).unwrap();
         assert_eq!(range_value, serde_json::json!(["(,5)"]));
 
+        let mut jsonb_no_version = element_array(3802, b"{\"a\":1}");
+        // element_array prefixes only the length; decode must reject missing JSONB version byte
+        assert!(super::decode_pg_binary_array(&jsonb_no_version, None).is_err());
+        jsonb_no_version.clear();
         let text_array = super::parse_pg_text_array_to_json("{1,2,NULL}", PgType::Int4).unwrap();
         assert_eq!(text_array, "[1,2,null]");
         let quoted_array = super::parse_pg_text_array_to_json("{\"1\",\"2\"}", PgType::Int4).unwrap();
@@ -7588,7 +7668,7 @@ mod tests {
         bytes.extend_from_slice(&23i32.to_be_bytes());
         bytes.extend_from_slice(&i32::MAX.to_be_bytes());
         bytes.extend_from_slice(&1i32.to_be_bytes());
-        assert!(super::decode_pg_binary_array(&bytes).is_err());
+        assert!(super::decode_pg_binary_array(&bytes, None).is_err());
     }
 }
 
