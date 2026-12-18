@@ -139,6 +139,14 @@ async fn json_build_object_embeds_typed_values() {
     let upper_column: serde_json::Value = serde_json::from_str(&upper_column).unwrap();
     assert_eq!(upper_column, serde_json::json!({"b": true}));
 
+    let upper_cte = raw_scalar(
+        client,
+        "WITH cte AS (SELECT true::boolean AS Active) SELECT json_build_object('a', Active) FROM cte",
+    )
+    .await;
+    let upper_cte: serde_json::Value = serde_json::from_str(&upper_cte).unwrap();
+    assert_eq!(upper_cte, serde_json::json!({"a": true}));
+
     let null_object = raw_scalar(
         client,
         "SELECT json_build_object('b', CAST(NULL AS BOOLEAN))",
@@ -351,6 +359,18 @@ async fn extended_typed_parameters_convert_to_json() {
     let ts_row = client.query(&ts_stmt, &[&ts]).await.unwrap();
     let ts_value: serde_json::Value = ts_row[0].get(0);
     assert_eq!(ts_value, serde_json::json!({"ts": "2024-01-15T14:30:45+00:00"}));
+
+    let date_array_stmt = client
+        .prepare_typed(
+            "SELECT json_build_object('d', $1)",
+            &[tokio_postgres::types::Type::DATE_ARRAY],
+        )
+        .await
+        .unwrap();
+    let dates = vec![date];
+    let date_array_row = client.query(&date_array_stmt, &[&dates]).await.unwrap();
+    let date_array_value: serde_json::Value = date_array_row[0].get(0);
+    assert_eq!(date_array_value, serde_json::json!({"d": ["2024-01-15"]}));
 
     let array_stmt = client
         .prepare_typed(

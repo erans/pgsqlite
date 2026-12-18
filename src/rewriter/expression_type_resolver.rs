@@ -89,7 +89,7 @@ impl<'a> ExpressionTypeResolver<'a> {
     
     /// Process a CTE and extract its column types
     fn process_cte(&mut self, cte: &Cte, context: &mut QueryContext) {
-        let cte_name = cte.alias.name.value.clone();
+        let cte_name = normalize_ident(&cte.alias.name);
         let mut column_types = Vec::new();
         
         // Analyze the CTE query to determine column types
@@ -108,7 +108,7 @@ impl<'a> ExpressionTypeResolver<'a> {
                     SelectItem::UnnamedExpr(expr) => {
                         let expr_type = self.resolve_expr_type(expr, &cte_context);
                         let col_name = if !cte.alias.columns.is_empty() {
-                            cte.alias.columns.get(idx).map(|c| c.name.value.clone()).unwrap_or_else(|| format!("column{idx}"))
+                            cte.alias.columns.get(idx).map(|c| normalize_ident(&c.name)).unwrap_or_else(|| format!("column{idx}"))
                         } else {
                             // Try to extract name from expression
                             self.extract_column_name(expr).unwrap_or_else(|| format!("column{idx}"))
@@ -117,7 +117,7 @@ impl<'a> ExpressionTypeResolver<'a> {
                     }
                     SelectItem::ExprWithAlias { expr, alias } => {
                         let expr_type = self.resolve_expr_type(expr, &cte_context);
-                        column_types.push((alias.value.clone(), expr_type));
+                        column_types.push((normalize_ident(alias), expr_type));
                     }
                     SelectItem::Wildcard(_) => {
                         // For wildcards, we need to get all columns from the referenced tables
@@ -192,7 +192,7 @@ impl<'a> ExpressionTypeResolver<'a> {
                                 SelectItem::UnnamedExpr(expr) => {
                                     let expr_type = self.resolve_expr_type(expr, &subquery_context);
                                     let col_name = if !alias.columns.is_empty() {
-                                        alias.columns.get(idx).map(|c| c.name.value.clone()).unwrap_or_else(|| format!("column{idx}"))
+                                        alias.columns.get(idx).map(|c| normalize_ident(&c.name)).unwrap_or_else(|| format!("column{idx}"))
                                     } else {
                                         self.extract_column_name(expr).unwrap_or_else(|| format!("column{idx}"))
                                     };
@@ -200,7 +200,7 @@ impl<'a> ExpressionTypeResolver<'a> {
                                 }
                                 SelectItem::ExprWithAlias { expr, alias: col_alias } => {
                                     let expr_type = self.resolve_expr_type(expr, &subquery_context);
-                                    column_types.push((col_alias.value.clone(), expr_type));
+                                    column_types.push((normalize_ident(col_alias), expr_type));
                                 }
                                 _ => {} // Handle other select items
                             }
