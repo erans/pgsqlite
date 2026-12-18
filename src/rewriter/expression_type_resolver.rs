@@ -138,9 +138,13 @@ impl<'a> ExpressionTypeResolver<'a> {
                             }
                             SelectItemQualifiedWildcardKind::Expr(_) => String::new(),
                         };
-                        let actual_table = cte_context.table_aliases.get(&table_name)
-                            .cloned()
-                            .unwrap_or(table_name);
+                        let actual_table = if cte_context.derived_table_columns.contains_key(&table_name) {
+                            table_name
+                        } else {
+                            cte_context.table_aliases.get(&table_name)
+                                .cloned()
+                                .unwrap_or(table_name)
+                        };
                         column_types.extend(self.source_column_types(&actual_table, &cte_context));
                     }
                 }
@@ -227,9 +231,13 @@ impl<'a> ExpressionTypeResolver<'a> {
                                         let table_name = obj_name.0.last().and_then(|p| match p {
                                             ObjectNamePart::Identifier(ident) => Some(normalize_ident(ident)),
                                         }).unwrap_or_default();
-                                        let actual_table = subquery_context.table_aliases.get(&table_name)
-                                            .cloned()
-                                            .unwrap_or(table_name);
+                                        let actual_table = if subquery_context.derived_table_columns.contains_key(&table_name) {
+                                            table_name
+                                        } else {
+                                            subquery_context.table_aliases.get(&table_name)
+                                                .cloned()
+                                                .unwrap_or(table_name)
+                                        };
                                         column_types.extend(self.source_column_types(&actual_table, &subquery_context));
                                     }
                                 }

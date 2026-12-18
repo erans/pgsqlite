@@ -95,6 +95,10 @@ async fn to_json_converts_literals_and_typed_columns() {
         raw_scalar(client, "SELECT to_json(INTERVAL '1 month')").await,
         "\"1 mon\""
     );
+    assert_eq!(
+        raw_scalar(client, "SELECT to_json(INTERVAL '-01:30:00')").await,
+        "\"-01:30:00\""
+    );
     let control_text = raw_scalar(
         client,
         "SELECT json_build_object('v', CAST(char(30) || 'false' AS TEXT))",
@@ -199,6 +203,16 @@ async fn json_build_object_embeds_typed_values() {
     .await;
     let derived_cte: serde_json::Value = serde_json::from_str(&derived_cte).unwrap();
     assert_eq!(derived_cte, serde_json::json!({"v": true}));
+
+    let derived_qualified_wildcard = raw_scalar(
+        client,
+        "WITH c AS (SELECT x.* FROM (SELECT true::boolean AS b) x) \
+         SELECT json_build_object('b', b) FROM c",
+    )
+    .await;
+    let derived_qualified_wildcard: serde_json::Value =
+        serde_json::from_str(&derived_qualified_wildcard).unwrap();
+    assert_eq!(derived_qualified_wildcard, serde_json::json!({"b": true}));
 
     let coalesce_bool = raw_scalar(
         client,

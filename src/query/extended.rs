@@ -3709,6 +3709,19 @@ impl ExtendedQueryHandler {
                                             }
                                         }
                                     }
+                                    t if PgType::from_oid(t).is_some_and(|pg_type| pg_type.is_array()) => {
+                                        let element_type = PgType::from_oid(t)
+                                            .and_then(|pg_type| pg_type.element_type())
+                                            .unwrap_or(PgType::Text);
+                                        match parse_pg_text_array_to_json(&s, element_type) {
+                                            Ok(json) => format!("'{}'", json.replace('\'', "''")),
+                                            Err(e) => {
+                                                return Err(PgSqliteError::InvalidParameter(format!(
+                                                    "Invalid array value: {e}"
+                                                )));
+                                            }
+                                        }
+                                    }
                                     _ => {
                                         // For other types, check if it's a plain number
                                         if s.parse::<i64>().is_ok() || s.parse::<f64>().is_ok() {
@@ -7118,6 +7131,7 @@ fn decode_pg_binary_array(bytes: &[u8]) -> Result<serde_json::Value, String> {
         let mut out = String::new();
         if flags & (0x08 | 0x20) != 0 {
             out.push('(');
+            out.push(',');
         } else {
             out.push(if flags & 0x02 != 0 { '[' } else { '(' });
             out.push_str(&read_bound(data, &mut pos, bound_oid)?);
@@ -7206,6 +7220,120 @@ fn decode_pg_binary_array(bytes: &[u8]) -> Result<serde_json::Value, String> {
         return Err("trailing bytes after array payload".to_string());
     }
     Ok(value)
+}
+
+fn parse_pg_text_array_to_json(text: &str, element_type: PgType) -> Result<String, String> {
+    struct Parser<'a> {
+        text: &'a str,
+        pos: usize,
+        element_type: PgType,
+    }
+    impl<'a> Parser<'a> {
+        fn skip_ws(&mut self) {
+            while let Some(c) = self.text[self.pos..].chars().next() {
+                if c.is_whitespace() {
+                    self.pos += c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+        }
+        fn parse_array(&mut self) -> Result<serde_json::Value, String> {
+            self.skip_ws();
+            if !self.text[self.pos..].starts_with('{') {
+                return Err("array must start with {".to_string());
+            }
+            self.pos += 1;
+            let mut values = Vec::new();
+            self.skip_ws();
+            if self.text[self.pos..].starts_with('}') {
+                self.pos += 1;
+                return Ok(serde_json::Value::Array(values));
+            }
+            loop {
+                self.skip_ws();
+                if self.text[self.pos..].starts_with('{') {
+                    values.push(self.parse_array()?);
+                } else if self.text[self.pos..].starts_with('"') {
+                    self.pos += 1;
+                    let mut value = String::new();
+                    while self.pos < self.text.len() {
+                        let c = self.text[self.pos..].chars().next().unwrap();
+                        self.pos += c.len_utf8();
+                        if c == '\\' {
+                            if self.pos < self.text.len() {
+                                let escaped = self.text[self.pos..].chars().next().unwrap();
+                                value.push(escaped);
+                                self.pos += escaped.len_utf8();
+                            }
+                        } else if c == '"' {
+                            break;
+                        } else {
+                            value.push(c);
+                        }
+                    }
+                    values.push(serde_json::Value::String(value));
+                } else {
+                    let start = self.pos;
+                    while let Some(c) = self.text[self.pos..].chars().next() {
+                        if c == ',' || c == '}' {
+                            break;
+                        }
+                        self.pos += c.len_utf8();
+                    }
+                    let raw = self.text[start..self.pos].trim();
+                    if raw.eq_ignore_ascii_case("NULL") {
+                        values.push(serde_json::Value::Null);
+                    } else {
+                        values.push(convert_array_element_text(raw, self.element_type));
+                    }
+                }
+                self.skip_ws();
+                match self.text[self.pos..].chars().next() {
+                    Some(',') => {
+                        self.pos += 1;
+                        continue;
+                    }
+                    Some('}') => {
+                        self.pos += 1;
+                        break;
+                    }
+                    _ => return Err("malformed array separators".to_string()),
+                }
+            }
+            Ok(serde_json::Value::Array(values))
+        }
+    }
+    let array_start = text.find('{').ok_or_else(|| "missing array braces".to_string())?;
+    let mut parser = Parser { text, pos: array_start, element_type };
+    let value = parser.parse_array()?;
+    parser.skip_ws();
+    if parser.pos != text.len() {
+        return Err("trailing text after array".to_string());
+    }
+    serde_json::to_string(&value).map_err(|e| e.to_string())
+}
+
+fn convert_array_element_text(raw: &str, element_type: PgType) -> serde_json::Value {
+    match element_type {
+        PgType::Bool => serde_json::Value::Bool(matches!(
+            raw.to_ascii_lowercase().as_str(),
+            "t" | "true" | "1" | "yes" | "on"
+        )),
+        PgType::Int2 | PgType::Int4 | PgType::Int8 => raw
+            .parse::<i64>()
+            .map(|v| serde_json::json!(v))
+            .unwrap_or_else(|_| serde_json::Value::String(raw.to_string())),
+        PgType::Float4 | PgType::Float8 | PgType::Numeric | PgType::Money => raw
+            .parse::<f64>()
+            .ok()
+            .and_then(serde_json::Number::from_f64)
+            .map(serde_json::Value::Number)
+            .unwrap_or_else(|| serde_json::Value::String(raw.to_string())),
+        PgType::Json | PgType::Jsonb => serde_json::from_str(raw)
+            .unwrap_or_else(|_| serde_json::Value::String(raw.to_string())),
+        _ => serde_json::Value::String(raw.to_string()),
+    }
 }
 
 fn format_array_interval(months: i32, days: i32, micros: i64) -> String {
@@ -7378,6 +7506,15 @@ mod tests {
 
         assert!(super::unix_days_from_pg_date(i32::MAX - 1).is_err());
         assert!(super::unix_micros_from_pg_timestamp(i64::MAX - 1, 946_684_800_000_000).is_err());
+
+        let mut range = vec![0x08u8]; // lower infinite
+        range.extend_from_slice(&4i32.to_be_bytes());
+        range.extend_from_slice(&5i32.to_be_bytes());
+        let range_value = super::decode_pg_binary_array(&element_array(3904, &range)).unwrap();
+        assert_eq!(range_value, serde_json::json!(["(,5)"]));
+
+        let text_array = super::parse_pg_text_array_to_json("{1,2,NULL}", PgType::Int4).unwrap();
+        assert_eq!(text_array, "[1,2,null]");
     }
 
     #[test]

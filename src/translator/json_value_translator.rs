@@ -437,6 +437,13 @@ fn format_interval_literal(text: &str) -> String {
 }
 
 fn parse_clock_interval(token: &str) -> Option<i128> {
+    let (negative, token) = if let Some(rest) = token.strip_prefix('-') {
+        (true, rest)
+    } else if let Some(rest) = token.strip_prefix('+') {
+        (false, rest)
+    } else {
+        (false, token)
+    };
     let parts: Vec<&str> = token.split(':').collect();
     if parts.len() != 3 {
         return None;
@@ -455,7 +462,8 @@ fn parse_clock_interval(token: &str) -> Option<i128> {
     } else {
         0
     };
-    Some((hours * 3600 + minutes * 60 + seconds) * 1_000_000 + fraction)
+    let total = (hours * 3600 + minutes * 60 + seconds) * 1_000_000 + fraction;
+    Some(if negative { -total } else { total })
 }
 
 fn lower_typed_string(expr: &Expr) -> Expr {
