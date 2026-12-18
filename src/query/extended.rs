@@ -6982,8 +6982,26 @@ fn decode_pg_binary_array(
             21 if data.len() == 2 => Ok(serde_json::json!(i16::from_be_bytes(data.try_into().map_err(|_| "bad int2".to_string())?))),
             23 if data.len() == 4 => Ok(serde_json::json!(i32::from_be_bytes(data.try_into().map_err(|_| "bad int4".to_string())?))),
             20 if data.len() == 8 => Ok(serde_json::json!(i64::from_be_bytes(data.try_into().map_err(|_| "bad int8".to_string())?))),
-            700 if data.len() == 4 => Ok(serde_json::json!(f32::from_be_bytes(data.try_into().map_err(|_| "bad float4".to_string())?))),
-            701 if data.len() == 8 => Ok(serde_json::json!(f64::from_be_bytes(data.try_into().map_err(|_| "bad float8".to_string())?))),
+            700 if data.len() == 4 => {
+                let value = f32::from_be_bytes(data.try_into().map_err(|_| "bad float4".to_string())?);
+                if value.is_nan() {
+                    Ok(serde_json::Value::String("NaN".to_string()))
+                } else if value.is_infinite() {
+                    Ok(serde_json::Value::String(if value > 0.0 { "Infinity" } else { "-Infinity" }.to_string()))
+                } else {
+                    Ok(serde_json::json!(value))
+                }
+            }
+            701 if data.len() == 8 => {
+                let value = f64::from_be_bytes(data.try_into().map_err(|_| "bad float8".to_string())?);
+                if value.is_nan() {
+                    Ok(serde_json::Value::String("NaN".to_string()))
+                } else if value.is_infinite() {
+                    Ok(serde_json::Value::String(if value > 0.0 { "Infinity" } else { "-Infinity" }.to_string()))
+                } else {
+                    Ok(serde_json::json!(value))
+                }
+            }
             25 | 1043 | 1042 | 18 | 19 => Ok(serde_json::Value::String(
                 String::from_utf8(data.to_vec()).map_err(|_| "invalid utf8".to_string())?,
             )),
@@ -7073,22 +7091,28 @@ fn decode_pg_binary_array(
                 }
                 let family = data[0];
                 let bits = data[1];
+                let is_cidr = data[2] != 0;
                 let addr_len = data[3] as usize;
                 if data.len() < 4 + addr_len {
                     return Err("truncated inet element".to_string());
                 }
-                let addr = match (family, addr_len) {
+                let (addr, max_bits) = match (family, addr_len) {
                     (2, 4) => {
                         let octets: [u8; 4] = data[4..8].try_into().map_err(|_| "bad ipv4".to_string())?;
-                        std::net::Ipv4Addr::from(octets).to_string()
+                        (std::net::Ipv4Addr::from(octets).to_string(), 32)
                     }
                     (3, 16) => {
                         let octets: [u8; 16] = data[4..20].try_into().map_err(|_| "bad ipv6".to_string())?;
-                        std::net::Ipv6Addr::from(octets).to_string()
+                        (std::net::Ipv6Addr::from(octets).to_string(), 128)
                     }
                     _ => return Err("unsupported inet address length".to_string()),
                 };
-                Ok(serde_json::Value::String(format!("{addr}/{bits}")))
+                let text = if !is_cidr && elem_oid == 869 && bits == max_bits {
+                    addr
+                } else {
+                    format!("{addr}/{bits}")
+                };
+                Ok(serde_json::Value::String(text))
             }
             829 if data.len() == 6 => Ok(serde_json::Value::String(
                 data.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":"),
@@ -7375,16 +7399,28 @@ fn convert_array_element_token(raw: &str, element_type: PgType) -> Result<String
             .map(|value| value.to_string())
             .map_err(|_| format!("invalid int8 array element: {raw}")),
         PgType::Float4 | PgType::Float8 => {
-            let value = raw
-                .trim()
+            let trimmed = raw.trim();
+            let lower = trimmed.to_ascii_lowercase();
+            if lower == "nan" {
+                return Ok("\"NaN\"".to_string());
+            }
+            if lower == "infinity" || lower == "inf" || lower == "+infinity" || lower == "+inf" {
+                return Ok("\"Infinity\"".to_string());
+            }
+            if lower == "-infinity" || lower == "-inf" {
+                return Ok("\"-Infinity\"".to_string());
+            }
+            trimmed
                 .parse::<f64>()
                 .map_err(|_| format!("invalid float array element: {raw}"))?;
-            if !value.is_finite() {
-                return Err(format!("non-finite float array element: {raw}"));
-            }
-            Ok(raw.trim().trim_start_matches('+').to_string())
+            Ok(trimmed.trim_start_matches('+').to_string())
         }
-        PgType::Numeric | PgType::Money => {
+        PgType::Money => {
+            let stored = crate::types::ValueConverter::pg_to_sqlite(raw.trim(), PgType::Money)
+                .map_err(|e| format!("invalid money array element: {e}"))?;
+            serde_json::to_string(&stored).map_err(|e| e.to_string())
+        }
+        PgType::Numeric => {
             let token = raw
                 .trim()
                 .trim_matches(|c| matches!(c, '$' | '€' | '£' | '¥'))
@@ -7688,6 +7724,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(money, serde_json::json!(["92233720368547758.07"]));
+
+        let nan_array = super::parse_pg_text_array_to_json("{NaN,1.5}", PgType::Float8).unwrap();
+        assert_eq!(nan_array, "[\"NaN\",1.5]");
+        let money_text = super::parse_pg_text_array_to_json("{1.23}", PgType::Money).unwrap();
+        assert_eq!(money_text, "[\"1.23\"]");
+
+        let mut inet = Vec::new();
+        inet.push(2); // AF_INET
+        inet.push(32); // full mask
+        inet.push(0); // inet, not cidr
+        inet.push(4);
+        inet.extend_from_slice(&[192, 168, 1, 1]);
+        let inet_value =
+            super::decode_pg_binary_array(&element_array(869, &inet), Some(869)).unwrap();
+        assert_eq!(inet_value, serde_json::json!(["192.168.1.1"]));
     }
 
     #[test]
