@@ -7648,7 +7648,55 @@ async fn infer_json_operator_result_oid(
     db: &Arc<DbHandler>,
     session_id: &uuid::Uuid,
 ) -> Option<i32> {
-    use sqlparser::ast::{BinaryOperator, Expr, SelectItem, SetExpr, Statement};
+    use sqlparser::ast::{BinaryOperator, Expr, SelectItem, SetExpr, Statement, TableFactor};
+
+    async fn wildcard_count(
+        select: &sqlparser::ast::Select,
+        qualifier: Option<&str>,
+        db: &Arc<DbHandler>,
+        session_id: &uuid::Uuid,
+    ) -> Option<usize> {
+        let mut count = 0usize;
+        for table in &select.from {
+            let mut factors = vec![&table.relation];
+            factors.extend(table.joins.iter().map(|join| &join.relation));
+            for factor in factors {
+                let TableFactor::Table { name, alias, .. } = factor else {
+                    return None;
+                };
+                let table_name = name.0.last()?.as_ident()?.value.to_ascii_lowercase();
+                if let Some(qualifier) = qualifier {
+                    let alias_name = alias
+                        .as_ref()
+                        .map(|alias| alias.name.value.to_ascii_lowercase())
+                        .unwrap_or_else(|| table_name.clone());
+                    if alias_name != qualifier.to_ascii_lowercase() {
+                        continue;
+                    }
+                }
+                let column_count = db
+                    .with_session_connection(session_id, |conn| {
+                        conn.query_row(
+                            "SELECT COUNT(*) FROM pragma_table_info(?1)",
+                            [&table_name],
+                            |row| row.get::<_, i64>(0),
+                        )
+                    })
+                    .await
+                    .ok()?;
+                count += column_count as usize;
+            }
+        }
+        Some(count)
+    }
+
+    fn unwrap_expression(expr: &Expr) -> &Expr {
+        match expr {
+            Expr::Nested(inner) => unwrap_expression(inner),
+            other => other,
+        }
+    }
+
     let statements = sqlparser::parser::Parser::parse_sql(
         &sqlparser::dialect::PostgreSqlDialect {},
         query,
@@ -7660,17 +7708,46 @@ async fn infer_json_operator_result_oid(
     let SetExpr::Select(select) = &*parsed_query.body else {
         return None;
     };
-    let expr = match select.projection.get(column_index)? {
-        SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => expr,
-        _ => return None,
-    };
-    let Expr::BinaryOp { left, op, .. } = expr else {
+    let mut output_index = 0usize;
+    let mut target_expr: Option<&Expr> = None;
+    for item in &select.projection {
+        match item {
+            SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => {
+                if output_index == column_index {
+                    target_expr = Some(unwrap_expression(expr));
+                    break;
+                }
+                output_index += 1;
+            }
+            SelectItem::Wildcard(_) => {
+                let count = wildcard_count(select, None, db, session_id).await?;
+                if column_index < output_index + count {
+                    return None;
+                }
+                output_index += count;
+            }
+            SelectItem::QualifiedWildcard(kind, _) => {
+                let qualifier = match kind {
+                    sqlparser::ast::SelectItemQualifiedWildcardKind::ObjectName(name) => {
+                        name.0.last().and_then(|part| part.as_ident()).map(|ident| ident.value.clone())
+                    }
+                    _ => None,
+                };
+                let count = wildcard_count(select, qualifier.as_deref(), db, session_id).await?;
+                if column_index < output_index + count {
+                    return None;
+                }
+                output_index += count;
+            }
+        }
+    }
+    let Some(Expr::BinaryOp { left, op, .. }) = target_expr else {
         return None;
     };
     if !matches!(op, BinaryOperator::Arrow | BinaryOperator::HashArrow) {
         return None;
     }
-    let left = (**left).clone();
+    let left = left.as_ref().clone();
     let parsed_query = parsed_query.clone();
     let pg_type = db
         .with_session_connection(session_id, |conn| {

@@ -254,6 +254,12 @@ async fn jsonb_path_operators_work_on_literals() {
     )
     .await;
     assert_eq!(json_null_text, "t");
+    let null_path = raw_scalar(
+        client,
+        "SELECT CASE WHEN ('{\"null\":1}'::jsonb #> ARRAY[NULL]) IS NULL THEN 't' ELSE 'f' END",
+    )
+    .await;
+    assert_eq!(null_path, "t");
 
     let param_stmt = client
         .prepare_typed(
@@ -294,6 +300,25 @@ async fn jsonb_path_operators_work_on_literals() {
     let json_result_row = client.query(&json_result_stmt, &[&1i32]).await.unwrap();
     let json_result: serde_json::Value = json_result_row[0].get(0);
     assert_eq!(json_result, serde_json::json!("b"));
+
+    client
+        .simple_query("CREATE TABLE jsonb_wildcard (id INTEGER, data JSONB)")
+        .await
+        .unwrap();
+    client
+        .simple_query("INSERT INTO jsonb_wildcard VALUES (1, '{\"a\":{\"b\":1}}')")
+        .await
+        .unwrap();
+    let wildcard_stmt = client
+        .prepare_typed(
+            "SELECT *, data -> $1 FROM jsonb_wildcard",
+            &[tokio_postgres::types::Type::TEXT],
+        )
+        .await
+        .unwrap();
+    let wildcard_row = client.query(&wildcard_stmt, &[&"a"]).await.unwrap();
+    let wildcard_value: serde_json::Value = wildcard_row[0].get(2);
+    assert_eq!(wildcard_value, serde_json::json!({"b": 1}));
 }
 
 #[tokio::test]

@@ -421,29 +421,40 @@ fn json_array_index(length: usize, index: i64) -> Option<usize> {
     }
 }
 
-fn parse_json_path_segments(path: &str) -> Vec<String> {
+fn parse_json_path_segments(path: &str) -> Option<Vec<String>> {
     let trimmed = path.trim();
     if trimmed.is_empty() {
-        return Vec::new();
+        return Some(Vec::new());
     }
     if trimmed.starts_with('[')
         && let Ok(JsonValue::Array(values)) = serde_json::from_str::<JsonValue>(trimmed)
     {
-        return values
-            .into_iter()
-            .map(|value| match value {
-                JsonValue::String(s) => s,
-                other => other.to_string(),
-            })
-            .collect();
+        let mut segments = Vec::with_capacity(values.len());
+        for value in values {
+            match value {
+                JsonValue::String(s) => segments.push(s),
+                JsonValue::Number(n) => segments.push(n.to_string()),
+                JsonValue::Null => return None,
+                other => segments.push(other.to_string()),
+            }
+        }
+        return Some(segments);
     }
     if let Some(inner) = trimmed.strip_prefix('{').and_then(|v| v.strip_suffix('}')) {
         if inner.trim().is_empty() {
-            return Vec::new();
+            return Some(Vec::new());
         }
-        return parse_pg_text_list(inner);
+        let entries = parse_pg_text_list_entries(inner);
+        let mut segments = Vec::with_capacity(entries.len());
+        for (value, quoted) in entries {
+            if !quoted && value.eq_ignore_ascii_case("NULL") {
+                return None;
+            }
+            segments.push(value);
+        }
+        return Some(segments);
     }
-    trimmed.split(',').map(|s| s.trim().to_string()).collect()
+    Some(trimmed.split(',').map(|s| s.trim().to_string()).collect())
 }
 
 /// Register JSON/JSONB-related functions in SQLite
@@ -1120,7 +1131,9 @@ pub fn register_json_functions(conn: &Connection) -> Result<()> {
             
             match serde_json::from_str::<JsonValue>(&json_str) {
                 Ok(json) => {
-                    let path_owned = parse_json_path_segments(&path_str);
+                    let Some(path_owned) = parse_json_path_segments(&path_str) else {
+                        return Ok(None);
+                    };
                     let path_parts: Vec<&str> = path_owned.iter().map(String::as_str).collect();
                     let result = extract_json_path_by_parts(&json, &path_parts);
                     Ok(result.and_then(|v| match v {
@@ -1155,7 +1168,9 @@ pub fn register_json_functions(conn: &Connection) -> Result<()> {
             
             match serde_json::from_str::<JsonValue>(&json_str) {
                 Ok(json) => {
-                    let path_owned = parse_json_path_segments(&path_str);
+                    let Some(path_owned) = parse_json_path_segments(&path_str) else {
+                        return Ok(None);
+                    };
                     let path_parts: Vec<&str> = path_owned.iter().map(String::as_str).collect();
                     let result = extract_json_path_by_parts(&json, &path_parts);
                     Ok(result.map(|v| serde_json::to_string(&v).unwrap_or_default()))

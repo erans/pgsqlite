@@ -217,17 +217,16 @@ fn is_array_expr(expr: &sqlparser::ast::Expr) -> bool {
 }
 
 fn normalize_braced_list(inner: &str) -> String {
-    if !inner.contains('"') && !inner.contains('\\') {
-        return inner.to_string();
-    }
-    let mut values = Vec::new();
+    let mut entries: Vec<(String, bool)> = Vec::new();
     let mut current = String::new();
     let mut chars = inner.chars().peekable();
     let mut quoted = false;
     let mut token_quoted = false;
+    let mut saw_escape = false;
     while let Some(c) = chars.next() {
         if quoted {
             if c == '\\' {
+                saw_escape = true;
                 if let Some(next) = chars.next() {
                     current.push(next);
                 }
@@ -243,15 +242,19 @@ fn normalize_braced_list(inner: &str) -> String {
                     token_quoted = true;
                 }
                 ',' => {
-                    values.push(if token_quoted {
-                        current.clone()
-                    } else {
-                        current.trim().to_string()
-                    });
+                    entries.push((
+                        if token_quoted {
+                            current.clone()
+                        } else {
+                            current.trim().to_string()
+                        },
+                        token_quoted,
+                    ));
                     current.clear();
                     token_quoted = false;
                 }
                 '\\' => {
+                    saw_escape = true;
                     if let Some(next) = chars.next() {
                         current.push(next);
                     }
@@ -260,11 +263,35 @@ fn normalize_braced_list(inner: &str) -> String {
             }
         }
     }
-    values.push(if token_quoted {
-        current.clone()
-    } else {
-        current.trim().to_string()
-    });
+    entries.push((
+        if token_quoted {
+            current.clone()
+        } else {
+            current.trim().to_string()
+        },
+        token_quoted,
+    ));
+    let complex = saw_escape
+        || entries.iter().any(|(value, quoted)| {
+            *quoted || (!*quoted && value.eq_ignore_ascii_case("NULL"))
+        });
+    if !complex {
+        return entries
+            .into_iter()
+            .map(|(value, _)| value)
+            .collect::<Vec<_>>()
+            .join(",");
+    }
+    let values: Vec<serde_json::Value> = entries
+        .into_iter()
+        .map(|(value, quoted)| {
+            if !quoted && value.eq_ignore_ascii_case("NULL") {
+                serde_json::Value::Null
+            } else {
+                serde_json::Value::String(value)
+            }
+        })
+        .collect();
     serde_json::to_string(&values).unwrap_or_else(|_| inner.to_string())
 }
 
