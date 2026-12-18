@@ -146,13 +146,21 @@ impl sqlparser::ast::VisitorMut for JsonOperatorRewriter {
                 vec![(**left).clone(), key_list_argument(right)],
             )),
             BinaryOperator::Arrow | BinaryOperator::LongArrow => {
-                let numeric = integer_index_literal(right).is_some();
-                let name = match (op, numeric) {
-                    (BinaryOperator::LongArrow, true) => "pgsqlite_json_get_array_text",
-                    (BinaryOperator::LongArrow, false) => "pgsqlite_json_get_text",
-                    (BinaryOperator::Arrow, true) => "pgsqlite_json_get_array_json",
-                    (BinaryOperator::Arrow, false) => "pgsqlite_json_get_json",
-                    _ => unreachable!(),
+                let name = if integer_index_literal(right).is_some() {
+                    match op {
+                        BinaryOperator::LongArrow => "pgsqlite_json_get_array_text",
+                        _ => "pgsqlite_json_get_array_json",
+                    }
+                } else if is_string_literal(right) {
+                    match op {
+                        BinaryOperator::LongArrow => "pgsqlite_json_get_text",
+                        _ => "pgsqlite_json_get_json",
+                    }
+                } else {
+                    match op {
+                        BinaryOperator::LongArrow => "pgsqlite_json_get_dynamic_text",
+                        _ => "pgsqlite_json_get_dynamic_json",
+                    }
                 };
                 Some(make_function(name, vec![(**left).clone(), (**right).clone()]))
             }
@@ -187,6 +195,16 @@ fn integer_index_literal(expr: &sqlparser::ast::Expr) -> Option<i64> {
         Expr::UnaryOp { op: UnaryOperator::Plus, expr } => integer_index_literal(expr),
         _ => None,
     }
+}
+
+fn is_string_literal(expr: &sqlparser::ast::Expr) -> bool {
+    matches!(
+        expr,
+        sqlparser::ast::Expr::Value(sqlparser::ast::ValueWithSpan {
+            value: sqlparser::ast::Value::SingleQuotedString(_),
+            ..
+        })
+    )
 }
 
 fn is_array_expr(expr: &sqlparser::ast::Expr) -> bool {

@@ -154,6 +154,18 @@ async fn jsonb_existence_operators_follow_object_and_array_semantics() {
         true,
     )
     .await;
+    assert_predicate(
+        client,
+        "'{\"NULL\":1}'::jsonb ?| '{NULL}'",
+        false,
+    )
+    .await;
+    assert_predicate(
+        client,
+        "'{\"NULL\":1}'::jsonb ?| '{\"NULL\"}'",
+        true,
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -217,6 +229,24 @@ async fn jsonb_path_operators_work_on_literals() {
     let param_row = client.query(&param_stmt, &[&"a"]).await.unwrap();
     let param_value: serde_json::Value = param_row[0].get(0);
     assert_eq!(param_value, serde_json::json!(1));
+
+    client
+        .simple_query("CREATE TABLE jsonb_array_data (data JSONB)")
+        .await
+        .unwrap();
+    client
+        .simple_query("INSERT INTO jsonb_array_data VALUES ('[\"a\",\"b\"]')")
+        .await
+        .unwrap();
+    let index_stmt = client
+        .prepare_typed(
+            "SELECT data ->> $1 FROM jsonb_array_data",
+            &[tokio_postgres::types::Type::INT4],
+        )
+        .await
+        .unwrap();
+    let index_row = client.query(&index_stmt, &[&0i32]).await.unwrap();
+    assert_eq!(index_row[0].get::<_, String>(0), "a");
 }
 
 #[tokio::test]
