@@ -4,8 +4,8 @@ use common::setup_test_server;
 
 #[tokio::test]
 async fn top_level_cte_executes_in_extended_protocol() {
-    let server = setup_test_server().await;
-    let client = &server.client;
+    let mut server = setup_test_server().await;
+    let client = &mut server.client;
     client
         .simple_query("CREATE TABLE cte_items (id INTEGER, label TEXT)")
         .await
@@ -290,6 +290,34 @@ async fn top_level_cte_executes_in_extended_protocol() {
         .await
         .unwrap();
     assert_eq!(literal_placeholder, 1);
+    let quoted_set_assignment = client
+        .execute(
+            "WITH picked(id) AS (SELECT 1) \
+             UPDATE cte_typed SET \"n\" = $1 WHERE id IN (SELECT id FROM picked)",
+            &[&10i32],
+        )
+        .await
+        .unwrap();
+    assert_eq!(quoted_set_assignment, 1);
+    let quoted_set_value = client
+        .query("SELECT n FROM cte_typed WHERE id = 1", &[])
+        .await
+        .unwrap();
+    assert_eq!(quoted_set_value[0].get::<_, i32>(0), 10);
+
+    let cte_insert_returning = client
+        .query(
+            "WITH new_row(id, label) AS (VALUES (3, 'inserted')) \
+             INSERT INTO cte_items (id, label) SELECT id, label FROM new_row \
+             RETURNING id, label",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(cte_insert_returning.len(), 1);
+    assert_eq!(cte_insert_returning[0].get::<_, i32>(0), 3);
+    assert_eq!(cte_insert_returning[0].get::<_, String>(1), "inserted");
+
     let cte_value_param = client
         .execute(
             "WITH ids(id) AS (VALUES ($1)) \
@@ -325,6 +353,22 @@ async fn top_level_cte_executes_in_extended_protocol() {
     assert_eq!(quoted_wildcard.len(), 1);
     assert_eq!(quoted_wildcard[0].get::<_, String>(0), "1");
     assert_eq!(quoted_wildcard[0].get::<_, String>(1), "updated");
+
+    let mut tx = client.transaction().await.unwrap();
+    let portal_statement = tx
+        .prepare(
+            "WITH picked(id) AS (SELECT id FROM cte_items) \
+             UPDATE cte_items SET label = 'portal' WHERE id IN (SELECT id FROM picked) \
+             RETURNING id",
+        )
+        .await
+        .unwrap();
+    let portal = tx.bind(&portal_statement, &[]).await.unwrap();
+    let first_batch = tx.query_portal(&portal, 1).await.unwrap();
+    let second_batch = tx.query_portal(&portal, 1).await.unwrap();
+    assert_eq!(first_batch.len(), 1);
+    assert_eq!(second_batch.len(), 1);
+    tx.rollback().await.unwrap();
 
     server.abort();
 }

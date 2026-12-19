@@ -7106,19 +7106,20 @@ impl ExtendedQueryHandler {
             let mut type_oid = None;
             if let Some(table) = table_name.as_deref() {
                 let param_escaped = regex::escape(&param);
+                let column_pattern = r#"(?:"([^"]+)"|(\w+))"#;
                 let patterns = [
-                    format!(r"(\w+)\s*=\s*{param_escaped}"),
-                    format!(r"(\w+)\s*<\s*{param_escaped}"),
-                    format!(r"(\w+)\s*>\s*{param_escaped}"),
-                    format!(r"(\w+)\s*<=\s*{param_escaped}"),
-                    format!(r"(\w+)\s*>=\s*{param_escaped}"),
-                    format!(r"(\w+)\s*!=\s*{param_escaped}"),
-                    format!(r"(\w+)\s*<>\s*{param_escaped}"),
+                    format!(r#"{column_pattern}\s*=\s*{param_escaped}"#),
+                    format!(r#"{column_pattern}\s*<\s*{param_escaped}"#),
+                    format!(r#"{column_pattern}\s*>\s*{param_escaped}"#),
+                    format!(r#"{column_pattern}\s*<=\s*{param_escaped}"#),
+                    format!(r#"{column_pattern}\s*>=\s*{param_escaped}"#),
+                    format!(r#"{column_pattern}\s*!=\s*{param_escaped}"#),
+                    format!(r#"{column_pattern}\s*<>\s*{param_escaped}"#),
                 ];
                 for pattern in patterns {
                     if let Ok(regex) = regex::Regex::new(&pattern)
                         && let Some(captures) = regex.captures(&query_lower)
-                        && let Some(column) = captures.get(1)
+                        && let Some(column) = captures.get(1).or_else(|| captures.get(2))
                         && let Ok(Some(pg_type)) = db
                             .get_schema_type_with_session(&session.id, table, column.as_str())
                             .await
