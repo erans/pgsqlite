@@ -49,10 +49,11 @@ impl NumericValidator {
         )?;
         
         let constraints = stmt.query_map([table_name], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                (row.get::<_, i32>(1)?, row.get::<_, i32>(2)?)
-            ))
+            let column_name = row
+                .get::<_, String>(0)?
+                .trim_matches('"')
+                .replace("\"\"", "\"");
+            Ok((column_name, (row.get::<_, i32>(1)?, row.get::<_, i32>(2)?)))
         })?;
         
         let mut table_constraints = HashMap::new();
@@ -537,7 +538,7 @@ fn parse_update_statement(sql: &str) -> Option<Vec<(String, String)>> {
     // Simple regex-based parser for UPDATE statements
     // This handles: UPDATE table SET col1 = val1, col2 = val2
     static UPDATE_REGEX: Lazy<Regex> = Lazy::new(|| {
-        Regex::new(r"(?i)UPDATE\s+\w+\s+SET\s+(.+?)(?:\s+WHERE|$)").unwrap()
+        Regex::new(r#"(?i)UPDATE\s+(?:\w+|"[^"]+")\s+SET\s+(.+?)(?:\s+WHERE|$)"#).unwrap()
     });
     
     let caps = UPDATE_REGEX.captures(sql)?;
@@ -551,7 +552,10 @@ fn parse_update_statement(sql: &str) -> Option<Vec<(String, String)>> {
     for assignment in assignments {
         let parts: Vec<&str> = assignment.splitn(2, '=').collect();
         if parts.len() == 2 {
-            let col_name = parts[0].trim().to_string();
+            let col_name = parts[0]
+                .trim()
+                .trim_matches('"')
+                .replace("\"\"", "\"");
             let value_with_quotes = parts[1].trim().to_string();
             
             // Skip validation for computed expressions or column references

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use parking_lot::RwLock;
 use crate::PgSqliteError;
 
@@ -10,6 +10,8 @@ pub struct PortalManager {
     max_portals: usize,
     /// Track portal execution state
     execution_state: RwLock<HashMap<String, PortalExecutionState>>,
+    /// Statements for which Describe(Statement) sent a RowDescription
+    described_statements: RwLock<HashSet<String>>,
 }
 
 /// Enhanced portal with execution state management
@@ -33,6 +35,8 @@ pub struct PortalExecutionState {
     pub is_complete: bool,
     /// Cached query result for partial fetching
     pub cached_result: Option<CachedQueryResult>,
+    /// Whether Describe(Portal) has already sent a RowDescription for this portal
+    pub described: bool,
 }
 
 /// Cached query results for partial fetching
@@ -54,6 +58,7 @@ impl PortalManager {
             portals: RwLock::new(HashMap::new()),
             max_portals,
             execution_state: RwLock::new(HashMap::new()),
+            described_statements: RwLock::new(HashSet::new()),
         }
     }
 
@@ -88,6 +93,7 @@ impl PortalManager {
             total_rows: None,
             is_complete: false,
             cached_result: None,
+            described: false,
         });
         
         Ok(())
@@ -101,6 +107,35 @@ impl PortalManager {
             *mp.last_accessed.write() = std::time::Instant::now();
             mp.portal.clone()
         })
+    }
+
+    pub fn mark_statement_described(&self, statement: &str) {
+        self.described_statements.write().insert(statement.to_string());
+    }
+
+    pub fn is_statement_described(&self, statement: &str) -> bool {
+        self.described_statements.read().contains(statement)
+    }
+
+    pub fn clear_statement_described(&self, statement: &str) {
+        self.described_statements.write().remove(statement);
+    }
+
+    pub fn set_described(&self, portal: &str, described: bool) -> Result<(), PgSqliteError> {
+        let mut states = self.execution_state.write();
+        if let Some(state) = states.get_mut(portal) {
+            state.described = described;
+            Ok(())
+        } else {
+            Err(PgSqliteError::Protocol(format!("Unknown portal: {portal}")))
+        }
+    }
+
+    pub fn is_described(&self, portal: &str) -> bool {
+        self.execution_state
+            .read()
+            .get(portal)
+            .is_some_and(|state| state.described)
     }
 
     /// Get mutable access to a portal
@@ -153,6 +188,7 @@ impl PortalManager {
     pub fn close_all_portals(&self) {
         self.portals.write().clear();
         self.execution_state.write().clear();
+        self.described_statements.write().clear();
     }
 
     /// Get number of active portals
