@@ -40,6 +40,44 @@ fn is_select_like_query(query: &str) -> bool {
     query_starts_with_ignore_case(query, "SELECT") || query_starts_with_ignore_case(query, "WITH")
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExtendedStatementKind {
+    Select,
+    Insert,
+    Update,
+    Delete,
+    Other,
+}
+
+fn extended_statement_kind(query: &str) -> ExtendedStatementKind {
+    if query_starts_with_ignore_case(query, "WITH")
+        && let Ok(parsed) = sqlparser::parser::Parser::parse_sql(
+            &sqlparser::dialect::PostgreSqlDialect {},
+            query,
+        )
+        && let Some(sqlparser::ast::Statement::Query(query_ast)) = parsed.first()
+    {
+        return match &*query_ast.body {
+            sqlparser::ast::SetExpr::Insert(_) => ExtendedStatementKind::Insert,
+            sqlparser::ast::SetExpr::Update(_) => ExtendedStatementKind::Update,
+            sqlparser::ast::SetExpr::Delete(_) => ExtendedStatementKind::Delete,
+            sqlparser::ast::SetExpr::Select(_)
+            | sqlparser::ast::SetExpr::SetOperation { .. }
+            | sqlparser::ast::SetExpr::Query(_)
+            | sqlparser::ast::SetExpr::Values(_)
+            | sqlparser::ast::SetExpr::Table(_) => ExtendedStatementKind::Select,
+            _ => ExtendedStatementKind::Other,
+        };
+    }
+    match crate::query::QueryTypeDetector::detect_query_type(query) {
+        crate::query::QueryType::Select => ExtendedStatementKind::Select,
+        crate::query::QueryType::Insert => ExtendedStatementKind::Insert,
+        crate::query::QueryType::Update => ExtendedStatementKind::Update,
+        crate::query::QueryType::Delete => ExtendedStatementKind::Delete,
+        _ => ExtendedStatementKind::Other,
+    }
+}
+
 /// Find position of a keyword in query text (case-insensitive)
 #[inline]
 fn find_keyword_position(query: &str, keyword: &str) -> Option<usize> {
@@ -380,8 +418,8 @@ impl ExtendedQueryHandler {
                                 (types.clone(), Some(types), None, Vec::new())
                             }
                         }
-                    } else if query_starts_with_ignore_case(&query, "SELECT")
-                        || query_starts_with_ignore_case(&query, "WITH")
+                    } else if is_select_like_query(&query)
+                        && extended_statement_kind(&query) == ExtendedStatementKind::Select
                     {
                         let types = Self::analyze_select_params(&query, db, session).await.unwrap_or_else(|_| {
                             // If we can't determine types, default to text
@@ -598,8 +636,8 @@ impl ExtendedQueryHandler {
         info!("PARSE: Analyzing query '{}' for field descriptions", translated_for_analysis);
         info!("PARSE: Original query: {}", cleaned_query);
         info!("PARSE: Is simple param select: {}", is_simple_param_select);
-        let field_descriptions = if query_starts_with_ignore_case(&cleaned_query, "SELECT")
-            || query_starts_with_ignore_case(&cleaned_query, "WITH")
+        let field_descriptions = if is_select_like_query(&cleaned_query)
+            && extended_statement_kind(&cleaned_query) == ExtendedStatementKind::Select
         {
             // Don't try to get field descriptions if this is a catalog query
             // These queries are handled specially and don't need real field info
@@ -2026,13 +2064,20 @@ impl ExtendedQueryHandler {
         }
         
         // Execute based on query type
-        if query_starts_with_ignore_case(&final_query, "SELECT")
-            || query_starts_with_ignore_case(&final_query, "WITH")
-        {
+        let statement_kind = extended_statement_kind(&final_query);
+        if is_select_like_query(&final_query) && statement_kind == ExtendedStatementKind::Select {
             Self::execute_select(framed, db, session, &portal, &final_query, max_rows).await?;
-        } else if query_starts_with_ignore_case(&final_query, "INSERT") 
-            || query_starts_with_ignore_case(&final_query, "UPDATE") 
-            || query_starts_with_ignore_case(&final_query, "DELETE") {
+        } else if query_starts_with_ignore_case(&final_query, "INSERT")
+            || query_starts_with_ignore_case(&final_query, "UPDATE")
+            || query_starts_with_ignore_case(&final_query, "DELETE")
+            || (query_starts_with_ignore_case(&final_query, "WITH")
+                && matches!(
+                    statement_kind,
+                    ExtendedStatementKind::Insert
+                        | ExtendedStatementKind::Update
+                        | ExtendedStatementKind::Delete
+                ))
+        {
             Self::execute_dml(framed, db, &final_query, &portal, session).await?;
         } else if query_starts_with_ignore_case(&final_query, "CREATE") 
             || query_starts_with_ignore_case(&final_query, "DROP") 
