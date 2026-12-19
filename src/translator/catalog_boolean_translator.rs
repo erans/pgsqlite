@@ -259,9 +259,20 @@ fn build_cte_lineage(query: &Query, inherited: &CteLineage) -> CteLineage {
     let mut ctes = inherited.clone();
     if let Some(with) = &query.with {
         for cte in &with.cte_tables {
+            let name = cte.alias.name.value.to_ascii_lowercase();
+            let seed = if let SetExpr::SetOperation { left, .. } = &*cte.query.body {
+                project_set_expr_columns(left, &ctes)
+                    .map(|layout| apply_alias_columns(Some(&cte.alias), layout))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            if !seed.is_empty() {
+                ctes.insert(name.clone(), seed);
+            }
             let layout = project_query_columns(&cte.query, &ctes).unwrap_or_default();
             let layout = apply_alias_columns(Some(&cte.alias), layout);
-            ctes.insert(cte.alias.name.value.to_ascii_lowercase(), layout);
+            ctes.insert(name, layout);
         }
     }
     ctes
@@ -1126,6 +1137,23 @@ mod tests {
         );
         assert!(projected_boolean_outputs(query).unwrap().contains(&0));
         assert!(is_projected_catalog_boolean(query, "rolcanlogin"));
+    }
+
+    #[test]
+    fn tracks_recursive_cte_boolean_lineage() {
+        use super::{is_projected_catalog_boolean, projected_boolean_outputs};
+        let query = "WITH RECURSIVE r(can_login) AS (\
+                     SELECT rolcanlogin FROM pg_roles UNION SELECT can_login FROM r\
+                     ) SELECT can_login FROM r WHERE can_login = 't'";
+        assert_eq!(
+            translate(query),
+            "WITH RECURSIVE r (can_login) AS (SELECT rolcanlogin FROM pg_roles UNION SELECT can_login FROM r) SELECT can_login FROM r WHERE can_login = 1"
+        );
+        let select_query = "WITH RECURSIVE r(can_login) AS (\
+                            SELECT rolcanlogin FROM pg_roles UNION SELECT can_login FROM r\
+                            ) SELECT can_login FROM r";
+        assert!(projected_boolean_outputs(select_query).unwrap().contains(&0));
+        assert!(is_projected_catalog_boolean(select_query, "can_login"));
     }
 
     #[test]
