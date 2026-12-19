@@ -430,6 +430,19 @@ impl ExtendedQueryHandler {
                         
                         let table = extract_table_name_from_select(&query);
                         (types.clone(), Some(types), table, Vec::new())
+                    } else if query_starts_with_ignore_case(&query, "WITH")
+                        && matches!(
+                            extended_statement_kind(&query),
+                            ExtendedStatementKind::Insert
+                                | ExtendedStatementKind::Update
+                                | ExtendedStatementKind::Delete
+                        )
+                    {
+                        let types = Self::analyze_dml_params(&query, db, session).await.unwrap_or_else(|_| {
+                            let param_count = ParameterParser::count_parameters(&query);
+                            vec![PgType::Text.to_oid(); param_count]
+                        });
+                        (types.clone(), Some(types), None, Vec::new())
                     } else {
                         // Other query types - just count parameters
                         let param_count = ParameterParser::count_parameters(&query);
@@ -2080,7 +2093,7 @@ impl ExtendedQueryHandler {
                         | ExtendedStatementKind::Delete
                 ))
         {
-            Self::execute_dml(framed, db, &final_query, &portal, session).await?;
+            Self::execute_dml(framed, db, &final_query, &portal, session, max_rows).await?;
         } else if query_starts_with_ignore_case(&final_query, "CREATE") 
             || query_starts_with_ignore_case(&final_query, "DROP") 
             || query_starts_with_ignore_case(&final_query, "ALTER") {
@@ -5823,6 +5836,7 @@ impl ExtendedQueryHandler {
         query: &str,
         portal_name: &str,
         session: &Arc<SessionState>,
+        max_rows: i32,
     ) -> Result<(), PgSqliteError>
     where
         T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -5843,6 +5857,7 @@ impl ExtendedQueryHandler {
                 portal_name,
                 query,
                 &result_formats,
+                max_rows,
             )
             .await;
         }
@@ -5980,6 +5995,18 @@ impl ExtendedQueryHandler {
         Ok(converted_rows)
     }
 
+    fn returning_source_column(expr: &sqlparser::ast::Expr) -> Option<String> {
+        match expr {
+            sqlparser::ast::Expr::Identifier(ident) => Some(ident.value.clone()),
+            sqlparser::ast::Expr::CompoundIdentifier(parts) => {
+                parts.last().map(|part| part.value.clone())
+            }
+            sqlparser::ast::Expr::Nested(inner) => Self::returning_source_column(inner),
+            sqlparser::ast::Expr::Cast { expr, .. } => Self::returning_source_column(expr),
+            _ => None,
+        }
+    }
+
     async fn parse_returning_field_descriptions(
         db: &Arc<DbHandler>,
         session: &Arc<SessionState>,
@@ -6003,7 +6030,7 @@ impl ExtendedQueryHandler {
             }
             _ => None,
         };
-        let columns: Vec<String> = if returning_clause.trim() == "*" {
+        let items: Vec<(String, Option<String>)> = if returning_clause.trim() == "*" {
             if let Some(table) = table_name.as_deref() {
                 let table = table.to_string();
                 db.with_session_connection(&session.id, |conn| {
@@ -6017,29 +6044,79 @@ impl ExtendedQueryHandler {
                 })
                 .await
                 .unwrap_or_default()
+                .into_iter()
+                .map(|column| (column.clone(), Some(column)))
+                .collect()
             } else {
                 Vec::new()
             }
         } else {
-            returning_clause
-                .split(',')
-                .filter_map(|item| {
-                    let item = item.trim();
-                    let item = item.rsplit('.').next().unwrap_or(item);
-                    let name = item.split_whitespace().next()?.trim_matches('"');
-                    (!name.is_empty()).then(|| name.to_string())
+            let projection_sql = format!("SELECT {returning_clause}");
+            let parsed = sqlparser::parser::Parser::parse_sql(
+                &sqlparser::dialect::PostgreSqlDialect {},
+                &projection_sql,
+            )
+            .ok();
+            let parsed_items = parsed.as_ref().and_then(|parsed| {
+                parsed.first().and_then(|statement| match statement {
+                    sqlparser::ast::Statement::Query(query) => {
+                        let sqlparser::ast::SetExpr::Select(select) = &*query.body else {
+                            return None;
+                        };
+                        Some(
+                            select
+                                .projection
+                                .iter()
+                                .map(|item| match item {
+                                    sqlparser::ast::SelectItem::UnnamedExpr(expr) => {
+                                        (expr.to_string(), Self::returning_source_column(expr))
+                                    }
+                                    sqlparser::ast::SelectItem::ExprWithAlias { expr, alias } => {
+                                        (alias.value.clone(), Self::returning_source_column(expr))
+                                    }
+                                    _ => (item.to_string(), None),
+                                })
+                                .collect::<Vec<_>>(),
+                        )
+                    }
+                    _ => None,
                 })
-                .collect()
+            });
+            parsed_items.unwrap_or_else(|| {
+                returning_clause
+                    .split(',')
+                    .map(|item| (item.trim().to_string(), None))
+                    .collect()
+            })
         };
-        Self::build_returning_field_descriptions(
-            db,
-            session,
-            table_name.as_deref().unwrap_or(""),
-            &columns,
-            &[],
-            &returning_clause,
-        )
-        .await
+        let mut fields = Vec::with_capacity(items.len());
+        for (index, (name, source_column)) in items.into_iter().enumerate() {
+            let type_oid = if let (Some(table), Some(column)) =
+                (table_name.as_deref(), source_column.as_deref())
+            {
+                match db
+                    .get_schema_type_with_session(&session.id, table, column)
+                    .await
+                {
+                    Ok(Some(pg_type)) => {
+                        crate::types::SchemaTypeMapper::pg_type_string_to_oid(&pg_type)
+                    }
+                    _ => PgType::Text.to_oid(),
+                }
+            } else {
+                PgType::Text.to_oid()
+            };
+            fields.push(FieldDescription {
+                name,
+                table_oid: 0,
+                column_id: (index + 1) as i16,
+                type_oid,
+                type_size: -1,
+                type_modifier: -1,
+                format: 0,
+            });
+        }
+        fields
     }
 
     async fn execute_dml_with_returning<T>(
@@ -6049,6 +6126,7 @@ impl ExtendedQueryHandler {
         portal_name: &str,
         query: &str,
         result_formats: &[i16],
+        max_rows: i32,
     ) -> Result<(), PgSqliteError>
     where
         T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -6066,69 +6144,112 @@ impl ExtendedQueryHandler {
 
         if query_starts_with_ignore_case(query, "WITH") {
             let kind = extended_statement_kind(&base_query);
-            let table_name = match kind {
-                ExtendedStatementKind::Insert => {
-                    ReturningTranslator::extract_table_from_insert(&base_query)
-                }
-                ExtendedStatementKind::Update => {
-                    ReturningTranslator::extract_table_from_update(&base_query)
-                }
-                ExtendedStatementKind::Delete => {
-                    ReturningTranslator::extract_table_from_delete(&base_query)
-                }
-                _ => None,
+            let state = session.portal_manager.get_execution_state(portal_name);
+            let cached = state.as_ref().and_then(|state| state.cached_result.clone());
+            let start_offset = state.as_ref().map(|state| state.row_offset).unwrap_or(0);
+            let first_execution = cached.is_none();
+            let (fields, rows) = if let Some(cached) = cached {
+                (cached.field_descriptions, cached.rows)
+            } else {
+                let table_name = match kind {
+                    ExtendedStatementKind::Insert => {
+                        ReturningTranslator::extract_table_from_insert(&base_query)
+                    }
+                    ExtendedStatementKind::Update => {
+                        ReturningTranslator::extract_table_from_update(&base_query)
+                    }
+                    ExtendedStatementKind::Delete => {
+                        ReturningTranslator::extract_table_from_delete(&base_query)
+                    }
+                    _ => None,
+                };
+                let cached_conn = Self::get_or_cache_connection(session, db).await;
+                let response = db
+                    .query_with_session_cached(query, &session.id, cached_conn.as_ref())
+                    .await?;
+                let fields = Self::parse_returning_field_descriptions(db, session, query).await;
+                let fields = if fields.len() == response.columns.len() {
+                    fields
+                } else {
+                    Self::build_returning_field_descriptions(
+                        db,
+                        session,
+                        table_name.as_deref().unwrap_or(""),
+                        &response.columns,
+                        result_formats,
+                        &returning_clause,
+                    )
+                    .await
+                };
+                let rows = if let Some(table_name) = table_name.as_deref() {
+                    Self::convert_returning_timestamps(
+                        db,
+                        session,
+                        table_name,
+                        &response.columns,
+                        response.rows,
+                    )
+                    .await?
+                } else {
+                    response.rows
+                };
+                session.portal_manager.update_execution_state(
+                    portal_name,
+                    0,
+                    false,
+                    Some(crate::session::CachedQueryResult {
+                        rows: rows.clone(),
+                        field_descriptions: fields.clone(),
+                        command_tag: String::new(),
+                    }),
+                )?;
+                (fields, rows)
             };
-            let cached_conn = Self::get_or_cache_connection(session, db).await;
-            let response = db
-                .query_with_session_cached(query, &session.id, cached_conn.as_ref())
-                .await?;
-            let fields = Self::build_returning_field_descriptions(
-                db,
-                session,
-                table_name.as_deref().unwrap_or(""),
-                &response.columns,
-                result_formats,
-                &returning_clause,
-            )
-            .await;
             let field_types: Vec<i32> = fields.iter().map(|field| field.type_oid).collect();
-            let field_types: Vec<i32> = fields.iter().map(|field| field.type_oid).collect();
-            if send_row_desc {
+            if first_execution && send_row_desc {
                 framed
                     .send(BackendMessage::RowDescription(fields))
                     .await
                     .map_err(PgSqliteError::Io)?;
             }
-            let affected = response.rows.len();
-            let rows = if let Some(table_name) = table_name.as_deref() {
-                Self::convert_returning_timestamps(
-                    db,
-                    session,
-                    table_name,
-                    &response.columns,
-                    response.rows,
-                )
-                .await?
+            let total = rows.len();
+            let take = if max_rows > 0 {
+                std::cmp::min(max_rows as usize, total.saturating_sub(start_offset))
             } else {
-                response.rows
+                total.saturating_sub(start_offset)
             };
-            for row in rows {
-                let encoded_row = Self::encode_row(&row, result_formats, &field_types)?;
+            for row in rows.iter().skip(start_offset).take(take) {
+                let encoded_row = Self::encode_row(row, result_formats, &field_types)?;
                 framed
                     .send(BackendMessage::DataRow(encoded_row))
                     .await
                     .map_err(PgSqliteError::Io)?;
             }
-            let tag = match kind {
-                ExtendedStatementKind::Insert => format!("INSERT 0 {affected}"),
-                ExtendedStatementKind::Update => format!("UPDATE {affected}"),
-                ExtendedStatementKind::Delete => format!("DELETE {affected}"),
-                _ => format!("OK {affected}"),
-            };
-            framed
-                .send(BackendMessage::CommandComplete { tag })
-                .await
-                .map_err(PgSqliteError::Io)?;
+            let new_offset = start_offset + take;
+            let is_complete = new_offset >= total;
+            session.portal_manager.update_execution_state(
+                portal_name,
+                new_offset,
+                is_complete,
+                None,
+            )?;
+            if max_rows > 0 && !is_complete {
+                framed
+                    .send(BackendMessage::PortalSuspended)
+                    .await
+                    .map_err(PgSqliteError::Io)?;
+            } else {
+                let tag = match kind {
+                    ExtendedStatementKind::Insert => format!("INSERT 0 {total}"),
+                    ExtendedStatementKind::Update => format!("UPDATE {total}"),
+                    ExtendedStatementKind::Delete => format!("DELETE {total}"),
+                    _ => format!("OK {total}"),
+                };
+                framed
+                    .send(BackendMessage::CommandComplete { tag })
+                    .await
+                    .map_err(PgSqliteError::Io)?;
+            }
             return Ok(());
         }
 
@@ -6752,6 +6873,104 @@ impl ExtendedQueryHandler {
     }
 
     /// Analyze SELECT query to determine parameter types from WHERE clause
+    async fn analyze_dml_params(
+        query: &str,
+        db: &Arc<DbHandler>,
+        session: &Arc<SessionState>,
+    ) -> Result<Vec<i32>, PgSqliteError> {
+        let kind = extended_statement_kind(query);
+        let dml_pattern = match kind {
+            ExtendedStatementKind::Insert => r"(?i)INSERT\s+INTO\s+([^\s(]+)",
+            ExtendedStatementKind::Update => r"(?i)UPDATE\s+([^\s]+)",
+            ExtendedStatementKind::Delete => r"(?i)DELETE\s+FROM\s+([^\s]+)",
+            _ => return Ok(Vec::new()),
+        };
+        let table_name = regex::Regex::new(dml_pattern)
+            .ok()
+            .and_then(|regex| regex.captures_iter(query).last())
+            .and_then(|captures| captures.get(1))
+            .map(|m| m.as_str().trim_matches('"').to_string());
+        let insert_values = if matches!(kind, ExtendedStatementKind::Insert) {
+            regex::Regex::new(
+                r"(?is)INSERT\s+INTO\s+[^\s(]+\s*\(([^)]*)\)\s*VALUES\s*\(([^)]*)\)",
+            )
+            .ok()
+            .and_then(|regex| regex.captures_iter(query).last())
+            .and_then(|captures| {
+                let columns = captures.get(1)?.as_str();
+                let values = captures.get(2)?.as_str();
+                Some((
+                    columns
+                        .split(',')
+                        .map(|c| c.trim().trim_matches('"').to_string())
+                        .collect::<Vec<_>>(),
+                    values
+                        .split(',')
+                        .map(|v| v.trim().to_string())
+                        .collect::<Vec<_>>(),
+                ))
+            })
+        } else {
+            None
+        };
+        let query_lower = query.to_lowercase();
+        let mut param_types = Vec::new();
+        for i in 1..=99 {
+            let param = format!("${i}");
+            if !query.contains(&param) {
+                break;
+            }
+            let cast_pattern = format!(r"\${i}::\s*(\w+)");
+            if let Ok(cast_regex) = regex::Regex::new(&cast_pattern)
+                && let Some(captures) = cast_regex.captures(query)
+                && let Some(type_match) = captures.get(1)
+            {
+                param_types.push(Self::pg_type_name_to_oid(type_match.as_str()));
+                continue;
+            }
+            let mut type_oid = None;
+            if let Some(table) = table_name.as_deref() {
+                let param_escaped = regex::escape(&param);
+                let patterns = [
+                    format!(r"(\w+)\s*=\s*{param_escaped}"),
+                    format!(r"(\w+)\s*<\s*{param_escaped}"),
+                    format!(r"(\w+)\s*>\s*{param_escaped}"),
+                    format!(r"(\w+)\s*<=\s*{param_escaped}"),
+                    format!(r"(\w+)\s*>=\s*{param_escaped}"),
+                    format!(r"(\w+)\s*!=\s*{param_escaped}"),
+                    format!(r"(\w+)\s*<>\s*{param_escaped}"),
+                ];
+                for pattern in patterns {
+                    if let Ok(regex) = regex::Regex::new(&pattern)
+                        && let Some(captures) = regex.captures(&query_lower)
+                        && let Some(column) = captures.get(1)
+                        && let Ok(Some(pg_type)) = db
+                            .get_schema_type_with_session(&session.id, table, column.as_str())
+                            .await
+                    {
+                        type_oid = Some(crate::types::SchemaTypeMapper::pg_type_string_to_oid(
+                            &pg_type,
+                        ));
+                        break;
+                    }
+                }
+                if type_oid.is_none()
+                    && let Some((columns, values)) = &insert_values
+                    && let Some(index) = values.iter().position(|value| value == &param)
+                    && let Some(column) = columns.get(index)
+                    && let Ok(Some(pg_type)) = db
+                        .get_schema_type_with_session(&session.id, table, column)
+                        .await
+                {
+                    type_oid =
+                        Some(crate::types::SchemaTypeMapper::pg_type_string_to_oid(&pg_type));
+                }
+            }
+            param_types.push(type_oid.unwrap_or(PgType::Text.to_oid()));
+        }
+        Ok(param_types)
+    }
+
     async fn analyze_select_params(query: &str, db: &Arc<DbHandler>, session: &Arc<SessionState>) -> Result<Vec<i32>, PgSqliteError> {
         // First, check for explicit parameter casts like $1::int4
         let mut param_types = Vec::new();

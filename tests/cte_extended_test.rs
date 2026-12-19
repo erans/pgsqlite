@@ -103,6 +103,28 @@ async fn top_level_cte_executes_in_extended_protocol() {
         .unwrap();
     assert_eq!(returned_label[0].get::<_, String>(0), "returning");
 
+    let expression_returning = client
+        .query(
+            "WITH picked(id) AS (VALUES (2)) \
+             UPDATE cte_items SET label = 'expr' WHERE id IN (SELECT id FROM picked) \
+             RETURNING coalesce(label, 'fallback') AS label_out",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(expression_returning.len(), 1);
+    assert_eq!(expression_returning[0].get::<_, String>(0), "expr");
+
+    let parameterized_cte_update = client
+        .execute(
+            "WITH picked(id) AS (VALUES (2)) \
+             UPDATE cte_items SET label = 'param' WHERE id = $1 AND id IN (SELECT id FROM picked)",
+            &[&2i32],
+        )
+        .await
+        .unwrap();
+    assert_eq!(parameterized_cte_update, 1);
+
     let normal_returning = client
         .query(
             "UPDATE cte_items SET label = 'normal' WHERE id = 2 RETURNING id",
