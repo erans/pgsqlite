@@ -880,9 +880,14 @@ pub fn is_projected_catalog_boolean(query: &str, column_name: &str) -> bool {
     let Some(layout) = project_query_columns(query_ast, &CteLineage::new()) else {
         return false;
     };
-    layout
+    let mut matching = layout
         .iter()
-        .any(|column| column.name == target && column.is_boolean)
+        .filter(|column| column.name == target)
+        .map(|column| column.is_boolean);
+    let Some(first) = matching.next() else {
+        return false;
+    };
+    first && matching.all(|is_boolean| is_boolean)
 }
 
 #[cfg(test)]
@@ -1121,6 +1126,17 @@ mod tests {
         );
         assert!(projected_boolean_outputs(query).unwrap().contains(&0));
         assert!(is_projected_catalog_boolean(query, "rolcanlogin"));
+    }
+
+    #[test]
+    fn does_not_type_duplicate_output_names_as_boolean() {
+        use super::{is_projected_catalog_boolean, projected_boolean_outputs};
+        let query = "SELECT rolcanlogin AS x, 0 AS x FROM pg_roles \
+                     UNION ALL SELECT rolcanlogin, 0 FROM pg_roles";
+        let indices = projected_boolean_outputs(query).unwrap();
+        assert!(indices.contains(&0));
+        assert!(!indices.contains(&1));
+        assert!(!is_projected_catalog_boolean(query, "x"));
     }
 
     #[test]

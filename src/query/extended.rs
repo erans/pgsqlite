@@ -2090,9 +2090,19 @@ impl ExtendedQueryHandler {
                     }
                 }
             } else {
-                for field in &mut fields {
-                    field.type_oid =
-                        Self::get_catalog_column_type(&field.name.to_lowercase(), query);
+                let leftmost_select = Self::v29i_leftmost_select(&query_stmt.body);
+                for (index, field) in fields.iter_mut().enumerate() {
+                    let projected_type = leftmost_select
+                        .and_then(|select| select.projection.get(index))
+                        .and_then(|item| match item {
+                            sqlparser::ast::SelectItem::UnnamedExpr(expr) => Some(expr),
+                            sqlparser::ast::SelectItem::ExprWithAlias { expr, .. } => Some(expr),
+                            _ => None,
+                        })
+                        .map(|expr| Self::v29i_expression_oid(expr, query));
+                    field.type_oid = projected_type.unwrap_or_else(|| {
+                        Self::get_catalog_column_type(&field.name.to_lowercase(), query)
+                    });
                 }
             }
         }
@@ -2104,6 +2114,21 @@ impl ExtendedQueryHandler {
             }
         }
         fields
+    }
+
+    fn v29i_leftmost_select(
+        expr: &sqlparser::ast::SetExpr,
+    ) -> Option<&sqlparser::ast::Select> {
+        match expr {
+            sqlparser::ast::SetExpr::Select(select) => Some(select),
+            sqlparser::ast::SetExpr::SetOperation { left, .. } => {
+                Self::v29i_leftmost_select(left)
+            }
+            sqlparser::ast::SetExpr::Query(query) => {
+                Self::v29i_leftmost_select(&query.body)
+            }
+            _ => None,
+        }
     }
 
     fn v29i_expression_oid(expr: &sqlparser::ast::Expr, query: &str) -> i32 {

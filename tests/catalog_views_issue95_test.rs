@@ -254,6 +254,23 @@ async fn migrated_catalog_views_support_queries_aggregates_and_joins() {
             .count(),
         2
     );
+    let duplicate_names = client
+        .query(
+            "SELECT rolcanlogin AS x, 0 AS x FROM pg_roles \
+             UNION ALL SELECT rolcanlogin, 0 FROM pg_roles",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(duplicate_names.len(), 6);
+    assert_eq!(
+        duplicate_names
+            .iter()
+            .filter(|row| row.get::<_, bool>(0))
+            .count(),
+        4
+    );
+    assert!(duplicate_names.iter().all(|row| row.get::<_, i32>(1) == 0));
     let role_bool_param = client
         .query(
             "SELECT rolcanlogin FROM pg_roles WHERE rolname = $1",
