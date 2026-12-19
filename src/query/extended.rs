@@ -2065,34 +2065,70 @@ impl ExtendedQueryHandler {
             &sqlparser::dialect::PostgreSqlDialect {},
             query,
         ) && let Some(sqlparser::ast::Statement::Query(query_stmt)) = parsed.first()
-            && let sqlparser::ast::SetExpr::Select(select) = &*query_stmt.body
         {
-            if select.projection.len() == fields.len() {
-                for (field, projection) in fields.iter_mut().zip(select.projection.iter()) {
-                    let expr = match projection {
-                        sqlparser::ast::SelectItem::UnnamedExpr(expr) => expr,
-                        sqlparser::ast::SelectItem::ExprWithAlias { expr, .. } => expr,
+            if let sqlparser::ast::SetExpr::Select(select) = &*query_stmt.body {
+                if select.projection.len() == fields.len() {
+                    for (field, projection) in fields.iter_mut().zip(select.projection.iter()) {
+                        let expr = match projection {
+                            sqlparser::ast::SelectItem::UnnamedExpr(expr) => expr,
+                            sqlparser::ast::SelectItem::ExprWithAlias { expr, .. } => expr,
+                            sqlparser::ast::SelectItem::Wildcard(_)
+                            | sqlparser::ast::SelectItem::QualifiedWildcard(_, _) => continue,
+                        };
+                        field.type_oid = Self::v29i_expression_oid(expr, query);
+                    }
+                } else if select.projection.iter().all(|projection| {
+                    matches!(
+                        projection,
                         sqlparser::ast::SelectItem::Wildcard(_)
-                        | sqlparser::ast::SelectItem::QualifiedWildcard(_, _) => continue,
-                    };
-                    field.type_oid = Self::v29i_expression_oid(expr, query);
+                            | sqlparser::ast::SelectItem::QualifiedWildcard(_, _)
+                    )
+                }) {
+                    for field in &mut fields {
+                        field.type_oid =
+                            Self::get_catalog_column_type(&field.name.to_lowercase(), query);
+                    }
                 }
-                return fields;
+            } else {
+                let leftmost_select = Self::v29i_leftmost_select(&query_stmt.body);
+                for (index, field) in fields.iter_mut().enumerate() {
+                    let projected_type = leftmost_select
+                        .and_then(|select| select.projection.get(index))
+                        .and_then(|item| match item {
+                            sqlparser::ast::SelectItem::UnnamedExpr(expr) => Some(expr),
+                            sqlparser::ast::SelectItem::ExprWithAlias { expr, .. } => Some(expr),
+                            _ => None,
+                        })
+                        .map(|expr| Self::v29i_expression_oid(expr, query));
+                    field.type_oid = projected_type.unwrap_or_else(|| {
+                        Self::get_catalog_column_type(&field.name.to_lowercase(), query)
+                    });
+                }
             }
-            if select.projection.iter().all(|projection| {
-                matches!(
-                    projection,
-                    sqlparser::ast::SelectItem::Wildcard(_)
-                        | sqlparser::ast::SelectItem::QualifiedWildcard(_, _)
-                )
-            }) {
-                for field in &mut fields {
-                    field.type_oid =
-                        Self::get_catalog_column_type(&field.name.to_lowercase(), query);
+        }
+        if let Some(indices) = crate::translator::projected_catalog_boolean_indices(query) {
+            for index in indices {
+                if let Some(field) = fields.get_mut(index) {
+                    field.type_oid = PgType::Bool.to_oid();
                 }
             }
         }
         fields
+    }
+
+    fn v29i_leftmost_select(
+        expr: &sqlparser::ast::SetExpr,
+    ) -> Option<&sqlparser::ast::Select> {
+        match expr {
+            sqlparser::ast::SetExpr::Select(select) => Some(select),
+            sqlparser::ast::SetExpr::SetOperation { left, .. } => {
+                Self::v29i_leftmost_select(left)
+            }
+            sqlparser::ast::SetExpr::Query(query) => {
+                Self::v29i_leftmost_select(&query.body)
+            }
+            _ => None,
+        }
     }
 
     fn v29i_expression_oid(expr: &sqlparser::ast::Expr, query: &str) -> i32 {
@@ -3914,6 +3950,10 @@ impl ExtendedQueryHandler {
         const TEXT_ARRAY_TYPE: i32 = 1009;
         const PG_NODE_TREE_TYPE: i32 = 194;
         
+        if crate::translator::is_projected_catalog_boolean(original_query, column_name) {
+            return PgType::Bool.to_oid();
+        }
+
         // Determine which catalog table based on column name patterns first, then query content
         // First check if this is a pg_attribute column (regardless of what tables are in the query)
         if column_name.starts_with("att") ||

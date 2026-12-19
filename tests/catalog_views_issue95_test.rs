@@ -189,6 +189,103 @@ async fn migrated_catalog_views_support_queries_aggregates_and_joins() {
         .await
         .unwrap();
     assert_eq!(null_safe_truth.len(), 2);
+    let union_bools = client
+        .query(
+            "SELECT rolcanlogin FROM pg_roles UNION ALL SELECT rolcanlogin FROM pg_roles",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(union_bools.len(), 6);
+    assert_eq!(
+        union_bools.iter().filter(|row| row.get::<_, bool>(0)).count(),
+        4
+    );
+    let union_with_null = client
+        .query(
+            "SELECT rolcanlogin FROM pg_roles UNION ALL SELECT NULL",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(union_with_null.len(), 4);
+    assert_eq!(
+        union_with_null
+            .iter()
+            .filter(|row| row.get::<_, Option<bool>>(0) == Some(true))
+            .count(),
+        2
+    );
+    let values_null_union = client
+        .query(
+            "SELECT rolcanlogin FROM pg_roles UNION ALL VALUES (NULL)",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(values_null_union.len(), 4);
+    assert_eq!(
+        values_null_union
+            .iter()
+            .filter(|row| row.get::<_, Option<bool>>(0) == Some(true))
+            .count(),
+        2
+    );
+    let cast_null_union = client
+        .query(
+            "SELECT rolcanlogin FROM pg_roles UNION ALL SELECT CAST(NULL AS BOOLEAN)",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(cast_null_union.len(), 4);
+    assert_eq!(
+        cast_null_union
+            .iter()
+            .filter(|row| row.get::<_, Option<bool>>(0) == Some(true))
+            .count(),
+        2
+    );
+    let union_true = client
+        .query(
+            "SELECT rolcanlogin FROM pg_roles UNION ALL SELECT TRUE",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(union_true.len(), 4);
+    assert_eq!(
+        union_true.iter().filter(|row| row.get::<_, bool>(0)).count(),
+        3
+    );
+    let alias_bool = client
+        .query("SELECT rolcanlogin AS can_login FROM pg_roles", &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        alias_bool
+            .iter()
+            .filter(|row| row.get::<_, bool>(0))
+            .count(),
+        2
+    );
+    let duplicate_names = client
+        .query(
+            "SELECT rolcanlogin AS x, 0 AS x FROM pg_roles \
+             UNION ALL SELECT rolcanlogin, 0 FROM pg_roles",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(duplicate_names.len(), 6);
+    assert_eq!(
+        duplicate_names
+            .iter()
+            .filter(|row| row.get::<_, bool>(0))
+            .count(),
+        4
+    );
+    assert!(duplicate_names.iter().all(|row| row.get::<_, i32>(1) == 0));
     let role_bool_param = client
         .query(
             "SELECT rolcanlogin FROM pg_roles WHERE rolname = $1",
