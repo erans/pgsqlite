@@ -260,7 +260,28 @@ async fn top_level_cte_executes_in_extended_protocol() {
     assert_eq!(literal_returning_label[0].get::<_, String>(0), " RETURNING ");
 
     client
+        .simple_query("CREATE TABLE cte_quoted_amounts (id INTEGER PRIMARY KEY, \"value\" NUMERIC(5,2))")
+        .await
+        .unwrap();
+    let quoted_out_of_range = client
+        .execute(
+            "WITH picked(id) AS (SELECT 1) \
+             UPDATE cte_quoted_amounts SET \"value\" = 1234.56 WHERE id IN (SELECT id FROM picked)",
+            &[],
+        )
+        .await;
+    assert!(quoted_out_of_range.is_err());
+
+    client
         .simple_query("CREATE TABLE cte_typed (id INTEGER PRIMARY KEY, n INTEGER)")
+        .await
+        .unwrap();
+    client
+        .simple_query("CREATE TABLE cte_case (id INTEGER PRIMARY KEY, \"N\" INTEGER)")
+        .await
+        .unwrap();
+    client
+        .simple_query("INSERT INTO cte_case VALUES (1, 0)")
         .await
         .unwrap();
     client
@@ -318,6 +339,21 @@ async fn top_level_cte_executes_in_extended_protocol() {
     assert_eq!(cte_insert_returning[0].get::<_, i32>(0), 3);
     assert_eq!(cte_insert_returning[0].get::<_, String>(1), "inserted");
 
+    let case_assignment = client
+        .execute(
+            "WITH picked(id) AS (SELECT 1) \
+             UPDATE cte_case SET \"N\" = $1 WHERE id IN (SELECT id FROM picked)",
+            &[&5i32],
+        )
+        .await
+        .unwrap();
+    assert_eq!(case_assignment, 1);
+    let case_value = client
+        .query("SELECT \"N\" FROM cte_case WHERE id = 1", &[])
+        .await
+        .unwrap();
+    assert_eq!(case_value[0].get::<_, i32>(0), 5);
+
     let cte_value_param = client
         .execute(
             "WITH ids(id) AS (VALUES ($1)) \
@@ -354,7 +390,7 @@ async fn top_level_cte_executes_in_extended_protocol() {
     assert_eq!(quoted_wildcard[0].get::<_, String>(0), "1");
     assert_eq!(quoted_wildcard[0].get::<_, String>(1), "updated");
 
-    let mut tx = client.transaction().await.unwrap();
+    let tx = client.transaction().await.unwrap();
     let portal_statement = tx
         .prepare(
             "WITH picked(id) AS (SELECT id FROM cte_items) \

@@ -7118,16 +7118,33 @@ impl ExtendedQueryHandler {
                 ];
                 for pattern in patterns {
                     if let Ok(regex) = regex::Regex::new(&pattern)
-                        && let Some(captures) = regex.captures(&query_lower)
+                        && let Some(captures) = regex.captures(query)
                         && let Some(column) = captures.get(1).or_else(|| captures.get(2))
-                        && let Ok(Some(pg_type)) = db
-                            .get_schema_type_with_session(&session.id, table, column.as_str())
-                            .await
                     {
-                        type_oid = Some(crate::types::SchemaTypeMapper::pg_type_string_to_oid(
-                            &pg_type,
-                        ));
-                        break;
+                        let column_name = column.as_str();
+                        let mut candidates = vec![
+                            column_name.to_string(),
+                            format!("\"{column_name}\""),
+                        ];
+                        let lower = column_name.to_lowercase();
+                        if lower != column_name {
+                            candidates.push(lower.clone());
+                            candidates.push(format!("\"{lower}\""));
+                        }
+                        for candidate in candidates {
+                            if let Ok(Some(pg_type)) = db
+                                .get_schema_type_with_session(&session.id, table, &candidate)
+                                .await
+                            {
+                                type_oid = Some(
+                                    crate::types::SchemaTypeMapper::pg_type_string_to_oid(&pg_type),
+                                );
+                                break;
+                            }
+                        }
+                        if type_oid.is_some() {
+                            break;
+                        }
                     }
                 }
                 if type_oid.is_none()
