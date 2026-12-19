@@ -2061,12 +2061,16 @@ impl ExtendedQueryHandler {
     /// pg_attribute boolean/char columns so existing clients do not regress.
     fn v29i_fields_from_columns_for_query(cols: &[String], query: &str) -> Vec<FieldDescription> {
         let mut fields = Self::v29i_fields_from_columns(cols);
-        if let Ok(parsed) = sqlparser::parser::Parser::parse_sql(
+        let Ok(parsed) = sqlparser::parser::Parser::parse_sql(
             &sqlparser::dialect::PostgreSqlDialect {},
             query,
-        ) && let Some(sqlparser::ast::Statement::Query(query_stmt)) = parsed.first()
-            && let sqlparser::ast::SetExpr::Select(select) = &*query_stmt.body
-        {
+        ) else {
+            return fields;
+        };
+        let Some(sqlparser::ast::Statement::Query(query_stmt)) = parsed.first() else {
+            return fields;
+        };
+        if let sqlparser::ast::SetExpr::Select(select) = &*query_stmt.body {
             if select.projection.len() == fields.len() {
                 for (field, projection) in fields.iter_mut().zip(select.projection.iter()) {
                     let expr = match projection {
@@ -2090,6 +2094,10 @@ impl ExtendedQueryHandler {
                     field.type_oid =
                         Self::get_catalog_column_type(&field.name.to_lowercase(), query);
                 }
+            }
+        } else {
+            for field in &mut fields {
+                field.type_oid = Self::get_catalog_column_type(&field.name.to_lowercase(), query);
             }
         }
         fields

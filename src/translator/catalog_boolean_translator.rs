@@ -4,8 +4,8 @@ use std::ops::ControlFlow;
 
 use sqlparser::ast::{
     BinaryOperator, Expr, ObjectName, ObjectNamePart, Query, Select, SelectItem, SetExpr,
-    Statement, TableFactor, TableWithJoins, Value, ValueWithSpan, Visit, VisitMut, Visitor,
-    VisitorMut,
+    Statement, TableAlias, TableFactor, TableWithJoins, Value, ValueWithSpan, Visit, VisitMut,
+    Visitor, VisitorMut,
 };
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
@@ -155,18 +155,6 @@ fn target_relation_columns(relation: &str) -> Option<&'static [&'static str]> {
     }
 }
 
-fn target_relation_boolean_positions(relation: &str) -> Vec<usize> {
-    let Some(columns) = target_relation_columns(relation) else {
-        return Vec::new();
-    };
-    let boolean_columns = target_relation_boolean_columns(relation).unwrap_or(&[]);
-    columns
-        .iter()
-        .enumerate()
-        .filter_map(|(index, column)| boolean_columns.contains(column).then_some(index))
-        .collect()
-}
-
 pub struct CatalogBooleanTranslator;
 
 impl CatalogBooleanTranslator {
@@ -223,100 +211,215 @@ fn query_references_target(query: &Query) -> bool {
     collector.found
 }
 
+#[derive(Clone, Default)]
+struct ColumnLineage {
+    name: String,
+    is_boolean: bool,
+}
+
 #[derive(Default)]
 struct Scope {
     has_relations: bool,
     has_non_target: bool,
     target_aliases: HashMap<String, HashSet<String>>,
-    target_relations: HashMap<String, String>,
+    layouts: HashMap<String, Vec<ColumnLineage>>,
     non_target_aliases: HashSet<String>,
     unqualified_target_columns: HashSet<String>,
 }
 
-type CteLineage = HashMap<String, HashSet<String>>;
+type CteLineage = HashMap<String, Vec<ColumnLineage>>;
+
+fn target_relation_layout(relation: &str) -> Option<Vec<ColumnLineage>> {
+    let columns = target_relation_columns(relation)?;
+    let boolean_columns = target_relation_boolean_columns(relation)?;
+    Some(
+        columns
+            .iter()
+            .map(|column| ColumnLineage {
+                name: (*column).to_string(),
+                is_boolean: boolean_columns.contains(column),
+            })
+            .collect(),
+    )
+}
+
+fn apply_alias_columns(alias: Option<&TableAlias>, mut layout: Vec<ColumnLineage>) -> Vec<ColumnLineage> {
+    let Some(alias) = alias else {
+        return layout;
+    };
+    for (column, renamed) in layout.iter_mut().zip(alias.columns.iter()) {
+        column.name = renamed.name.value.to_ascii_lowercase();
+    }
+    layout
+}
 
 fn build_cte_lineage(query: &Query, inherited: &CteLineage) -> CteLineage {
     let mut ctes = inherited.clone();
     if let Some(with) = &query.with {
         for cte in &with.cte_tables {
-            let columns = project_query_boolean_columns(&cte.query, &ctes);
-            ctes.insert(cte.alias.name.value.to_ascii_lowercase(), columns);
+            let layout = project_query_columns(&cte.query, &ctes).unwrap_or_default();
+            let layout = apply_alias_columns(Some(&cte.alias), layout);
+            ctes.insert(cte.alias.name.value.to_ascii_lowercase(), layout);
         }
     }
     ctes
 }
 
-fn project_query_boolean_columns(query: &Query, inherited_ctes: &CteLineage) -> HashSet<String> {
+fn project_query_columns(
+    query: &Query,
+    inherited_ctes: &CteLineage,
+) -> Option<Vec<ColumnLineage>> {
     let ctes = build_cte_lineage(query, inherited_ctes);
-    let mut outputs = HashSet::new();
-    project_set_expr_boolean_columns(&query.body, &ctes, &mut outputs);
-    outputs
+    project_set_expr_columns(&query.body, &ctes)
 }
 
-fn project_set_expr_boolean_columns(
+fn project_set_expr_columns(
     expr: &SetExpr,
     ctes: &CteLineage,
-    outputs: &mut HashSet<String>,
-) {
+) -> Option<Vec<ColumnLineage>> {
     match expr {
-        SetExpr::Select(select) => {
-            let mut scope = Scope::default();
-            collect_select_scope(select, ctes, &mut scope);
-            project_select_boolean_columns(select, &scope, outputs);
-        }
-        SetExpr::Query(query) => {
-            outputs.extend(project_query_boolean_columns(query, ctes));
-        }
+        SetExpr::Select(select) => project_select_columns(select, ctes),
+        SetExpr::Query(query) => project_query_columns(query, ctes),
         SetExpr::SetOperation { left, right, .. } => {
-            project_set_expr_boolean_columns(left, ctes, outputs);
-            project_set_expr_boolean_columns(right, ctes, outputs);
+            let left = project_set_expr_columns(left, ctes)?;
+            let right = project_set_expr_columns(right, ctes)?;
+            Some(
+                left.into_iter()
+                    .enumerate()
+                    .map(|(index, column)| ColumnLineage {
+                        is_boolean: column.is_boolean
+                            && right.get(index).is_some_and(|other| other.is_boolean),
+                        ..column
+                    })
+                    .collect(),
+            )
         }
-        _ => {}
+        _ => None,
     }
 }
 
-fn project_select_boolean_columns(
+fn table_factor_layout(
+    factor: &TableFactor,
+    ctes: &CteLineage,
+) -> Option<Vec<ColumnLineage>> {
+    match factor {
+        TableFactor::Table { name, alias, .. } => {
+            let base = relation_base_name(name)?;
+            let layout = if let Some(layout) = ctes.get(&base) {
+                if layout.is_empty() {
+                    return None;
+                }
+                layout.clone()
+            } else {
+                target_relation_layout(&base)?
+            };
+            Some(apply_alias_columns(alias.as_ref(), layout))
+        }
+        TableFactor::Derived {
+            subquery, alias, ..
+        } => {
+            let layout = project_query_columns(subquery, ctes)?;
+            Some(apply_alias_columns(alias.as_ref(), layout))
+        }
+        TableFactor::NestedJoin {
+            table_with_joins, ..
+        } => table_with_joins_layout(table_with_joins, ctes),
+        _ => None,
+    }
+}
+
+fn table_with_joins_layout(
+    table: &TableWithJoins,
+    ctes: &CteLineage,
+) -> Option<Vec<ColumnLineage>> {
+    let mut layout = table_factor_layout(&table.relation, ctes)?;
+    for join in &table.joins {
+        layout.extend(table_factor_layout(&join.relation, ctes)?);
+    }
+    Some(layout)
+}
+
+fn unqualified_wildcard_layout(
     select: &Select,
+    ctes: &CteLineage,
+) -> Option<Vec<ColumnLineage>> {
+    let mut layout = Vec::new();
+    for table in &select.from {
+        layout.extend(table_with_joins_layout(table, ctes)?);
+    }
+    Some(layout)
+}
+
+fn qualified_wildcard_layout(
+    kind: &sqlparser::ast::SelectItemQualifiedWildcardKind,
     scope: &Scope,
-    outputs: &mut HashSet<String>,
-) {
-    let scopes = std::slice::from_ref(scope);
+) -> Option<Vec<ColumnLineage>> {
+    let qualifier = match kind {
+        sqlparser::ast::SelectItemQualifiedWildcardKind::ObjectName(name) => {
+            relation_base_name(name)?
+        }
+        sqlparser::ast::SelectItemQualifiedWildcardKind::Expr(expr) => {
+            expression_boolean_column(expr)?.0?
+        }
+    };
+    scope.layouts.get(&qualifier).cloned()
+}
+
+fn project_select_columns(
+    select: &Select,
+    ctes: &CteLineage,
+) -> Option<Vec<ColumnLineage>> {
+    let mut scope = Scope::default();
+    collect_select_scope(select, ctes, &mut scope);
+    let scopes = std::slice::from_ref(&scope);
+    let mut outputs = Vec::new();
     for item in &select.projection {
         match item {
             SelectItem::UnnamedExpr(expr) => {
-                if resolves_to_target_boolean_column(expr, scopes)
-                    && let Some((_, column)) = expression_boolean_column(expr)
-                {
-                    outputs.insert(column);
-                }
+                let name = expression_boolean_column(expr)
+                    .map(|(_, column)| column)
+                    .unwrap_or_else(|| expr.to_string().to_ascii_lowercase());
+                outputs.push(ColumnLineage {
+                    name,
+                    is_boolean: resolves_to_target_boolean_column(expr, scopes),
+                });
             }
             SelectItem::ExprWithAlias { expr, alias } => {
-                if resolves_to_target_boolean_column(expr, scopes) {
-                    outputs.insert(alias.value.to_ascii_lowercase());
-                }
+                outputs.push(ColumnLineage {
+                    name: alias.value.to_ascii_lowercase(),
+                    is_boolean: resolves_to_target_boolean_column(expr, scopes),
+                });
             }
             SelectItem::Wildcard(_) => {
-                if scope.has_relations && !scope.has_non_target {
-                    outputs.extend(scope.unqualified_target_columns.iter().cloned());
-                }
+                outputs.extend(unqualified_wildcard_layout(select, ctes)?);
             }
             SelectItem::QualifiedWildcard(kind, _) => {
-                let columns = match kind {
-                    sqlparser::ast::SelectItemQualifiedWildcardKind::ObjectName(name) => {
-                        relation_base_name(name)
-                            .and_then(|qualifier| scope.target_aliases.get(&qualifier))
-                    }
-                    sqlparser::ast::SelectItemQualifiedWildcardKind::Expr(expr) => {
-                        expression_boolean_column(expr)
-                            .and_then(|(qualifier, _)| qualifier)
-                            .and_then(|qualifier| scope.target_aliases.get(&qualifier))
-                    }
-                };
-                if let Some(columns) = columns {
-                    outputs.extend(columns.iter().cloned());
-                }
+                outputs.extend(qualified_wildcard_layout(kind, &scope)?);
             }
         }
+    }
+    Some(outputs)
+}
+
+fn register_layout_in_scope(
+    scope: &mut Scope,
+    key: String,
+    layout: Vec<ColumnLineage>,
+) {
+    let boolean_columns: HashSet<String> = layout
+        .iter()
+        .filter(|column| column.is_boolean)
+        .map(|column| column.name.clone())
+        .collect();
+    if !layout.is_empty() {
+        scope.layouts.insert(key.clone(), layout);
+    }
+    if boolean_columns.is_empty() {
+        scope.has_non_target = true;
+        scope.non_target_aliases.insert(key);
+    } else {
+        scope.target_aliases.insert(key, boolean_columns.clone());
+        scope.unqualified_target_columns.extend(boolean_columns);
     }
 }
 
@@ -325,53 +428,43 @@ fn collect_table_factor(factor: &TableFactor, ctes: &CteLineage, scope: &mut Sco
         TableFactor::Table { name, alias, .. } => {
             scope.has_relations = true;
             let base = relation_base_name(name).unwrap_or_default();
-            let alias_name = alias
+            let key = alias
                 .as_ref()
-                .map(|alias| alias.name.value.to_ascii_lowercase());
-            if let Some(columns) = ctes.get(&base) {
-                if columns.is_empty() {
-                    scope.has_non_target = true;
-                    scope
-                        .non_target_aliases
-                        .insert(alias_name.clone().unwrap_or_else(|| base.clone()));
+                .map(|alias| alias.name.value.to_ascii_lowercase())
+                .unwrap_or_else(|| base.clone());
+            let layout = if let Some(layout) = ctes.get(&base) {
+                if layout.is_empty() {
+                    None
                 } else {
-                    let columns = columns.clone();
-                    scope
-                        .target_aliases
-                        .insert(alias_name.unwrap_or_else(|| base.clone()), columns.clone());
-                    if !base.is_empty() && !scope.target_aliases.contains_key(&base) {
-                        scope.target_aliases.insert(base, columns.clone());
-                    }
-                    scope.unqualified_target_columns.extend(columns);
+                    Some(apply_alias_columns(alias.as_ref(), layout.clone()))
                 }
-            } else if let Some(columns) = target_relation_boolean_columns(&base) {
-                let columns: HashSet<String> = columns.iter().map(|c| c.to_string()).collect();
-                let key = alias_name.unwrap_or_else(|| base.clone());
-                scope.target_relations.insert(key.clone(), base.clone());
-                scope.target_aliases.insert(key, columns.clone());
-                if !base.is_empty() && !scope.target_aliases.contains_key(&base) {
-                    scope.target_relations.insert(base.clone(), base.clone());
-                    scope.target_aliases.insert(base, columns.clone());
-                }
-                scope.unqualified_target_columns.extend(columns);
+            } else {
+                target_relation_layout(&base)
+                    .map(|layout| apply_alias_columns(alias.as_ref(), layout))
+            };
+            if let Some(layout) = layout {
+                register_layout_in_scope(scope, key, layout);
             } else {
                 scope.has_non_target = true;
-                scope.non_target_aliases.insert(alias_name.unwrap_or(base));
+                scope.non_target_aliases.insert(key);
             }
         }
         TableFactor::Derived {
             subquery, alias, ..
         } => {
             scope.has_relations = true;
-            let columns = project_query_boolean_columns(subquery, ctes);
+            let layout = project_query_columns(subquery, ctes);
             if let Some(alias) = alias {
-                let alias = alias.name.value.to_ascii_lowercase();
-                if columns.is_empty() {
-                    scope.has_non_target = true;
-                    scope.non_target_aliases.insert(alias);
+                let key = alias.name.value.to_ascii_lowercase();
+                if let Some(layout) = layout {
+                    register_layout_in_scope(
+                        scope,
+                        key,
+                        apply_alias_columns(Some(alias), layout),
+                    );
                 } else {
-                    scope.target_aliases.insert(alias, columns.clone());
-                    scope.unqualified_target_columns.extend(columns);
+                    scope.has_non_target = true;
+                    scope.non_target_aliases.insert(key);
                 }
             } else {
                 scope.has_non_target = true;
@@ -406,11 +499,10 @@ fn collect_set_expr_scope(expr: &SetExpr, ctes: &CteLineage, scope: &mut Scope) 
         SetExpr::Select(select) => collect_select_scope(select, ctes, scope),
         SetExpr::Query(query) => {
             scope.has_relations = true;
-            let columns = project_query_boolean_columns(query, ctes);
-            if columns.is_empty() {
-                scope.has_non_target = true;
+            if let Some(layout) = project_query_columns(query, ctes) {
+                register_layout_in_scope(scope, String::new(), layout);
             } else {
-                scope.unqualified_target_columns.extend(columns);
+                scope.has_non_target = true;
             }
         }
         SetExpr::SetOperation { left, right, .. } => {
@@ -692,91 +784,6 @@ pub fn normalize_catalog_boolean_predicates(query: &str) -> Cow<'_, str> {
     }
 }
 
-fn table_factor_boolean_positions(
-    factor: &TableFactor,
-    ctes: &CteLineage,
-    scope: &Scope,
-) -> Option<Vec<usize>> {
-    match factor {
-        TableFactor::Table { name, alias, .. } => {
-            let base = relation_base_name(name)?;
-            if ctes.contains_key(&base) {
-                return None;
-            }
-            let key = alias
-                .as_ref()
-                .map(|alias| alias.name.value.to_ascii_lowercase())
-                .unwrap_or(base);
-            let relation = scope.target_relations.get(&key)?;
-            Some(target_relation_boolean_positions(relation))
-        }
-        TableFactor::NestedJoin {
-            table_with_joins, ..
-        } => table_with_joins_boolean_positions(table_with_joins, ctes, scope),
-        _ => None,
-    }
-}
-
-fn table_with_joins_boolean_positions(
-    table: &TableWithJoins,
-    ctes: &CteLineage,
-    scope: &Scope,
-) -> Option<Vec<usize>> {
-    let mut positions = table_factor_boolean_positions(&table.relation, ctes, scope)?;
-    for join in &table.joins {
-        let join_positions = table_factor_boolean_positions(&join.relation, ctes, scope)?;
-        positions.extend(join_positions);
-    }
-    Some(positions)
-}
-
-fn unqualified_wildcard_boolean_positions(
-    select: &Select,
-    ctes: &CteLineage,
-    scope: &Scope,
-) -> Option<Vec<usize>> {
-    let mut positions = Vec::new();
-    let mut offset = 0usize;
-    for table in &select.from {
-        let mut factors: Vec<&TableFactor> = vec![&table.relation];
-        factors.extend(table.joins.iter().map(|join| &join.relation));
-        for factor in factors {
-            let local = table_factor_boolean_positions(factor, ctes, scope)?;
-            positions.extend(local.into_iter().map(|position| offset + position));
-            let TableFactor::Table { name, alias, .. } = factor else {
-                return None;
-            };
-            let base = relation_base_name(name)?;
-            if ctes.contains_key(&base) {
-                return None;
-            }
-            let key = alias
-                .as_ref()
-                .map(|alias| alias.name.value.to_ascii_lowercase())
-                .unwrap_or(base);
-            let relation = scope.target_relations.get(&key)?;
-            offset += target_relation_columns(relation)?.len();
-        }
-    }
-    Some(positions)
-}
-
-fn qualified_wildcard_boolean_positions(
-    kind: &sqlparser::ast::SelectItemQualifiedWildcardKind,
-    scope: &Scope,
-) -> Option<Vec<usize>> {
-    let qualifier = match kind {
-        sqlparser::ast::SelectItemQualifiedWildcardKind::ObjectName(name) => {
-            relation_base_name(name)?
-        }
-        sqlparser::ast::SelectItemQualifiedWildcardKind::Expr(expr) => {
-            expression_boolean_column(expr)?.0?
-        }
-    };
-    let relation = scope.target_relations.get(&qualifier)?;
-    Some(target_relation_boolean_positions(relation))
-}
-
 fn projected_boolean_outputs(query: &str) -> Option<HashSet<usize>> {
     let statements = Parser::parse_sql(&PostgreSqlDialect {}, query).ok()?;
     let Statement::Query(query_ast) = statements.first()? else {
@@ -785,72 +792,14 @@ fn projected_boolean_outputs(query: &str) -> Option<HashSet<usize>> {
     if !query_references_target(query_ast) {
         return None;
     }
-    let SetExpr::Select(select) = &*query_ast.body else {
-        return None;
-    };
-    let ctes = build_cte_lineage(query_ast, &CteLineage::new());
-    let mut scope = Scope::default();
-    collect_select_scope(select, &ctes, &mut scope);
-    let scopes = std::slice::from_ref(&scope);
-    let mut indices = HashSet::new();
-    let mut ordinal = 0usize;
-    for item in &select.projection {
-        match item {
-            SelectItem::UnnamedExpr(expr) => {
-                if resolves_to_target_boolean_column(expr, scopes) {
-                    indices.insert(ordinal);
-                }
-                ordinal += 1;
-            }
-            SelectItem::ExprWithAlias { expr, .. } => {
-                if resolves_to_target_boolean_column(expr, scopes) {
-                    indices.insert(ordinal);
-                }
-                ordinal += 1;
-            }
-            SelectItem::Wildcard(_) => {
-                let positions = unqualified_wildcard_boolean_positions(select, &ctes, &scope)?;
-                for position in &positions {
-                    indices.insert(ordinal + position);
-                }
-                let mut count = 0usize;
-                for table in &select.from {
-                    let mut factors: Vec<&TableFactor> = vec![&table.relation];
-                    factors.extend(table.joins.iter().map(|join| &join.relation));
-                    for factor in factors {
-                        let TableFactor::Table { name, alias, .. } = factor else {
-                            return None;
-                        };
-                        let base = relation_base_name(name)?;
-                        let key = alias
-                            .as_ref()
-                            .map(|alias| alias.name.value.to_ascii_lowercase())
-                            .unwrap_or(base);
-                        let relation = scope.target_relations.get(&key)?;
-                        count += target_relation_columns(relation)?.len();
-                    }
-                }
-                ordinal += count;
-            }
-            SelectItem::QualifiedWildcard(kind, _) => {
-                let positions = qualified_wildcard_boolean_positions(kind, &scope)?;
-                for position in &positions {
-                    indices.insert(ordinal + position);
-                }
-                let qualifier = match kind {
-                    sqlparser::ast::SelectItemQualifiedWildcardKind::ObjectName(name) => {
-                        relation_base_name(name)?
-                    }
-                    sqlparser::ast::SelectItemQualifiedWildcardKind::Expr(expr) => {
-                        expression_boolean_column(expr)?.0?
-                    }
-                };
-                let relation = scope.target_relations.get(&qualifier)?;
-                ordinal += target_relation_columns(relation)?.len();
-            }
-        }
-    }
-    Some(indices)
+    let layout = project_query_columns(query_ast, &CteLineage::new())?;
+    Some(
+        layout
+            .iter()
+            .enumerate()
+            .filter_map(|(index, column)| column.is_boolean.then_some(index))
+            .collect(),
+    )
 }
 
 pub fn convert_catalog_boolean_response(
@@ -884,57 +833,12 @@ pub fn is_projected_catalog_boolean(query: &str, column_name: &str) -> bool {
     let Some(Statement::Query(query_ast)) = statements.first() else {
         return false;
     };
-    let SetExpr::Select(select) = &*query_ast.body else {
+    let Some(layout) = project_query_columns(query_ast, &CteLineage::new()) else {
         return false;
     };
-    let ctes = build_cte_lineage(query_ast, &CteLineage::new());
-    let mut scope = Scope::default();
-    collect_select_scope(select, &ctes, &mut scope);
-    let scopes = std::slice::from_ref(&scope);
-    for item in &select.projection {
-        match item {
-            SelectItem::UnnamedExpr(expr) => {
-                if let Some((_, column)) = expression_boolean_column(expr)
-                    && column == target
-                    && resolves_to_target_boolean_column(expr, scopes)
-                {
-                    return true;
-                }
-            }
-            SelectItem::ExprWithAlias { expr, alias } => {
-                if alias.value.eq_ignore_ascii_case(&target)
-                    && resolves_to_target_boolean_column(expr, scopes)
-                {
-                    return true;
-                }
-            }
-            SelectItem::Wildcard(_) => {
-                if scope.has_relations
-                    && !scope.has_non_target
-                    && scope.unqualified_target_columns.contains(&target)
-                {
-                    return true;
-                }
-            }
-            SelectItem::QualifiedWildcard(kind, _) => {
-                let qualifier = match kind {
-                    sqlparser::ast::SelectItemQualifiedWildcardKind::ObjectName(name) => {
-                        relation_base_name(name)
-                    }
-                    sqlparser::ast::SelectItemQualifiedWildcardKind::Expr(expr) => {
-                        expression_boolean_column(expr).and_then(|(qualifier, _)| qualifier)
-                    }
-                };
-                if let Some(qualifier) = qualifier
-                    && let Some(columns) = scope.target_aliases.get(&qualifier)
-                    && columns.contains(&target)
-                {
-                    return true;
-                }
-            }
-        }
-    }
-    false
+    layout
+        .iter()
+        .any(|column| column.name == target && column.is_boolean)
 }
 
 #[cfg(test)]
@@ -1089,6 +993,52 @@ mod tests {
         let ambiguous = "WITH c AS (SELECT e.rolcanlogin FROM events e CROSS JOIN pg_roles r) \
                          SELECT rolcanlogin FROM c WHERE rolcanlogin = 't'";
         assert!(CatalogBooleanTranslator::translate(ambiguous).is_none());
+    }
+
+    #[test]
+    fn tracks_cte_column_aliases_wildcards_and_set_operations() {
+        use super::{is_projected_catalog_boolean, projected_boolean_outputs};
+        let explicit_cte = "WITH r(can_login) AS (SELECT rolcanlogin FROM pg_roles) \
+                            SELECT * FROM r WHERE can_login = 't'";
+        assert_eq!(
+            translate(explicit_cte),
+            "WITH r (can_login) AS (SELECT rolcanlogin FROM pg_roles) SELECT * FROM r WHERE can_login = 1"
+        );
+        let explicit_cte_mapping = projected_boolean_outputs(
+            "WITH r(can_login) AS (SELECT rolcanlogin FROM pg_roles) SELECT * FROM r",
+        )
+        .unwrap();
+        assert!(explicit_cte_mapping.contains(&0));
+        assert!(is_projected_catalog_boolean(
+            "WITH r(can_login) AS (SELECT rolcanlogin FROM pg_roles) SELECT * FROM r",
+            "can_login"
+        ));
+
+        let derived_alias = "SELECT can_login FROM (SELECT rolcanlogin FROM pg_roles) \
+                             AS s(can_login) WHERE can_login = 't'";
+        assert_eq!(
+            translate(derived_alias),
+            "SELECT can_login FROM (SELECT rolcanlogin FROM pg_roles) AS s (can_login) WHERE can_login = 1"
+        );
+        let derived_mapping = projected_boolean_outputs(
+            "SELECT * FROM (SELECT rolcanlogin FROM pg_roles) AS s(can_login)",
+        )
+        .unwrap();
+        assert!(derived_mapping.contains(&0));
+
+        let cte_wildcard = projected_boolean_outputs(
+            "WITH r AS (SELECT rolcanlogin FROM pg_roles) SELECT * FROM r",
+        )
+        .unwrap();
+        assert!(cte_wildcard.contains(&0));
+
+        let union_query =
+            "SELECT rolcanlogin FROM pg_roles UNION ALL SELECT rolcanlogin FROM pg_roles";
+        assert!(projected_boolean_outputs(union_query).unwrap().contains(&0));
+        assert!(is_projected_catalog_boolean(union_query, "rolcanlogin"));
+        let mixed_union =
+            "SELECT rolcanlogin FROM pg_roles UNION ALL SELECT 0 AS rolcanlogin";
+        assert!(!projected_boolean_outputs(mixed_union).unwrap().contains(&0));
     }
 
     #[test]
