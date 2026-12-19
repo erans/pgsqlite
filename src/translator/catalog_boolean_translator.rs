@@ -181,6 +181,7 @@ impl CatalogBooleanTranslator {
         }
         let mut rewriter = CatalogBooleanPredicateRewriter {
             scopes: Vec::new(),
+            cte_lineage_stack: Vec::new(),
             changed: false,
         };
         let _ = VisitMut::visit(&mut statements[0], &mut rewriter);
@@ -432,6 +433,7 @@ fn expression_boolean_column(expr: &Expr) -> Option<(Option<String>, String)> {
             };
             Some((qualifier, column))
         }
+        Expr::Nested(inner) => expression_boolean_column(inner),
         _ => None,
     }
 }
@@ -568,6 +570,7 @@ fn null_safe_truth_expr(
 
 struct CatalogBooleanPredicateRewriter {
     scopes: Vec<Scope>,
+    cte_lineage_stack: Vec<CteLineage>,
     changed: bool,
 }
 
@@ -591,15 +594,18 @@ impl VisitorMut for CatalogBooleanPredicateRewriter {
     type Break = ();
 
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
-        let ctes = build_cte_lineage(query, &CteLineage::new());
+        let inherited = self.cte_lineage_stack.last().cloned().unwrap_or_default();
+        let ctes = build_cte_lineage(query, &inherited);
         let mut scope = Scope::default();
         collect_set_expr_scope(&query.body, &ctes, &mut scope);
+        self.cte_lineage_stack.push(ctes);
         self.scopes.push(scope);
         ControlFlow::Continue(())
     }
 
     fn post_visit_query(&mut self, _query: &mut Query) -> ControlFlow<Self::Break> {
         self.scopes.pop();
+        self.cte_lineage_stack.pop();
         ControlFlow::Continue(())
     }
 
@@ -1043,6 +1049,9 @@ mod tests {
         .unwrap();
         assert!(join.contains(&6));
         assert!(join.contains(&(13 + 2)));
+        let nested_projection =
+            projected_boolean_outputs("SELECT (rolcanlogin) FROM pg_roles").unwrap();
+        assert!(nested_projection.contains(&0));
         let mixed = projected_boolean_outputs(
             "SELECT *, 'pg_stats' FROM user_table",
         );
@@ -1051,6 +1060,13 @@ mod tests {
 
     #[test]
     fn tracks_simple_cte_boolean_column_lineage() {
+        let nested = "WITH r AS (SELECT rolname, rolcanlogin FROM pg_roles) \
+                      SELECT rolname FROM r WHERE EXISTS (SELECT 1 FROM r r2 WHERE r2.rolcanlogin = 't')";
+        assert_eq!(
+            translate(nested),
+            "WITH r AS (SELECT rolname, rolcanlogin FROM pg_roles) \
+             SELECT rolname FROM r WHERE EXISTS (SELECT 1 FROM r AS r2 WHERE r2.rolcanlogin = 1)"
+        );
         let simple = "WITH r AS (SELECT rolcanlogin FROM pg_roles) SELECT rolname FROM r WHERE rolcanlogin = 't'";
         assert_eq!(
             translate(simple),
