@@ -233,9 +233,40 @@ impl Config {
         }
     }
 
+    /// Whether this process is a cargo test harness rather than the pgsqlite binary.
+    fn is_test_harness_process() -> bool {
+        if cfg!(test) {
+            return true;
+        }
+        let Some(argv0) = env::args_os().next() else {
+            return false;
+        };
+        let path = std::path::Path::new(&argv0);
+        let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("");
+        if name == "pgsqlite" || name == "pgsqlite.exe" {
+            return false;
+        }
+        let in_test_dir = path.components().any(|component| {
+            matches!(component.as_os_str().to_str(), Some("deps" | "build"))
+        });
+        let hash_suffix = name.rsplit_once('-').is_some_and(|(_, suffix)| {
+            suffix.len() >= 8 && suffix.chars().all(|c| c.is_ascii_hexdigit())
+        });
+        in_test_dir || hash_suffix
+    }
+
+    fn parse_process_args() -> Self {
+        let args: Vec<_> = env::args_os().collect();
+        match Self::try_parse_from(args) {
+            Ok(config) => config,
+            Err(_) if Self::is_test_harness_process() => Self::parse_from(["pgsqlite"]),
+            Err(err) => err.exit(),
+        }
+    }
+
     /// Get a configuration instance with all values resolved from CLI args and environment variables
     pub fn load() -> Self {
-        let config = Config::parse();
+        let config = Self::parse_process_args();
         
         // Validate SSL configuration
         if config.ssl && config.no_tcp {
@@ -314,6 +345,13 @@ pub fn hide_internal_tables() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn load_ignores_test_harness_args() {
+        let config = Config::load();
+        assert!(config.port > 0);
+        assert!(!config.database.is_empty());
+    }
 
     #[test]
     fn hide_internal_tables_defaults_off_and_is_settable() {
