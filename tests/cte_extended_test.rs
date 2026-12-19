@@ -131,6 +131,19 @@ async fn top_level_cte_executes_in_extended_protocol() {
     assert_eq!(aliased_returning.len(), 1);
     assert_eq!(aliased_returning[0].get::<_, i32>(0), 2);
 
+    let qualified_wildcard = client
+        .query(
+            "WITH picked(id) AS (SELECT 2) \
+             UPDATE cte_items SET label = 'star' WHERE id IN (SELECT id FROM picked) \
+             RETURNING cte_items.*",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(qualified_wildcard.len(), 1);
+    assert_eq!(qualified_wildcard[0].get::<_, i32>(0), 2);
+    assert_eq!(qualified_wildcard[0].get::<_, String>(1), "star");
+
     let expression_returning = client
         .query(
             "WITH picked(id) AS (VALUES (2)) \
@@ -178,6 +191,29 @@ async fn top_level_cte_executes_in_extended_protocol() {
         .await
         .unwrap();
     assert_eq!(after_returning_delete[0].get::<_, i64>(0), 0);
+
+    client
+        .simple_query("CREATE TABLE cte_typed (id INTEGER PRIMARY KEY, n INTEGER)")
+        .await
+        .unwrap();
+    client
+        .simple_query("INSERT INTO cte_typed VALUES (1, 0)")
+        .await
+        .unwrap();
+    let set_assignment = client
+        .execute(
+            "WITH picked(id) AS (SELECT 1) \
+             UPDATE cte_typed SET n = $1 WHERE id IN (SELECT id FROM picked)",
+            &[&7i32],
+        )
+        .await
+        .unwrap();
+    assert_eq!(set_assignment, 1);
+    let typed_value = client
+        .query("SELECT n FROM cte_typed WHERE id = 1", &[])
+        .await
+        .unwrap();
+    assert_eq!(typed_value[0].get::<_, i32>(0), 7);
 
     server.abort();
 }

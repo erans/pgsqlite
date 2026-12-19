@@ -41,8 +41,16 @@ impl ReturningTranslator {
     pub fn extract_returning_clause(sql: &str) -> Option<(String, String)> {
         if let Some(captures) = RETURNING_REGEX.captures(sql) {
             let base_query = captures.get(1)?.as_str().trim().to_string();
-            let returning_clause = captures.get(2)?.as_str().trim().to_string();
-            Some((base_query, returning_clause))
+            let returning_clause = captures.get(2)?.as_str().trim();
+            let normalized = if returning_clause
+                .rsplit_once('.')
+                .is_some_and(|(_, column)| column.trim() == "*")
+            {
+                "*".to_string()
+            } else {
+                returning_clause.to_string()
+            };
+            Some((base_query, normalized))
         } else {
             None
         }

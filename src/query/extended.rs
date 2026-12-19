@@ -1419,6 +1419,8 @@ impl ExtendedQueryHandler {
         
         // Use portal manager to create portal
         session.portal_manager.create_portal(portal.clone(), portal_obj.clone())?;
+        let statement_described = session.portal_manager.is_statement_described(&statement);
+        session.portal_manager.set_described(&portal, statement_described)?;
         
         // Also maintain backward compatibility with direct portal storage
         session.portals.write().await.insert(portal.clone(), portal_obj);
@@ -2427,6 +2429,7 @@ impl ExtendedQueryHandler {
                                 stmt_mut.field_descriptions = fields.clone();
                             }
                         }
+                        session.portal_manager.mark_statement_described(&name);
                         framed.send(BackendMessage::RowDescription(fields)).await
                             .map_err(PgSqliteError::Io)?;
                         return Ok(());
@@ -2478,6 +2481,7 @@ impl ExtendedQueryHandler {
                 for (i, fd) in corrected_fields.iter().enumerate() {
                     info!("Field {}: name='{}', type_oid={}, table_oid={}", i, fd.name, fd.type_oid, fd.table_oid);
                 }
+                session.portal_manager.mark_statement_described(&name);
                 framed.send(BackendMessage::RowDescription(corrected_fields)).await
                     .map_err(PgSqliteError::Io)?;
             } else if is_catalog_query && is_select_like_query(query) {
@@ -2956,6 +2960,7 @@ impl ExtendedQueryHandler {
                     }
                     drop(statements_mut);
                     
+                    session.portal_manager.mark_statement_described(&name);
                     framed.send(BackendMessage::RowDescription(field_descriptions)).await
                         .map_err(PgSqliteError::Io)?;
                 } else {
@@ -2998,6 +3003,7 @@ impl ExtendedQueryHandler {
                                 stmt_mut.field_descriptions = fields.clone();
                             }
                             drop(sm);
+                            session.portal_manager.set_described(&name, true)?;
                             framed.send(BackendMessage::RowDescription(fields)).await
                                 .map_err(PgSqliteError::Io)?;
                             return Ok(());
@@ -3077,6 +3083,7 @@ impl ExtendedQueryHandler {
                 }
                 drop(statements);
                 
+                session.portal_manager.set_described(&name, true)?;
                 framed.send(BackendMessage::RowDescription(fields)).await
                     .map_err(PgSqliteError::Io)?;
             } else {
@@ -3102,6 +3109,7 @@ impl ExtendedQueryHandler {
                             stmt_mut.field_descriptions = fields.clone();
                         }
                         drop(sm);
+                        session.portal_manager.set_described(&name, true)?;
                         framed.send(BackendMessage::RowDescription(fields)).await
                             .map_err(PgSqliteError::Io)?;
                         return Ok(());
@@ -6008,6 +6016,25 @@ impl ExtendedQueryHandler {
         }
     }
 
+    async fn returning_table_columns(
+        db: &Arc<DbHandler>,
+        session: &Arc<SessionState>,
+        table: &str,
+    ) -> Vec<String> {
+        let table = table.to_string();
+        db.with_session_connection(&session.id, |conn| {
+            let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            let mut columns = Vec::new();
+            for row in rows {
+                columns.push(row?);
+            }
+            Ok(columns)
+        })
+        .await
+        .unwrap_or_default()
+    }
+
     async fn parse_returning_field_descriptions(
         db: &Arc<DbHandler>,
         session: &Arc<SessionState>,
@@ -6031,23 +6058,19 @@ impl ExtendedQueryHandler {
             }
             _ => None,
         };
-        let items: Vec<(String, Option<String>)> = if returning_clause.trim() == "*" {
+        let simple_qualified_wildcard = returning_clause
+            .trim()
+            .rsplit_once('.')
+            .is_some_and(|(_, column)| column.trim() == "*");
+        let mut items: Vec<(String, Option<String>)> = if returning_clause.trim() == "*"
+            || simple_qualified_wildcard
+        {
             if let Some(table) = table_name.as_deref() {
-                let table = table.to_string();
-                db.with_session_connection(&session.id, |conn| {
-                    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
-                    let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
-                    let mut columns = Vec::new();
-                    for row in rows {
-                        columns.push(row?);
-                    }
-                    Ok(columns)
-                })
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .map(|column| (column.clone(), Some(column)))
-                .collect()
+                Self::returning_table_columns(db, session, table)
+                    .await
+                    .into_iter()
+                    .map(|column| (column.clone(), Some(column)))
+                    .collect()
             } else {
                 Vec::new()
             }
@@ -6075,6 +6098,10 @@ impl ExtendedQueryHandler {
                                     sqlparser::ast::SelectItem::ExprWithAlias { expr, alias } => {
                                         (alias.value.clone(), Self::returning_source_column(expr))
                                     }
+                                    sqlparser::ast::SelectItem::Wildcard(_)
+                                    | sqlparser::ast::SelectItem::QualifiedWildcard(_, _) => {
+                                        ("*".to_string(), None)
+                                    }
                                     _ => (item.to_string(), None),
                                 })
                                 .collect::<Vec<_>>(),
@@ -6090,6 +6117,24 @@ impl ExtendedQueryHandler {
                     .collect()
             })
         };
+        if items.iter().any(|(name, _)| name == "*") {
+            let columns = if let Some(table) = table_name.as_deref() {
+                Self::returning_table_columns(db, session, table).await
+            } else {
+                Vec::new()
+            };
+            let mut expanded = Vec::new();
+            for (name, source) in items {
+                if name == "*" {
+                    expanded.extend(
+                        columns.iter().cloned().map(|column| (column.clone(), Some(column))),
+                    );
+                } else {
+                    expanded.push((name, source));
+                }
+            }
+            items = expanded;
+        }
         let mut fields = Vec::with_capacity(items.len());
         for (index, (name, source_column)) in items.into_iter().enumerate() {
             let type_oid = if let (Some(table), Some(column)) =
@@ -6168,14 +6213,7 @@ impl ExtendedQueryHandler {
     {
         let (base_query, returning_clause) = ReturningTranslator::extract_returning_clause(query)
             .ok_or_else(|| PgSqliteError::Protocol("Failed to parse RETURNING clause".to_string()))?;
-        let send_row_desc = {
-            let portals = session.portals.read().await;
-            let statements = session.prepared_statements.read().await;
-            portals
-                .get(portal_name)
-                .and_then(|portal| statements.get(&portal.statement_name))
-                .map_or(true, |stmt| stmt.field_descriptions.is_empty())
-        };
+        let send_row_desc = !session.portal_manager.is_described(portal_name);
 
         if query_starts_with_ignore_case(query, "WITH") {
             let kind = extended_statement_kind(&base_query);
@@ -6199,8 +6237,9 @@ impl ExtendedQueryHandler {
                     _ => None,
                 };
                 let cached_conn = Self::get_or_cache_connection(session, db).await;
+                let execution_query = format!("{base_query} RETURNING {returning_clause}");
                 let response = db
-                    .query_with_session_cached(query, &session.id, cached_conn.as_ref())
+                    .query_with_session_cached(&execution_query, &session.id, cached_conn.as_ref())
                     .await?;
                 let fields = Self::returning_field_descriptions_for_response(
                     db,
@@ -6238,6 +6277,7 @@ impl ExtendedQueryHandler {
             };
             let field_types: Vec<i32> = fields.iter().map(|field| field.type_oid).collect();
             if first_execution && send_row_desc {
+                session.portal_manager.set_described(portal_name, true)?;
                 framed
                     .send(BackendMessage::RowDescription(fields))
                     .await
