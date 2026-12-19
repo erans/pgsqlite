@@ -235,6 +235,34 @@ pub fn register_catalog_functions(conn: &Connection) -> Result<()> {
         },
     )?;
 
+    conn.create_scalar_function(
+        "__pgsqlite_parse_bool",
+        1,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            use rusqlite::types::ValueRef;
+            match ctx.get_raw(0) {
+                ValueRef::Null => Ok(None),
+                ValueRef::Integer(value) if value == 0 || value == 1 => Ok(Some(value)),
+                ValueRef::Text(bytes) => {
+                    let text = std::str::from_utf8(bytes).map_err(|e| {
+                        rusqlite::Error::UserFunctionError(Box::new(e))
+                    })?;
+                    match text.trim().to_ascii_lowercase().as_str() {
+                        "t" | "true" | "y" | "yes" | "on" | "1" => Ok(Some(1)),
+                        "f" | "false" | "n" | "no" | "off" | "0" => Ok(Some(0)),
+                        _ => Err(rusqlite::Error::UserFunctionError(
+                            format!("invalid input syntax for type boolean: {text}").into(),
+                        )),
+                    }
+                }
+                _ => Err(rusqlite::Error::UserFunctionError(
+                    "invalid input syntax for type boolean".into(),
+                )),
+            }
+        },
+    )?;
+
     debug!("Catalog functions registered successfully");
     Ok(())
 }

@@ -47,13 +47,6 @@ fn target_relation_boolean_columns(relation: &str) -> Option<&'static [&'static 
     }
 }
 
-fn is_target_boolean_column(name: &str) -> bool {
-    TARGET_RELATIONS.iter().any(|relation| {
-        target_relation_boolean_columns(relation)
-            .is_some_and(|columns| columns.contains(&name))
-    })
-}
-
 pub struct CatalogBooleanTranslator;
 
 impl CatalogBooleanTranslator {
@@ -324,9 +317,6 @@ fn resolves_to_target_boolean_column(expr: &Expr, scopes: &[Scope]) -> bool {
     let Some((qualifier, column)) = expression_boolean_column(expr) else {
         return false;
     };
-    if !is_target_boolean_column(&column) {
-        return false;
-    }
     if let Some(qualifier) = qualifier {
         for scope in scopes.iter().rev() {
             if let Some(columns) = scope.target_aliases.get(&qualifier) {
@@ -368,6 +358,14 @@ fn unwrap_boolean_cast(expr: &Expr) -> &Expr {
     }
 }
 
+fn boolean_text_to_int(text: &str) -> Option<&'static str> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "t" | "true" | "y" | "yes" | "on" | "1" => Some("1"),
+        "f" | "false" | "n" | "no" | "off" | "0" => Some("0"),
+        _ => None,
+    }
+}
+
 fn literal_boolean_int(expr: &Expr) -> Option<&'static str> {
     let Expr::Value(ValueWithSpan { value, .. }) = expr else {
         return None;
@@ -375,16 +373,7 @@ fn literal_boolean_int(expr: &Expr) -> Option<&'static str> {
     match value {
         Value::Boolean(true) => Some("1"),
         Value::Boolean(false) => Some("0"),
-        Value::SingleQuotedString(text)
-            if text.eq_ignore_ascii_case("true") || text.eq_ignore_ascii_case("t") =>
-        {
-            Some("1")
-        }
-        Value::SingleQuotedString(text)
-            if text.eq_ignore_ascii_case("false") || text.eq_ignore_ascii_case("f") =>
-        {
-            Some("0")
-        }
+        Value::SingleQuotedString(text) => boolean_text_to_int(text),
         _ => None,
     }
 }
@@ -404,10 +393,7 @@ fn boolean_placeholder_expr(expr: &Expr) -> Option<Expr> {
     else {
         return None;
     };
-    let sql = format!(
-        "SELECT CASE WHEN {placeholder} IS NULL THEN NULL \
-         WHEN lower({placeholder}) IN ('t', 'true', '1') THEN 1 ELSE 0 END"
-    );
+    let sql = format!("SELECT __pgsqlite_parse_bool({placeholder})");
     let mut statements = Parser::parse_sql(&PostgreSqlDialect {}, &sql).ok()?;
     let Statement::Query(query) = statements.pop()? else {
         return None;
@@ -724,12 +710,28 @@ mod tests {
             "SELECT attname FROM pg_attribute WHERE 0 IS NOT DISTINCT FROM attnotnull"
         );
         let placeholder = translate("SELECT rolname FROM pg_roles WHERE rolcanlogin = $1");
-        assert!(placeholder.contains("CASE WHEN $1 IS NULL"), "{placeholder}");
-        assert!(placeholder.contains("lower($1) IN ('t', 'true', '1')"), "{placeholder}");
+        assert_eq!(
+            placeholder,
+            "SELECT rolname FROM pg_roles WHERE rolcanlogin = __pgsqlite_parse_bool($1)"
+        );
         let cast_placeholder =
             translate("SELECT rolname FROM pg_roles WHERE rolcanlogin = $1::boolean");
-        assert!(cast_placeholder.contains("CASE WHEN $1 IS NULL"), "{cast_placeholder}");
-        assert!(!cast_placeholder.contains("CAST"), "{cast_placeholder}");
+        assert_eq!(
+            cast_placeholder,
+            "SELECT rolname FROM pg_roles WHERE rolcanlogin = __pgsqlite_parse_bool($1)"
+        );
+        assert_eq!(
+            translate("SELECT rolname FROM pg_roles WHERE rolcanlogin = '1'"),
+            "SELECT rolname FROM pg_roles WHERE rolcanlogin = 1"
+        );
+        assert_eq!(
+            translate("SELECT rolname FROM pg_roles WHERE rolcanlogin = 'yes'"),
+            "SELECT rolname FROM pg_roles WHERE rolcanlogin = 1"
+        );
+        assert_eq!(
+            translate("SELECT rolname FROM pg_roles WHERE rolcanlogin = 'no'"),
+            "SELECT rolname FROM pg_roles WHERE rolcanlogin = 0"
+        );
     }
 
     #[test]
@@ -787,6 +789,25 @@ mod tests {
 
     #[test]
     fn tracks_simple_cte_boolean_column_lineage() {
+        let aliased = "WITH r AS (SELECT rolname, rolcanlogin AS can_login FROM pg_roles) \
+                       SELECT rolname FROM r WHERE can_login = 't'";
+        assert_eq!(
+            translate(aliased),
+            "WITH r AS (SELECT rolname, rolcanlogin AS can_login FROM pg_roles) \
+             SELECT rolname FROM r WHERE can_login = 1"
+        );
+        let aliased_mapping = super::projected_boolean_outputs(
+            "WITH r AS (SELECT rolcanlogin AS can_login FROM pg_roles) SELECT can_login FROM r",
+        )
+        .unwrap();
+        assert!(aliased_mapping.matches("can_login"));
+        let derived_alias = "SELECT can_login FROM (SELECT rolcanlogin AS can_login FROM pg_roles) s \
+                             WHERE can_login = 't'";
+        assert_eq!(
+            translate(derived_alias),
+            "SELECT can_login FROM (SELECT rolcanlogin AS can_login FROM pg_roles) AS s \
+             WHERE can_login = 1"
+        );
         let simple = "WITH r AS (SELECT rolcanlogin FROM pg_roles) SELECT rolname FROM r WHERE rolcanlogin = 't'";
         assert_eq!(
             translate(simple),

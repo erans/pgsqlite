@@ -186,6 +186,29 @@ async fn migrated_catalog_views_support_queries_aggregates_and_joins() {
         .unwrap();
     assert_eq!(bound_false.len(), 1);
     assert_eq!(bound_false[0].get::<_, String>(0), "public");
+    let yes_bound = client
+        .query(
+            "SELECT rolname FROM pg_roles WHERE rolcanlogin = $1 ORDER BY rolname",
+            &[&"yes"],
+        )
+        .await
+        .unwrap();
+    assert_eq!(yes_bound.len(), 2);
+    let no_bound = client
+        .query(
+            "SELECT rolname FROM pg_roles WHERE rolcanlogin = $1 ORDER BY rolname",
+            &[&"no"],
+        )
+        .await
+        .unwrap();
+    assert_eq!(no_bound.len(), 1);
+    let invalid_bound = client
+        .query(
+            "SELECT rolname FROM pg_roles WHERE rolcanlogin = $1",
+            &[&"maybe"],
+        )
+        .await;
+    assert!(invalid_bound.is_err());
     let cast_bound = client
         .query(
             "SELECT rolname FROM pg_roles WHERE rolcanlogin = $1::boolean ORDER BY rolname",
