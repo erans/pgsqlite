@@ -538,6 +538,34 @@ fn boolean_coercion_expr(expr: &Expr) -> Option<Expr> {
     boolean_placeholder_expr(target)
 }
 
+fn null_safe_truth_expr(
+    column: Expr,
+    op: BinaryOperator,
+    value: &str,
+    true_on_null: bool,
+) -> Expr {
+    let null_check = if true_on_null {
+        Expr::IsNull(Box::new(column.clone()))
+    } else {
+        Expr::IsNotNull(Box::new(column.clone()))
+    };
+    let comparison = Expr::BinaryOp {
+        left: Box::new(column),
+        op,
+        right: Box::new(integer_expr(value)),
+    };
+    let (left, op) = if true_on_null {
+        (null_check, BinaryOperator::Or)
+    } else {
+        (null_check, BinaryOperator::And)
+    };
+    Expr::Nested(Box::new(Expr::BinaryOp {
+        left: Box::new(left),
+        op,
+        right: Box::new(comparison),
+    }))
+}
+
 struct CatalogBooleanPredicateRewriter {
     scopes: Vec<Scope>,
     changed: bool,
@@ -613,11 +641,7 @@ impl VisitorMut for CatalogBooleanPredicateRewriter {
                 let column = resolves_to_target_boolean_column(inner, &self.scopes)
                     .then(|| inner.as_ref().clone());
                 if let Some(column) = column {
-                    *expr = Expr::BinaryOp {
-                        left: Box::new(column),
-                        op: BinaryOperator::Eq,
-                        right: Box::new(integer_expr("1")),
-                    };
+                    *expr = null_safe_truth_expr(column, BinaryOperator::Eq, "1", false);
                     self.changed = true;
                 }
             }
@@ -625,11 +649,7 @@ impl VisitorMut for CatalogBooleanPredicateRewriter {
                 let column = resolves_to_target_boolean_column(inner, &self.scopes)
                     .then(|| inner.as_ref().clone());
                 if let Some(column) = column {
-                    *expr = Expr::BinaryOp {
-                        left: Box::new(column),
-                        op: BinaryOperator::NotEq,
-                        right: Box::new(integer_expr("1")),
-                    };
+                    *expr = null_safe_truth_expr(column, BinaryOperator::NotEq, "1", true);
                     self.changed = true;
                 }
             }
@@ -637,11 +657,7 @@ impl VisitorMut for CatalogBooleanPredicateRewriter {
                 let column = resolves_to_target_boolean_column(inner, &self.scopes)
                     .then(|| inner.as_ref().clone());
                 if let Some(column) = column {
-                    *expr = Expr::BinaryOp {
-                        left: Box::new(column),
-                        op: BinaryOperator::Eq,
-                        right: Box::new(integer_expr("0")),
-                    };
+                    *expr = null_safe_truth_expr(column, BinaryOperator::Eq, "0", false);
                     self.changed = true;
                 }
             }
@@ -649,11 +665,7 @@ impl VisitorMut for CatalogBooleanPredicateRewriter {
                 let column = resolves_to_target_boolean_column(inner, &self.scopes)
                     .then(|| inner.as_ref().clone());
                 if let Some(column) = column {
-                    *expr = Expr::BinaryOp {
-                        left: Box::new(column),
-                        op: BinaryOperator::NotEq,
-                        right: Box::new(integer_expr("0")),
-                    };
+                    *expr = null_safe_truth_expr(column, BinaryOperator::NotEq, "0", true);
                     self.changed = true;
                 }
             }
@@ -947,7 +959,11 @@ mod tests {
         );
         assert_eq!(
             translate("SELECT attname FROM pg_attribute WHERE attnotnull IS TRUE"),
-            "SELECT attname FROM pg_attribute WHERE attnotnull = 1"
+            "SELECT attname FROM pg_attribute WHERE (attnotnull IS NOT NULL AND attnotnull = 1)"
+        );
+        assert_eq!(
+            translate("SELECT attname FROM pg_attribute WHERE attnotnull IS NOT TRUE"),
+            "SELECT attname FROM pg_attribute WHERE (attnotnull IS NULL OR attnotnull <> 1)"
         );
         assert_eq!(
             translate("SELECT attname FROM pg_attribute WHERE attnotnull IN ('t', false)"),

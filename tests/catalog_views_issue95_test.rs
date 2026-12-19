@@ -180,6 +180,15 @@ async fn migrated_catalog_views_support_queries_aggregates_and_joins() {
         .await
         .unwrap();
     assert_eq!(user_join_col[0].get::<_, String>(0), "secret");
+    let null_safe_truth = client
+        .query(
+            "SELECT u.usename FROM pg_user u LEFT JOIN pg_roles r ON false \
+             WHERE r.rolcanlogin IS NOT TRUE ORDER BY u.usename",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(null_safe_truth.len(), 2);
     let role_bool_param = client
         .query(
             "SELECT rolcanlogin FROM pg_roles WHERE rolname = $1",
