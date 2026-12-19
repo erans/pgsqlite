@@ -392,6 +392,18 @@ fn is_untyped_null_expr(expr: &Expr) -> bool {
     }
 }
 
+fn is_boolean_literal_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Value(ValueWithSpan {
+            value: Value::Boolean(_),
+            ..
+        }) => true,
+        Expr::Cast { data_type, .. } if is_boolean_data_type(data_type) => true,
+        Expr::Nested(inner) => is_boolean_literal_expr(inner),
+        _ => false,
+    }
+}
+
 fn project_select_columns(
     select: &Select,
     ctes: &CteLineage,
@@ -406,7 +418,8 @@ fn project_select_columns(
                 let name = expression_boolean_column(expr)
                     .map(|(_, column)| column)
                     .unwrap_or_else(|| expr.to_string().to_ascii_lowercase());
-                let is_boolean = resolves_to_target_boolean_column(expr, scopes);
+                let is_boolean = resolves_to_target_boolean_column(expr, scopes)
+                    || is_boolean_literal_expr(expr);
                 outputs.push(ColumnLineage {
                     name,
                     is_boolean,
@@ -414,7 +427,8 @@ fn project_select_columns(
                 });
             }
             SelectItem::ExprWithAlias { expr, alias } => {
-                let is_boolean = resolves_to_target_boolean_column(expr, scopes);
+                let is_boolean = resolves_to_target_boolean_column(expr, scopes)
+                    || is_boolean_literal_expr(expr);
                 outputs.push(ColumnLineage {
                     name: alias.value.to_ascii_lowercase(),
                     is_boolean,
@@ -1078,6 +1092,16 @@ mod tests {
             "SELECT rolcanlogin FROM pg_roles UNION ALL SELECT NULL";
         assert!(projected_boolean_outputs(null_union).unwrap().contains(&0));
         assert!(is_projected_catalog_boolean(null_union, "rolcanlogin"));
+        for literal_union in [
+            "SELECT rolcanlogin FROM pg_roles UNION ALL SELECT TRUE",
+            "SELECT rolcanlogin FROM pg_roles UNION ALL SELECT FALSE",
+            "SELECT rolcanlogin FROM pg_roles UNION ALL SELECT CAST(NULL AS BOOLEAN)",
+        ] {
+            assert!(
+                projected_boolean_outputs(literal_union).unwrap().contains(&0),
+                "{literal_union}"
+            );
+        }
         for null_union in [
             "SELECT rolcanlogin FROM pg_roles UNION ALL SELECT CAST(NULL AS BOOLEAN)",
             "SELECT rolcanlogin FROM pg_roles UNION ALL SELECT NULL::boolean",

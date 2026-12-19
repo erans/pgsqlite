@@ -231,6 +231,18 @@ async fn migrated_catalog_views_support_queries_aggregates_and_joins() {
             .count(),
         2
     );
+    let union_true = client
+        .query(
+            "SELECT rolcanlogin FROM pg_roles UNION ALL SELECT TRUE",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(union_true.len(), 4);
+    assert_eq!(
+        union_true.iter().filter(|row| row.get::<_, bool>(0)).count(),
+        3
+    );
     let alias_bool = client
         .query("SELECT rolcanlogin AS can_login FROM pg_roles", &[])
         .await
