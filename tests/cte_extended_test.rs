@@ -87,6 +87,24 @@ async fn top_level_cte_executes_in_extended_protocol() {
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].get::<_, i32>(0), 2);
 
+    client
+        .simple_query("CREATE TABLE cte_amounts (id INTEGER PRIMARY KEY, value NUMERIC(5,2))")
+        .await
+        .unwrap();
+    let out_of_range = client
+        .execute(
+            "WITH picked(id) AS (VALUES (1)) \
+             UPDATE cte_amounts SET value = 1234.56 WHERE id IN (SELECT id FROM picked)",
+            &[],
+        )
+        .await;
+    assert!(out_of_range.is_err());
+    let amount_count = client
+        .query("SELECT COUNT(*) FROM cte_amounts", &[])
+        .await
+        .unwrap();
+    assert_eq!(amount_count[0].get::<_, i64>(0), 0);
+
     let returning_update = client
         .query(
             "WITH picked(id) AS (VALUES (2)) \
@@ -102,6 +120,16 @@ async fn top_level_cte_executes_in_extended_protocol() {
         .await
         .unwrap();
     assert_eq!(returned_label[0].get::<_, String>(0), "returning");
+
+    let aliased_returning = client
+        .query(
+            "UPDATE cte_items SET label = 'alias' WHERE id = 2 RETURNING id AS returned_id",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(aliased_returning.len(), 1);
+    assert_eq!(aliased_returning[0].get::<_, i32>(0), 2);
 
     let expression_returning = client
         .query(

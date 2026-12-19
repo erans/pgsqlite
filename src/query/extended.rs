@@ -1937,7 +1937,8 @@ impl ExtendedQueryHandler {
         let query_to_use = translated_query.as_ref().unwrap_or(&query);
         
         // Validate numeric constraints before parameter substitution
-        let validation_error = if query_starts_with_ignore_case(query_to_use, "INSERT") {
+        let validation_kind = extended_statement_kind(query_to_use);
+        let validation_error = if validation_kind == ExtendedStatementKind::Insert {
             if let Some(table_name) = Self::extract_table_name_from_insert(query_to_use) {
                 // For parameterized queries, we need to check constraints with actual values
                 // Build a substituted query just for validation
@@ -1972,7 +1973,7 @@ impl ExtendedQueryHandler {
             } else {
                 None
             }
-        } else if query_starts_with_ignore_case(query_to_use, "UPDATE") {
+        } else if validation_kind == ExtendedStatementKind::Update {
             if let Some(table_name) = Self::extract_table_name_from_update(query_to_use) {
                 // For parameterized queries, we need to check constraints with actual values
                 // Build a substituted query just for validation
@@ -6119,6 +6120,40 @@ impl ExtendedQueryHandler {
         fields
     }
 
+    async fn returning_field_descriptions_for_response(
+        db: &Arc<DbHandler>,
+        session: &Arc<SessionState>,
+        query: &str,
+        response_columns: &[String],
+        result_formats: &[i16],
+        returning_clause: &str,
+        table_name: &str,
+    ) -> Vec<FieldDescription> {
+        let mut fields = Self::parse_returning_field_descriptions(db, session, query).await;
+        if fields.len() != response_columns.len() {
+            fields = Self::build_returning_field_descriptions(
+                db,
+                session,
+                table_name,
+                response_columns,
+                result_formats,
+                returning_clause,
+            )
+            .await;
+        } else {
+            for (index, field) in fields.iter_mut().enumerate() {
+                field.format = if result_formats.is_empty() {
+                    0
+                } else if result_formats.len() == 1 {
+                    result_formats[0]
+                } else {
+                    result_formats.get(index).copied().unwrap_or(0)
+                };
+            }
+        }
+        fields
+    }
+
     async fn execute_dml_with_returning<T>(
         framed: &mut Framed<T, crate::protocol::PostgresCodec>,
         db: &Arc<DbHandler>,
@@ -6167,20 +6202,16 @@ impl ExtendedQueryHandler {
                 let response = db
                     .query_with_session_cached(query, &session.id, cached_conn.as_ref())
                     .await?;
-                let fields = Self::parse_returning_field_descriptions(db, session, query).await;
-                let fields = if fields.len() == response.columns.len() {
-                    fields
-                } else {
-                    Self::build_returning_field_descriptions(
-                        db,
-                        session,
-                        table_name.as_deref().unwrap_or(""),
-                        &response.columns,
-                        result_formats,
-                        &returning_clause,
-                    )
-                    .await
-                };
+                let fields = Self::returning_field_descriptions_for_response(
+                    db,
+                    session,
+                    query,
+                    &response.columns,
+                    result_formats,
+                    &returning_clause,
+                    table_name.as_deref().unwrap_or(""),
+                )
+                .await;
                 let rows = if let Some(table_name) = table_name.as_deref() {
                     Self::convert_returning_timestamps(
                         db,
@@ -6306,14 +6337,16 @@ impl ExtendedQueryHandler {
             let returning_response = db.query_with_session_cached(&returning_query, &session.id, cached_conn.as_ref()).await?;
             
             // Build field descriptions with proper type detection
-            let fields = Self::build_returning_field_descriptions(
+            let fields = Self::returning_field_descriptions_for_response(
                 db,
                 session,
-                &table_name,
+                query,
                 &returning_response.columns,
                 result_formats,
                 &returning_clause,
-            ).await;
+                &table_name,
+            )
+            .await;
             
             let field_types: Vec<i32> = fields.iter().map(|field| field.type_oid).collect();
             if send_row_desc {
@@ -6375,14 +6408,16 @@ impl ExtendedQueryHandler {
                 let returning_response = db.query_with_session_cached(&returning_query, &session.id, cached_conn.as_ref()).await?;
                 
                 // Build field descriptions with proper type detection
-                let fields = Self::build_returning_field_descriptions(
+                let fields = Self::returning_field_descriptions_for_response(
                     db,
                     session,
-                    &table_name,
+                    query,
                     &returning_response.columns,
                     result_formats,
                     &returning_clause,
-                ).await;
+                    &table_name,
+                )
+                .await;
                 
                 let field_types: Vec<i32> = fields.iter().map(|field| field.type_oid).collect();
             if send_row_desc {
@@ -6435,14 +6470,16 @@ impl ExtendedQueryHandler {
                 .cloned()
                 .collect();
             
-            let fields = Self::build_returning_field_descriptions(
+            let fields = Self::returning_field_descriptions_for_response(
                 db,
                 session,
-                &table_name,
+                query,
                 &columns_without_rowid,
                 result_formats,
                 &returning_clause,
-            ).await;
+                &table_name,
+            )
+            .await;
             
             let field_types: Vec<i32> = fields.iter().map(|field| field.type_oid).collect();
             if send_row_desc {
