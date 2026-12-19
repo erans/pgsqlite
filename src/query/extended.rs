@@ -49,6 +49,68 @@ enum ExtendedStatementKind {
     Other,
 }
 
+fn dml_table_name_from_factor(factor: &sqlparser::ast::TableFactor) -> Option<String> {
+    match factor {
+        sqlparser::ast::TableFactor::Table { name, .. } => name
+            .0
+            .last()
+            .and_then(sqlparser::ast::ObjectNamePart::as_ident)
+            .map(|ident| ident.value.clone()),
+        sqlparser::ast::TableFactor::NestedJoin {
+            table_with_joins, ..
+        } => dml_table_name_from_factor(&table_with_joins.relation),
+        _ => None,
+    }
+}
+
+fn dml_target_table_from_statement(
+    statement: &sqlparser::ast::Statement,
+) -> Option<String> {
+    match statement {
+        sqlparser::ast::Statement::Insert(insert) => match &insert.table {
+            sqlparser::ast::TableObject::TableName(name) => name
+                .0
+                .last()
+                .and_then(sqlparser::ast::ObjectNamePart::as_ident)
+                .map(|ident| ident.value.clone()),
+            _ => None,
+        },
+        sqlparser::ast::Statement::Update { table, .. } => {
+            dml_table_name_from_factor(&table.relation)
+        }
+        sqlparser::ast::Statement::Delete(delete) => {
+            let tables = match &delete.from {
+                sqlparser::ast::FromTable::WithFromKeyword(tables)
+                | sqlparser::ast::FromTable::WithoutKeyword(tables) => tables,
+            };
+            tables
+                .first()
+                .and_then(|table| dml_table_name_from_factor(&table.relation))
+        }
+        _ => None,
+    }
+}
+
+fn dml_target_table(query: &str) -> Option<String> {
+    let parsed = sqlparser::parser::Parser::parse_sql(
+        &sqlparser::dialect::PostgreSqlDialect {},
+        query,
+    )
+    .ok()?;
+    let statement = parsed.first()?;
+    match statement {
+        sqlparser::ast::Statement::Query(query_ast) => match &*query_ast.body {
+            sqlparser::ast::SetExpr::Insert(statement)
+            | sqlparser::ast::SetExpr::Update(statement)
+            | sqlparser::ast::SetExpr::Delete(statement) => {
+                dml_target_table_from_statement(statement)
+            }
+            _ => None,
+        },
+        _ => dml_target_table_from_statement(statement),
+    }
+}
+
 fn extended_statement_kind(query: &str) -> ExtendedStatementKind {
     if query_starts_with_ignore_case(query, "WITH")
         && let Ok(parsed) = sqlparser::parser::Parser::parse_sql(
@@ -1944,7 +2006,7 @@ impl ExtendedQueryHandler {
         // Validate numeric constraints before parameter substitution
         let validation_kind = extended_statement_kind(query_to_use);
         let validation_error = if validation_kind == ExtendedStatementKind::Insert {
-            if let Some(table_name) = Self::extract_table_name_from_insert(query_to_use) {
+            if let Some(table_name) = dml_target_table(query_to_use) {
                 // For parameterized queries, we need to check constraints with actual values
                 // Build a substituted query just for validation
                 let validation_query = Self::substitute_parameters(query_to_use, &bound_values, &param_formats, &param_types)?;
@@ -1979,7 +2041,7 @@ impl ExtendedQueryHandler {
                 None
             }
         } else if validation_kind == ExtendedStatementKind::Update {
-            if let Some(table_name) = Self::extract_table_name_from_update(query_to_use) {
+            if let Some(table_name) = dml_target_table(query_to_use) {
                 // For parameterized queries, we need to check constraints with actual values
                 // Build a substituted query just for validation
                 let validation_query = Self::substitute_parameters(query_to_use, &bound_values, &param_formats, &param_types)?;
@@ -6050,7 +6112,7 @@ impl ExtendedQueryHandler {
             return Vec::new();
         };
         let kind = extended_statement_kind(&base_query);
-        let table_name = match kind {
+        let table_name = dml_target_table(&base_query).or_else(|| match kind {
             ExtendedStatementKind::Insert => {
                 ReturningTranslator::extract_table_from_insert(&base_query)
             }
@@ -6061,7 +6123,7 @@ impl ExtendedQueryHandler {
                 ReturningTranslator::extract_table_from_delete(&base_query)
             }
             _ => None,
-        };
+        });
         let simple_qualified_wildcard = returning_clause
             .trim()
             .rsplit_once('.')
@@ -6228,7 +6290,7 @@ impl ExtendedQueryHandler {
             let (fields, rows) = if let Some(cached) = cached {
                 (cached.field_descriptions, cached.rows)
             } else {
-                let table_name = match kind {
+                let table_name = dml_target_table(&base_query).or_else(|| match kind {
                     ExtendedStatementKind::Insert => {
                         ReturningTranslator::extract_table_from_insert(&base_query)
                     }
@@ -6239,7 +6301,7 @@ impl ExtendedQueryHandler {
                         ReturningTranslator::extract_table_from_delete(&base_query)
                     }
                     _ => None,
-                };
+                });
                 let cached_conn = Self::get_or_cache_connection(session, db).await;
                 let execution_query = format!("{base_query} RETURNING {returning_clause}");
                 let response = db
@@ -6966,11 +7028,13 @@ impl ExtendedQueryHandler {
             ExtendedStatementKind::Delete => r"(?i)DELETE\s+FROM\s+([^\s]+)",
             _ => return Ok(Vec::new()),
         };
-        let table_name = regex::Regex::new(dml_pattern)
-            .ok()
-            .and_then(|regex| regex.captures_iter(query).last())
-            .and_then(|captures| captures.get(1))
-            .map(|m| m.as_str().trim_matches('"').to_string());
+        let table_name = dml_target_table(query).or_else(|| {
+            regex::Regex::new(dml_pattern)
+                .ok()
+                .and_then(|regex| regex.captures_iter(query).last())
+                .and_then(|captures| captures.get(1))
+                .map(|m| m.as_str().trim_matches('"').to_string())
+        });
         let cte_values = regex::Regex::new(
             r"(?is)^\s*WITH\s+\w+\s*\(([^)]*)\)\s+AS\s*\(\s*VALUES\s*\(([^)]*)\)\s*\)",
         )

@@ -99,11 +99,34 @@ async fn top_level_cte_executes_in_extended_protocol() {
         )
         .await;
     assert!(out_of_range.is_err());
-    let amount_count = client
-        .query("SELECT COUNT(*) FROM cte_amounts", &[])
+    client
+        .simple_query("INSERT INTO cte_amounts VALUES (1, 12.34)")
         .await
         .unwrap();
-    assert_eq!(amount_count[0].get::<_, i64>(0), 0);
+    let out_of_range_with_literal = client
+        .execute(
+            "WITH x AS (SELECT 'UPDATE shadow' AS note) \
+             UPDATE cte_amounts SET value = 1234.56 WHERE id = 1",
+            &[],
+        )
+        .await;
+    assert!(out_of_range_with_literal.is_err());
+    let amount_unchanged = client
+        .query(
+            "SELECT COUNT(*) FROM cte_amounts WHERE id = 1 AND value = 12.34",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(amount_unchanged[0].get::<_, i64>(0), 1);
+    let out_of_range_present = client
+        .query(
+            "SELECT COUNT(*) FROM cte_amounts WHERE id = 1 AND value = 1234.56",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(out_of_range_present[0].get::<_, i64>(0), 0);
 
     let returning_update = client
         .query(
@@ -143,6 +166,20 @@ async fn top_level_cte_executes_in_extended_protocol() {
     assert_eq!(qualified_wildcard.len(), 1);
     assert_eq!(qualified_wildcard[0].get::<_, i32>(0), 2);
     assert_eq!(qualified_wildcard[0].get::<_, String>(1), "star");
+
+    let mixed_wildcard = client
+        .query(
+            "WITH picked(id) AS (SELECT 2) \
+             UPDATE cte_items SET label = 'mixed' WHERE id IN (SELECT id FROM picked) \
+             RETURNING id, cte_items.*",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(mixed_wildcard.len(), 1);
+    assert_eq!(mixed_wildcard[0].get::<_, i32>(0), 2);
+    assert_eq!(mixed_wildcard[0].get::<_, i32>(1), 2);
+    assert_eq!(mixed_wildcard[0].get::<_, String>(2), "mixed");
 
     let expression_returning = client
         .query(

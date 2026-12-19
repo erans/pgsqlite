@@ -3,10 +3,6 @@ use regex::Regex;
 use once_cell::sync::Lazy;
 
 // Pre-compiled regex patterns
-static RETURNING_REGEX: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)(.+?)\s+RETURNING\s+(.+)$").unwrap()
-});
-
 static INSERT_TABLE_REGEX: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?i)INSERT\s+INTO\s+([^\s(]+)").unwrap()
 });
@@ -125,21 +121,74 @@ impl ReturningTranslator {
         Self::find_returning_keyword(sql).is_some()
     }
     
+    fn rewrite_qualified_wildcards(returning_clause: &str) -> String {
+        let mut items = Vec::new();
+        let mut start = 0usize;
+        let mut depth = 0i32;
+        let mut in_single = false;
+        let mut in_double = false;
+        let chars: Vec<(usize, char)> = returning_clause.char_indices().collect();
+        let mut index = 0usize;
+        while index < chars.len() {
+            let (byte_pos, ch) = chars[index];
+            if in_single {
+                if ch == '\'' {
+                    if chars.get(index + 1).is_some_and(|(_, next)| *next == '\'') {
+                        index += 2;
+                        continue;
+                    }
+                    in_single = false;
+                }
+            } else if in_double {
+                if ch == '"' {
+                    if chars.get(index + 1).is_some_and(|(_, next)| *next == '"') {
+                        index += 2;
+                        continue;
+                    }
+                    in_double = false;
+                }
+            } else {
+                match ch {
+                    '\'' => in_single = true,
+                    '"' => in_double = true,
+                    '(' => depth += 1,
+                    ')' => depth -= 1,
+                    ',' if depth == 0 => {
+                        items.push(&returning_clause[start..byte_pos]);
+                        start = byte_pos + 1;
+                    }
+                    _ => {}
+                }
+            }
+            index += 1;
+        }
+        items.push(&returning_clause[start..]);
+        items
+            .into_iter()
+            .map(|item| {
+                let trimmed = item.trim();
+                if trimmed
+                    .rsplit_once('.')
+                    .is_some_and(|(_, column)| column.trim() == "*")
+                {
+                    "*".to_string()
+                } else {
+                    trimmed.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
     /// Extract RETURNING clause from a query
     pub fn extract_returning_clause(sql: &str) -> Option<(String, String)> {
         let pos = Self::find_returning_keyword(sql)?;
         let base_query = sql[..pos].trim().to_string();
         let returning_clause = sql[pos + "returning".len()..].trim();
-        let normalized = if returning_clause == "*"
-            || returning_clause
-                .rsplit_once('.')
-                .is_some_and(|(table, column)| !table.contains(',') && column.trim() == "*")
-        {
-            "*".to_string()
-        } else {
-            returning_clause.to_string()
-        };
-        Some((base_query, normalized))
+        Some((
+            base_query,
+            Self::rewrite_qualified_wildcards(returning_clause),
+        ))
     }
     
     /// Generate follow-up SELECT for INSERT with RETURNING
