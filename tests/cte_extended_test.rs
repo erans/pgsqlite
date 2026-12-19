@@ -181,6 +181,17 @@ async fn top_level_cte_executes_in_extended_protocol() {
     assert_eq!(mixed_wildcard[0].get::<_, i32>(1), 2);
     assert_eq!(mixed_wildcard[0].get::<_, String>(2), "mixed");
 
+    let cast_returning = client
+        .query(
+            "UPDATE cte_items SET label = 'cast' WHERE id = 2 \
+             RETURNING CAST(id AS TEXT) AS id_text",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(cast_returning.len(), 1);
+    assert_eq!(cast_returning[0].get::<_, String>(0), "2");
+
     let expression_returning = client
         .query(
             "WITH picked(id) AS (VALUES (2)) \
@@ -293,6 +304,27 @@ async fn top_level_cte_executes_in_extended_protocol() {
         .await
         .unwrap();
     assert_eq!(cte_value[0].get::<_, i32>(0), 8);
+
+    client
+        .simple_query("CREATE TABLE \"cte quoted\" (id INTEGER, note TEXT)")
+        .await
+        .unwrap();
+    client
+        .simple_query("INSERT INTO \"cte quoted\" VALUES (1, 'quoted')")
+        .await
+        .unwrap();
+    let quoted_wildcard = client
+        .query(
+            "WITH picked(id) AS (SELECT 1) \
+             UPDATE \"cte quoted\" SET note = 'updated' \
+             WHERE id IN (SELECT id FROM picked) RETURNING *",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(quoted_wildcard.len(), 1);
+    assert_eq!(quoted_wildcard[0].get::<_, String>(0), "1");
+    assert_eq!(quoted_wildcard[0].get::<_, String>(1), "updated");
 
     server.abort();
 }

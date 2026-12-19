@@ -6074,8 +6074,20 @@ impl ExtendedQueryHandler {
                 parts.last().map(|part| part.value.clone())
             }
             sqlparser::ast::Expr::Nested(inner) => Self::returning_source_column(inner),
-            sqlparser::ast::Expr::Cast { expr, .. } => Self::returning_source_column(expr),
             _ => None,
+        }
+    }
+
+    fn returning_field_source(
+        expr: &sqlparser::ast::Expr,
+    ) -> (Option<String>, Option<i32>) {
+        match expr {
+            sqlparser::ast::Expr::Cast { data_type, .. } => (
+                None,
+                Some(Self::pg_type_name_to_oid(&data_type.to_string())),
+            ),
+            sqlparser::ast::Expr::Nested(inner) => Self::returning_field_source(inner),
+            _ => (Self::returning_source_column(expr), None),
         }
     }
 
@@ -6086,8 +6098,8 @@ impl ExtendedQueryHandler {
     ) -> Vec<String> {
         let table = table.to_string();
         db.with_session_connection(&session.id, |conn| {
-            let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
-            let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            let mut stmt = conn.prepare("SELECT name FROM pragma_table_info(?1)")?;
+            let rows = stmt.query_map([&table], |row| row.get::<_, String>(0))?;
             let mut columns = Vec::new();
             for row in rows {
                 columns.push(row?);
@@ -6125,14 +6137,14 @@ impl ExtendedQueryHandler {
             .trim()
             .rsplit_once('.')
             .is_some_and(|(_, column)| column.trim() == "*");
-        let mut items: Vec<(String, Option<String>)> = if returning_clause.trim() == "*"
+        let mut items: Vec<(String, Option<String>, Option<i32>)> = if returning_clause.trim() == "*"
             || simple_qualified_wildcard
         {
             if let Some(table) = table_name.as_deref() {
                 Self::returning_table_columns(db, session, table)
                     .await
                     .into_iter()
-                    .map(|column| (column.clone(), Some(column)))
+                    .map(|column| (column.clone(), Some(column), None))
                     .collect()
             } else {
                 Vec::new()
@@ -6156,16 +6168,20 @@ impl ExtendedQueryHandler {
                                 .iter()
                                 .map(|item| match item {
                                     sqlparser::ast::SelectItem::UnnamedExpr(expr) => {
-                                        (expr.to_string(), Self::returning_source_column(expr))
+                                        let (source, type_oid) =
+                                            Self::returning_field_source(expr);
+                                        (expr.to_string(), source, type_oid)
                                     }
                                     sqlparser::ast::SelectItem::ExprWithAlias { expr, alias } => {
-                                        (alias.value.clone(), Self::returning_source_column(expr))
+                                        let (source, type_oid) =
+                                            Self::returning_field_source(expr);
+                                        (alias.value.clone(), source, type_oid)
                                     }
                                     sqlparser::ast::SelectItem::Wildcard(_)
                                     | sqlparser::ast::SelectItem::QualifiedWildcard(_, _) => {
-                                        ("*".to_string(), None)
+                                        ("*".to_string(), None, None)
                                     }
-                                    _ => (item.to_string(), None),
+                                    _ => (item.to_string(), None, None),
                                 })
                                 .collect::<Vec<_>>(),
                         )
@@ -6176,31 +6192,36 @@ impl ExtendedQueryHandler {
             parsed_items.unwrap_or_else(|| {
                 returning_clause
                     .split(',')
-                    .map(|item| (item.trim().to_string(), None))
+                    .map(|item| (item.trim().to_string(), None, None))
                     .collect()
             })
         };
-        if items.iter().any(|(name, _)| name == "*") {
+        if items.iter().any(|(name, _, _)| name == "*") {
             let columns = if let Some(table) = table_name.as_deref() {
                 Self::returning_table_columns(db, session, table).await
             } else {
                 Vec::new()
             };
             let mut expanded = Vec::new();
-            for (name, source) in items {
+            for (name, source, type_oid) in items {
                 if name == "*" {
                     expanded.extend(
-                        columns.iter().cloned().map(|column| (column.clone(), Some(column))),
+                        columns
+                            .iter()
+                            .cloned()
+                            .map(|column| (column.clone(), Some(column), None)),
                     );
                 } else {
-                    expanded.push((name, source));
+                    expanded.push((name, source, type_oid));
                 }
             }
             items = expanded;
         }
         let mut fields = Vec::with_capacity(items.len());
-        for (index, (name, source_column)) in items.into_iter().enumerate() {
-            let type_oid = if let (Some(table), Some(column)) =
+        for (index, (name, source_column, type_override)) in items.into_iter().enumerate() {
+            let type_oid = if let Some(type_oid) = type_override {
+                type_oid
+            } else if let (Some(table), Some(column)) =
                 (table_name.as_deref(), source_column.as_deref())
             {
                 match db
