@@ -194,6 +194,7 @@ impl ExtendedQueryHandler {
                     };
 
                     // Store as unnamed statement
+                    session.portal_manager.clear_statement_described("");
                     session.prepared_statements.write().await.insert(String::new(), stmt);
 
                     framed.send(BackendMessage::ParseComplete).await
@@ -348,6 +349,7 @@ impl ExtendedQueryHandler {
                 projection_metadata: None,
             };
             
+            session.portal_manager.clear_statement_described(&name);
             session.prepared_statements.write().await.insert(name.clone(), stmt);
             
             // Send ParseComplete
@@ -1192,6 +1194,7 @@ impl ExtendedQueryHandler {
             projection_metadata: None,
         };
         
+        session.portal_manager.clear_statement_described(&name);
         session.prepared_statements.write().await.insert(name.clone(), stmt);
         
         // Send ParseComplete
@@ -3136,6 +3139,7 @@ impl ExtendedQueryHandler {
         
         if typ == b'S' {
             // Close statement
+            session.portal_manager.clear_statement_described(&name);
             session.prepared_statements.write().await.remove(&name);
         } else {
             // Close portal
@@ -6967,6 +6971,25 @@ impl ExtendedQueryHandler {
             .and_then(|regex| regex.captures_iter(query).last())
             .and_then(|captures| captures.get(1))
             .map(|m| m.as_str().trim_matches('"').to_string());
+        let cte_values = regex::Regex::new(
+            r"(?is)^\s*WITH\s+\w+\s*\(([^)]*)\)\s+AS\s*\(\s*VALUES\s*\(([^)]*)\)\s*\)",
+        )
+        .ok()
+        .and_then(|regex| regex.captures(query))
+        .and_then(|captures| {
+            let columns = captures.get(1)?.as_str();
+            let values = captures.get(2)?.as_str();
+            Some((
+                columns
+                    .split(',')
+                    .map(|c| c.trim().trim_matches('"').to_string())
+                    .collect::<Vec<_>>(),
+                values
+                    .split(',')
+                    .map(|v| v.trim().to_string())
+                    .collect::<Vec<_>>(),
+            ))
+        });
         let insert_values = if matches!(kind, ExtendedStatementKind::Insert) {
             regex::Regex::new(
                 r"(?is)INSERT\s+INTO\s+[^\s(]+\s*\(([^)]*)\)\s*VALUES\s*\(([^)]*)\)",
@@ -7032,7 +7055,7 @@ impl ExtendedQueryHandler {
                     }
                 }
                 if type_oid.is_none()
-                    && let Some((columns, values)) = &insert_values
+                    && let Some((columns, values)) = insert_values.as_ref().or(cte_values.as_ref())
                     && let Some(index) = values.iter().position(|value| value == &param)
                     && let Some(column) = columns.get(index)
                     && let Ok(Some(pg_type)) = db

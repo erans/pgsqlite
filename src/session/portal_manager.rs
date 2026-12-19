@@ -117,6 +117,10 @@ impl PortalManager {
         self.described_statements.read().contains(statement)
     }
 
+    pub fn clear_statement_described(&self, statement: &str) {
+        self.described_statements.write().remove(statement);
+    }
+
     pub fn set_described(&self, portal: &str, described: bool) -> Result<(), PgSqliteError> {
         let mut states = self.execution_state.write();
         if let Some(state) = states.get_mut(portal) {

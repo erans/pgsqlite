@@ -193,6 +193,25 @@ async fn top_level_cte_executes_in_extended_protocol() {
     assert_eq!(after_returning_delete[0].get::<_, i64>(0), 0);
 
     client
+        .simple_query("INSERT INTO cte_items VALUES (2, 'old')")
+        .await
+        .unwrap();
+    let literal_returning_update = client
+        .execute(
+            "WITH picked(id) AS (SELECT 2) \
+             UPDATE cte_items SET label = ' RETURNING ' WHERE id IN (SELECT id FROM picked)",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(literal_returning_update, 1);
+    let literal_returning_label = client
+        .query("SELECT label FROM cte_items WHERE id = 2", &[])
+        .await
+        .unwrap();
+    assert_eq!(literal_returning_label[0].get::<_, String>(0), " RETURNING ");
+
+    client
         .simple_query("CREATE TABLE cte_typed (id INTEGER PRIMARY KEY, n INTEGER)")
         .await
         .unwrap();
@@ -214,6 +233,20 @@ async fn top_level_cte_executes_in_extended_protocol() {
         .await
         .unwrap();
     assert_eq!(typed_value[0].get::<_, i32>(0), 7);
+    let cte_value_param = client
+        .execute(
+            "WITH ids(id) AS (VALUES ($1)) \
+             UPDATE cte_typed SET n = 8 WHERE id IN (SELECT id FROM ids)",
+            &[&1i32],
+        )
+        .await
+        .unwrap();
+    assert_eq!(cte_value_param, 1);
+    let cte_value = client
+        .query("SELECT n FROM cte_typed WHERE id = 1", &[])
+        .await
+        .unwrap();
+    assert_eq!(cte_value[0].get::<_, i32>(0), 8);
 
     server.abort();
 }

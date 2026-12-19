@@ -31,29 +31,115 @@ static UPDATE_WHERE_REGEX: Lazy<Regex> = Lazy::new(|| {
 pub struct ReturningTranslator;
 
 impl ReturningTranslator {
+    fn find_returning_keyword(sql: &str) -> Option<usize> {
+        let bytes = sql.as_bytes();
+        let mut i = 0usize;
+        let mut in_single = false;
+        let mut in_double = false;
+        let mut in_line_comment = false;
+        let mut in_block_comment = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            let next = bytes.get(i + 1).copied();
+            if in_line_comment {
+                if b == b'\n' {
+                    in_line_comment = false;
+                }
+                i += 1;
+                continue;
+            }
+            if in_block_comment {
+                if b == b'*' && next == Some(b'/') {
+                    in_block_comment = false;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if in_single {
+                if b == b'\'' {
+                    if next == Some(b'\'') {
+                        i += 2;
+                    } else {
+                        in_single = false;
+                        i += 1;
+                    }
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if in_double {
+                if b == b'"' {
+                    if next == Some(b'"') {
+                        i += 2;
+                    } else {
+                        in_double = false;
+                        i += 1;
+                    }
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if b == b'-' && next == Some(b'-') {
+                in_line_comment = true;
+                i += 2;
+                continue;
+            }
+            if b == b'/' && next == Some(b'*') {
+                in_block_comment = true;
+                i += 2;
+                continue;
+            }
+            if b == b'\'' {
+                in_single = true;
+                i += 1;
+                continue;
+            }
+            if b == b'"' {
+                in_double = true;
+                i += 1;
+                continue;
+            }
+            if i + 9 <= bytes.len()
+                && bytes[i..i + 9].eq_ignore_ascii_case(b"returning")
+            {
+                let prev_boundary = i == 0
+                    || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+                let after = i + 9;
+                let next_boundary = after == bytes.len()
+                    || !(bytes[after].is_ascii_alphanumeric() || bytes[after] == b'_');
+                if prev_boundary && next_boundary {
+                    return Some(i);
+                }
+            }
+            i += 1;
+        }
+        None
+    }
+
     /// Check if a query contains a RETURNING clause
     pub fn has_returning_clause(sql: &str) -> bool {
-        let upper_sql = sql.to_uppercase();
-        upper_sql.contains(" RETURNING ")
+        Self::find_returning_keyword(sql).is_some()
     }
     
     /// Extract RETURNING clause from a query
     pub fn extract_returning_clause(sql: &str) -> Option<(String, String)> {
-        if let Some(captures) = RETURNING_REGEX.captures(sql) {
-            let base_query = captures.get(1)?.as_str().trim().to_string();
-            let returning_clause = captures.get(2)?.as_str().trim();
-            let normalized = if returning_clause
+        let pos = Self::find_returning_keyword(sql)?;
+        let base_query = sql[..pos].trim().to_string();
+        let returning_clause = sql[pos + "returning".len()..].trim();
+        let normalized = if returning_clause == "*"
+            || returning_clause
                 .rsplit_once('.')
-                .is_some_and(|(_, column)| column.trim() == "*")
-            {
-                "*".to_string()
-            } else {
-                returning_clause.to_string()
-            };
-            Some((base_query, normalized))
+                .is_some_and(|(table, column)| !table.contains(',') && column.trim() == "*")
+        {
+            "*".to_string()
         } else {
-            None
-        }
+            returning_clause.to_string()
+        };
+        Some((base_query, normalized))
     }
     
     /// Generate follow-up SELECT for INSERT with RETURNING
