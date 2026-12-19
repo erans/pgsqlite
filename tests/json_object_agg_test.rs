@@ -1,5 +1,6 @@
 use tokio::net::TcpListener;
 use tokio_postgres::NoTls;
+use tokio_postgres::types::Json;
 
 #[tokio::test]
 async fn test_json_object_agg_basic() {
@@ -38,10 +39,9 @@ async fn test_json_object_agg_basic() {
     ).await.unwrap();
     
     assert_eq!(rows.len(), 1);
-    let result: String = rows[0].get("result");
+    let Json(json): Json<serde_json::Value> = rows[0].get("result");
     
-    // Parse the result JSON to verify it contains the expected key-value pairs
-    let json: serde_json::Value = serde_json::from_str(&result).unwrap();
+    // Verify the result JSON contains the expected key-value pairs
     assert_eq!(json.get("name").unwrap(), "John");
     assert_eq!(json.get("age").unwrap(), "30");
     assert_eq!(json.get("city").unwrap(), "NYC");
@@ -86,10 +86,9 @@ async fn test_jsonb_object_agg_basic() {
     ).await.unwrap();
     
     assert_eq!(rows.len(), 1);
-    let result: String = rows[0].get("result");
+    let Json(json): Json<serde_json::Value> = rows[0].get("result");
     
-    // Parse the result JSON to verify it contains the expected key-value pairs
-    let json: serde_json::Value = serde_json::from_str(&result).unwrap();
+    // Verify the result JSON contains the expected key-value pairs
     assert_eq!(json.get("name").unwrap(), "Alice");
     // jsonb_object_agg should try to parse JSON values, so "true" becomes boolean true
     assert_eq!(json.get("active").unwrap(), true);
@@ -153,10 +152,9 @@ async fn test_json_object_agg_with_table() {
     ).await.unwrap();
     
     assert_eq!(rows.len(), 1);
-    let result: String = rows[0].get("result");
+    let Json(json): Json<serde_json::Value> = rows[0].get("result");
     
-    // Parse the result JSON to verify it contains the expected key-value pairs
-    let json: serde_json::Value = serde_json::from_str(&result).unwrap();
+    // Verify the result JSON contains the expected key-value pairs
     assert_eq!(json.get("John").unwrap(), 85000);
     assert_eq!(json.get("Bob").unwrap(), 90000);
     assert!(!json.as_object().unwrap().contains_key("Alice")); // Alice is not in Engineering
@@ -201,10 +199,10 @@ async fn test_json_object_agg_empty_result() {
     ).await.unwrap();
     
     assert_eq!(rows.len(), 1);
-    let result: String = rows[0].get("result");
+    let Json(json): Json<serde_json::Value> = rows[0].get("result");
     
     // Should return empty object for no rows
-    assert_eq!(result, "{}");
+    assert_eq!(json, serde_json::json!({}));
     
     server_handle.abort();
 }
@@ -246,10 +244,9 @@ async fn test_json_object_agg_mixed_types() {
     ).await.unwrap();
     
     assert_eq!(rows.len(), 1);
-    let result: String = rows[0].get("result");
+    let Json(json): Json<serde_json::Value> = rows[0].get("result");
     
-    // Parse the result JSON to verify it contains the expected key-value pairs
-    let json: serde_json::Value = serde_json::from_str(&result).unwrap();
+    // Verify the result JSON contains the expected key-value pairs
     assert_eq!(json.get("str").unwrap(), "hello");
     assert_eq!(json.get("num").unwrap(), "42"); // json_object_agg treats text as literal strings
     assert_eq!(json.get("bool").unwrap(), "true"); // json_object_agg treats text as literal strings
@@ -295,10 +292,9 @@ async fn test_json_object_agg_duplicate_keys() {
     ).await.unwrap();
     
     assert_eq!(rows.len(), 1);
-    let result: String = rows[0].get("result");
+    let Json(json): Json<serde_json::Value> = rows[0].get("result");
     
-    // Parse the result JSON to verify duplicate key handling
-    let json: serde_json::Value = serde_json::from_str(&result).unwrap();
+    // Verify duplicate key handling
     assert_eq!(json.get("name").unwrap(), "John"); // First value survives UNION
     assert_eq!(json.get("age").unwrap(), "30");
     

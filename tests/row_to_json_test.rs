@@ -169,7 +169,8 @@ async fn test_row_to_json_simple_function_call() {
     ).await.expect("Failed to execute query");
     
     assert_eq!(rows.len(), 1);
-    let json_result: String = rows[0].get(0);
+    let Json(json_value): Json<serde_json::Value> = rows[0].get(0);
+    let json_result = json_value.to_string();
     
     // For simple values, the SQLite function should handle it
     println!("Simple row to JSON result: {json_result}");
