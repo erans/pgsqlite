@@ -5183,7 +5183,7 @@ CREATE VIEW pg_proc AS
                 UNION ALL SELECT 'pg_table_is_visible', 'f', 't', 'f', 's', 16  -- bool
                 UNION ALL SELECT 'format_type', 'f', 't', 'f', 'i', 25    -- text
                 UNION ALL SELECT 'pg_get_constraintdef', 'f', 't', 'f', 's', 25  -- text
-            );
+            )
 "#;
 
 const V38_PG_ROLES_VIEW_SQL: &str = r#"DROP VIEW IF EXISTS pg_roles;
