@@ -897,11 +897,13 @@ impl DbHandler {
                 Ok(row_data)
             })?.collect();
             
-            Ok(DbResponse {
+            let mut response = DbResponse {
                 columns,
                 rows: rows?,
                 rows_affected: 0,
-            })
+            };
+            crate::translator::convert_catalog_boolean_response(query, &mut response);
+            Ok(response)
         }
     }
     
@@ -1068,10 +1070,11 @@ impl DbHandler {
             // which will strip the schema prefix and allow them to query the views
         }
         
+        let boolean_query = crate::translator::normalize_catalog_boolean_predicates(query);
         let rewritten_query = if lower_query.contains("information_schema") {
-            self.rewrite_information_schema_query(query)
+            self.rewrite_information_schema_query(&boolean_query)
         } else {
-            query.to_string()
+            boolean_query.into_owned()
         };
         // Use cached connection if available, otherwise fall back to lookup
         match cached_conn {
@@ -1102,11 +1105,13 @@ impl DbHandler {
                         Ok(row_data)
                     })?.collect();
                     
-                    Ok(DbResponse {
+                    let mut response = DbResponse {
                         columns,
                         rows: rows?,
                         rows_affected: 0,
-                    })
+                    };
+                    crate::translator::convert_catalog_boolean_response(query, &mut response);
+                    Ok(response)
                 })
             }
             None => {
@@ -1307,11 +1312,13 @@ impl DbHandler {
                 Ok(row_data)
             })?.collect();
             
-            Ok(DbResponse {
+            let mut response = DbResponse {
                 columns,
                 rows: rows?,
                 rows_affected: 0,
-            })
+            };
+            crate::translator::convert_catalog_boolean_response(query, &mut response);
+            Ok(response)
         })
     }
     

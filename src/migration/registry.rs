@@ -1,5 +1,5 @@
 use super::{Migration, MigrationAction};
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::Connection;
 use lazy_static::lazy_static;
 use std::collections::BTreeMap;
 
@@ -4789,17 +4789,74 @@ fn migrate_v37_info_schema_handler_views(conn: &Connection) -> anyhow::Result<()
     Ok(())
 }
 
-/// Version 38: back pg_stats with a view and expose pg_attribute booleans in
-/// PostgreSQL text form.
+/// Version 38: back pg_stats with a view and keep migrated catalog booleans
+/// numeric for SQLite predicate semantics.
 fn register_v38_pg_stats_view(registry: &mut BTreeMap<u32, Migration>) {
     registry.insert(38, Migration {
         version: 38,
         name: "pg_stats_view",
-        description: "Serve pg_stats from SQLite view and normalize pg_attribute booleans",
+        description: "Serve pg_stats from SQLite view and normalize migrated catalog booleans",
         up: MigrationAction::Function(migrate_v38_pg_stats_view),
         down: None,
         dependencies: vec![37],
     });
+}
+
+fn migrate_v38_pg_stats_view(conn: &Connection) -> anyhow::Result<()> {
+    let pg_stats_exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE lower(name) = lower('pg_stats'))",
+        [],
+        |row| row.get(0),
+    )?;
+    if pg_stats_exists {
+        anyhow::bail!(
+            "cannot create pg_stats: an object with that name already exists; rename or drop it before migrating to schema version 38"
+        );
+    }
+
+    type ViewValidator = fn(&str) -> bool;
+    let existing_views: [(&str, ViewValidator); 4] = [
+        ("pg_attribute", is_pgsqlite_pg_attribute_view),
+        ("pg_proc", is_pgsqlite_pg_proc_view),
+        ("pg_roles", is_pgsqlite_pg_roles_view),
+        ("pg_user", is_pgsqlite_pg_user_view),
+    ];
+    for (name, validator) in existing_views {
+        let existing: Option<(String, Option<String>)> = conn
+            .query_row(
+                "SELECT type, sql FROM sqlite_master WHERE lower(name) = lower(?1) LIMIT 1",
+                [name],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((object_type, sql)) = existing {
+            let valid_view = object_type == "view"
+                && sql.as_deref().is_some_and(validator);
+            if !valid_view {
+                anyhow::bail!(
+                    "cannot replace {name}: an object with that name already exists and is not pgsqlite's catalog view; rename or drop it before migrating to schema version 38"
+                );
+            }
+        }
+    }
+
+    for (label, sql) in [
+        ("pg_attribute", V38_PG_ATTRIBUTE_VIEW_SQL),
+        ("pg_stats", V38_PG_STATS_VIEW_SQL),
+        ("pg_proc", V38_PG_PROC_VIEW_SQL),
+        ("pg_roles", V38_PG_ROLES_VIEW_SQL),
+        ("pg_user", V38_PG_USER_VIEW_SQL),
+    ] {
+        conn.execute_batch(sql)
+            .map_err(|e| anyhow::anyhow!("migration v38 {label} failed: {e}"))?;
+    }
+    conn.execute_batch(
+        "UPDATE __pgsqlite_metadata \
+         SET value = '38', updated_at = strftime('%s', 'now') \
+         WHERE key = 'schema_version';",
+    )
+    .map_err(|e| anyhow::anyhow!("migration v38 version update failed: {e}"))?;
+    Ok(())
 }
 
 fn is_pgsqlite_pg_attribute_view(sql: &str) -> bool {
@@ -4813,44 +4870,31 @@ fn is_pgsqlite_pg_attribute_view(sql: &str) -> bool {
         && normalized.contains("as adsrc")
 }
 
-fn migrate_v38_pg_stats_view(conn: &Connection) -> anyhow::Result<()> {
-    let exists: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE lower(name) = lower('pg_stats'))",
-        [],
-        |row| row.get(0),
-    )?;
-    if exists {
-        anyhow::bail!(
-            "cannot create pg_stats: an object with that name already exists; rename or drop it before migrating to schema version 38"
-        );
-    }
-    let existing: Option<(String, Option<String>)> = conn
-        .query_row(
-            "SELECT type, sql FROM sqlite_master WHERE lower(name) = lower('pg_attribute') LIMIT 1",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
-    if let Some((object_type, sql)) = existing {
-        let valid_view = object_type == "view"
-            && sql.as_deref().is_some_and(is_pgsqlite_pg_attribute_view);
-        if !valid_view {
-            anyhow::bail!(
-                "cannot replace pg_attribute: an object with that name already exists and is not pgsqlite's catalog view; rename or drop it before migrating to schema version 38"
-            );
-        }
-    }
-    conn.execute_batch(V38_PG_ATTRIBUTE_VIEW_SQL)
-        .map_err(|e| anyhow::anyhow!("migration v38 pg_attribute failed: {e}"))?;
-    conn.execute_batch(V38_PG_STATS_VIEW_SQL)
-        .map_err(|e| anyhow::anyhow!("migration v38 pg_stats failed: {e}"))?;
-    conn.execute_batch(
-        "UPDATE __pgsqlite_metadata \
-         SET value = '38', updated_at = strftime('%s', 'now') \
-         WHERE key = 'schema_version';",
-    )
-    .map_err(|e| anyhow::anyhow!("migration v38 version update failed: {e}"))?;
-    Ok(())
+fn is_pgsqlite_pg_proc_view(sql: &str) -> bool {
+    let normalized = sql
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    normalized.contains("func_name as proname") && normalized.contains("as proacl")
+}
+
+fn is_pgsqlite_pg_roles_view(sql: &str) -> bool {
+    let normalized = sql
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    normalized.contains("'postgres' as rolname") && normalized.contains("as rolpassword")
+}
+
+fn is_pgsqlite_pg_user_view(sql: &str) -> bool {
+    let normalized = sql
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    normalized.contains("'postgres' as usename") && normalized.contains("as passwd")
 }
 
 const V38_PG_ATTRIBUTE_VIEW_SQL: &str = r#"DROP VIEW IF EXISTS pg_attribute;
@@ -4892,23 +4936,23 @@ SELECT
     0 as attndims,
     -1 as attcacheoff,
     __pgsqlite_atttypmod(p.pg_type) as atttypmod,
-    CASE WHEN __pgsqlite_attbyval(p.pg_type) THEN 't' ELSE 'f' END as attbyval,
+    __pgsqlite_attbyval(p.pg_type) as attbyval,
     __pgsqlite_attstorage(p.pg_type) as attstorage,
     __pgsqlite_attalign(p.pg_type) as attalign,
-    CASE WHEN p."notnull" = 1 OR p.pk > 0 THEN 't' ELSE 'f' END as attnotnull,
+    CASE WHEN p."notnull" = 1 OR p.pk > 0 THEN 1 ELSE 0 END as attnotnull,
     CASE
         WHEN EXISTS (
             SELECT 1 FROM pg_attrdef def
             WHERE def.adrelid = CAST(__pgsqlite_table_oid(p.relation_name) AS TEXT)
             AND def.adnum = CAST(p.cid + 1 AS TEXT)
-        ) THEN 't'
-        ELSE 'f'
+        ) THEN 1
+        ELSE 0
     END as atthasdef,
-    'f' as atthasmissing,
+    0 as atthasmissing,
     CASE WHEN p.type LIKE '%INT%' AND p.pk = 1 THEN 'd' ELSE '' END as attidentity,
     '' as attgenerated,
-    'f' as attisdropped,
-    't' as attislocal,
+    0 as attisdropped,
+    1 as attislocal,
     0 as attinhcount,
     0 as attcollation,
     NULL as attacl,
@@ -4930,7 +4974,7 @@ SELECT
     'public' as schemaname,
     m.name as tablename,
     p.name as attname,
-    'f' as inherited,
+    0 as inherited,
     CASE
         WHEN upper(p.type) IN ('INTEGER', 'INT', 'BIGINT') THEN
             CASE
@@ -5040,10 +5084,180 @@ WHERE m.type = 'table'
   AND m.name NOT LIKE 'sqlite_%'
   AND substr(m.name, 1, 11) <> '__pgsqlite_';"#;
 
+const V38_PG_PROC_VIEW_SQL: &str = r#"DROP VIEW IF EXISTS pg_proc;
+CREATE VIEW pg_proc AS
+            SELECT
+                __pgsqlite_function_oid(func_name) as oid,       -- Stable OID matching comment storage
+                func_name as proname,                           -- Function name
+                11 as pronamespace,                             -- pg_catalog namespace
+                10 as proowner,                                 -- postgres user OID
+                12 as prolang,                                  -- SQL language OID
+                1 as procost,                                   -- Cost estimate
+                0 as prorows,                                   -- Estimated result rows
+                0 as provariadic,                               -- Variadic argument OID
+                0 as prosupport,                                -- Support function OID
+                CAST(func_kind AS TEXT) as prokind,             -- Function kind ('f', 'a', 'p')
+                0 as prosecdef,                 -- Security definer
+                0 as proleakproof,              -- Leak proof
+                CASE WHEN func_strict = 't' THEN 1 ELSE 0 END as proisstrict,       -- Strict (returns null on null input)
+                CASE WHEN func_retset = 't' THEN 1 ELSE 0 END as proretset,         -- Returns set
+                CAST(func_volatile AS TEXT) as provolatile,     -- Volatility ('i', 's', 'v')
+                CAST('s' AS TEXT) as proparallel,               -- Parallel safety
+                0 as pronargs,                                  -- Number of arguments (simplified)
+                0 as pronargdefaults,                           -- Number of default arguments
+                func_rettype as prorettype,                     -- Return type OID
+                '' as proargtypes,                              -- Argument types (simplified)
+                NULL as proallargtypes,                         -- All argument types
+                NULL as proargmodes,                            -- Argument modes
+                NULL as proargnames,                            -- Argument names
+                NULL as proargdefaults,                         -- Default expressions
+                NULL as protrftypes,                            -- Transform types
+                '' as prosrc,                                   -- Source code
+                NULL as probin,                                 -- Binary location
+                NULL as prosqlbody,                             -- SQL body
+                NULL as proconfig,                              -- Configuration
+                NULL as proacl                                  -- Access privileges
+            FROM (
+                -- String functions
+                SELECT 'length' as func_name, 'f' as func_kind, 't' as func_strict, 'f' as func_retset, 'i' as func_volatile, 23 as func_rettype
+                UNION ALL SELECT 'lower', 'f', 't', 'f', 'i', 25
+                UNION ALL SELECT 'upper', 'f', 't', 'f', 'i', 25
+                UNION ALL SELECT 'substr', 'f', 't', 'f', 'i', 25
+                UNION ALL SELECT 'replace', 'f', 't', 'f', 'i', 25
+                UNION ALL SELECT 'trim', 'f', 't', 'f', 'i', 25
+                UNION ALL SELECT 'ltrim', 'f', 't', 'f', 'i', 25
+                UNION ALL SELECT 'rtrim', 'f', 't', 'f', 'i', 25
+
+                -- Math functions
+                UNION ALL SELECT 'abs', 'f', 't', 'f', 'i', 23
+                UNION ALL SELECT 'round', 'f', 't', 'f', 'i', 1700
+                UNION ALL SELECT 'ceil', 'f', 't', 'f', 'i', 1700
+                UNION ALL SELECT 'floor', 'f', 't', 'f', 'i', 1700
+                UNION ALL SELECT 'sqrt', 'f', 't', 'f', 'i', 701
+                UNION ALL SELECT 'power', 'f', 't', 'f', 'i', 701
+
+                -- Aggregate functions
+                UNION ALL SELECT 'count', 'a', 'f', 't', 'v', 20  -- bigint
+                UNION ALL SELECT 'sum', 'a', 'f', 't', 'v', 1700  -- numeric
+                UNION ALL SELECT 'avg', 'a', 'f', 't', 'v', 1700  -- numeric
+                UNION ALL SELECT 'max', 'a', 'f', 't', 'v', 2283  -- any
+                UNION ALL SELECT 'min', 'a', 'f', 't', 'v', 2283  -- any
+
+                -- Date/time functions
+                UNION ALL SELECT 'now', 'f', 'f', 'f', 'v', 1184  -- timestamptz
+                UNION ALL SELECT 'date', 'f', 't', 'f', 'i', 1082  -- date
+                UNION ALL SELECT 'extract', 'f', 't', 'f', 'i', 701  -- float8
+
+                -- JSON functions
+                UNION ALL SELECT 'json_agg', 'a', 'f', 't', 'v', 114     -- json
+                UNION ALL SELECT 'jsonb_agg', 'a', 'f', 't', 'v', 3802   -- jsonb
+                UNION ALL SELECT 'json_object_agg', 'a', 'f', 't', 'v', 114  -- json
+                UNION ALL SELECT 'json_extract', 'f', 't', 'f', 'i', 25   -- text
+                UNION ALL SELECT 'jsonb_set', 'f', 't', 'f', 'i', 3802    -- jsonb
+
+                -- Array functions
+                UNION ALL SELECT 'array_agg', 'a', 'f', 't', 'v', 2277    -- anyarray
+                UNION ALL SELECT 'unnest', 'f', 'f', 't', 'i', 2283       -- setof any
+                UNION ALL SELECT 'array_length', 'f', 't', 'f', 'i', 23   -- int4
+
+                -- UUID functions
+                UNION ALL SELECT 'uuid_generate_v4', 'f', 'f', 'f', 'v', 2950  -- uuid
+
+                -- System functions
+                UNION ALL SELECT 'version', 'f', 'f', 'f', 's', 25         -- text
+                UNION ALL SELECT 'current_database', 'f', 'f', 'f', 's', 19  -- name
+                UNION ALL SELECT 'current_user', 'f', 'f', 'f', 's', 19      -- name
+                UNION ALL SELECT 'session_user', 'f', 'f', 'f', 's', 19      -- name
+                UNION ALL SELECT 'current_schema', 'f', 'f', 'f', 's', 19    -- name
+
+                -- PostgreSQL system functions
+                UNION ALL SELECT 'pg_has_role', 'f', 'f', 'f', 's', 16       -- boolean
+                UNION ALL SELECT 'has_table_privilege', 'f', 'f', 'f', 's', 16  -- boolean
+
+                -- Full-text search
+                UNION ALL SELECT 'to_tsvector', 'f', 't', 'f', 'i', 3614     -- tsvector
+                UNION ALL SELECT 'to_tsquery', 'f', 't', 'f', 'i', 3615      -- tsquery
+                UNION ALL SELECT 'plainto_tsquery', 'f', 't', 'f', 'i', 3615 -- tsquery
+            );
+"#;
+
+const V38_PG_ROLES_VIEW_SQL: &str = r#"DROP VIEW IF EXISTS pg_roles;
+CREATE VIEW pg_roles AS
+            SELECT
+                10 as oid,
+                'postgres' as rolname,
+                1 as rolsuper,
+                1 as rolinherit,
+                1 as rolcreaterole,
+                1 as rolcreatedb,
+                1 as rolcanlogin,
+                1 as rolreplication,
+                -1 as rolconnlimit,
+                '********' as rolpassword,
+                NULL as rolvaliduntil,
+                1 as rolbypassrls,
+                NULL as rolconfig
+            UNION ALL
+            SELECT
+                0 as oid,
+                'public' as rolname,
+                0 as rolsuper,
+                1 as rolinherit,
+                0 as rolcreaterole,
+                0 as rolcreatedb,
+                0 as rolcanlogin,
+                0 as rolreplication,
+                -1 as rolconnlimit,
+                NULL as rolpassword,
+                NULL as rolvaliduntil,
+                0 as rolbypassrls,
+                NULL as rolconfig
+            UNION ALL
+            SELECT
+                100 as oid,
+                'pgsqlite_user' as rolname,
+                1 as rolsuper,
+                1 as rolinherit,
+                1 as rolcreaterole,
+                1 as rolcreatedb,
+                1 as rolcanlogin,
+                0 as rolreplication,
+                -1 as rolconnlimit,
+                '********' as rolpassword,
+                NULL as rolvaliduntil,
+                1 as rolbypassrls,
+                NULL as rolconfig;
+"#;
+
+const V38_PG_USER_VIEW_SQL: &str = r#"DROP VIEW IF EXISTS pg_user;
+CREATE VIEW pg_user AS
+            SELECT
+                'postgres' as usename,
+                10 as usesysid,
+                1 as usecreatedb,
+                1 as usesuper,
+                1 as userepl,
+                1 as usebypassrls,
+                '********' as passwd,
+                NULL as valuntil,
+                NULL as useconfig
+            UNION ALL
+            SELECT
+                'pgsqlite_user' as usename,
+                100 as usesysid,
+                1 as usecreatedb,
+                1 as usesuper,
+                0 as userepl,
+                1 as usebypassrls,
+                '********' as passwd,
+                NULL as valuntil,
+                NULL as useconfig;
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::{MIGRATIONS};
-    use rusqlite::{Connection, OptionalExtension};
+    use rusqlite::Connection;
 
     #[test]
     fn migration_v37_refuses_to_overwrite_user_objects() {
@@ -5069,10 +5283,20 @@ mod tests {
         let err = migrate_v38_pg_stats_view(&conn).unwrap_err();
         assert!(err.to_string().contains("rename or drop"), "{err}");
 
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch("CREATE VIEW pg_attribute AS SELECT 1 AS x").unwrap();
-        let err = migrate_v38_pg_stats_view(&conn).unwrap_err();
-        assert!(err.to_string().contains("rename or drop"), "{err}");
+        for (relation, create) in [
+            ("pg_attribute", "CREATE VIEW pg_attribute AS SELECT 1 AS x"),
+            ("pg_proc", "CREATE VIEW pg_proc AS SELECT 1 AS x"),
+            ("pg_roles", "CREATE VIEW pg_roles AS SELECT 1 AS x"),
+            ("pg_user", "CREATE VIEW pg_user AS SELECT 1 AS x"),
+        ] {
+            let conn = Connection::open_in_memory().unwrap();
+            conn.execute_batch(create).unwrap();
+            let err = migrate_v38_pg_stats_view(&conn).unwrap_err();
+            assert!(
+                err.to_string().contains("rename or drop"),
+                "{relation}: {err}"
+            );
+        }
     }
 
     #[test]

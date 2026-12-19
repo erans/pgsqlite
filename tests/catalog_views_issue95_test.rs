@@ -70,6 +70,19 @@ async fn migrated_catalog_views_support_queries_aggregates_and_joins() {
         .await
         .unwrap();
     assert!(attrs_not_true.is_empty());
+    let case_rows = client
+        .query(
+            "SELECT attname, CASE WHEN attnotnull THEN 1 ELSE 0 END AS nn \
+             FROM pg_attribute \
+             WHERE attrelid = (SELECT oid FROM pg_class WHERE relname = 'docs') \
+             ORDER BY attname",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(case_rows.len(), 2);
+    let case_values: Vec<String> = case_rows.iter().map(|row| row.get::<_, String>(1)).collect();
+    assert_eq!(case_values, vec!["1", "1"]);
 
     // pg_proc
     let procs = client
@@ -140,6 +153,14 @@ async fn migrated_catalog_views_support_queries_aggregates_and_joins() {
         .await
         .unwrap();
     assert_eq!(role_star[0].len(), 13);
+    let role_bool = client
+        .query(
+            "SELECT rolcanlogin FROM pg_roles WHERE rolname = 'postgres'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(role_bool[0].get::<_, bool>(0));
 
     let users = client
         .query("SELECT usename FROM pg_user ORDER BY usename", &[])

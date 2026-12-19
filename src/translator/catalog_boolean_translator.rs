@@ -1,10 +1,10 @@
 use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{
-    BinaryOperator, Expr, JoinConstraint, JoinOperator, ObjectName, ObjectNamePart, Query,
-    SelectItem, SetExpr, Statement, TableFactor, TableWithJoins, UnaryOperator, Value,
-    ValueWithSpan, Visit, VisitMut, Visitor, VisitorMut,
+    BinaryOperator, Expr, ObjectName, ObjectNamePart, Query, Select, SetExpr, TableFactor,
+    TableWithJoins, Value, ValueWithSpan, Visit, VisitMut, Visitor, VisitorMut,
 };
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
@@ -31,41 +31,15 @@ impl CatalogBooleanTranslator {
         if statements.len() != 1 {
             return None;
         }
-        let Statement::Query(query_ast) = &mut statements[0] else {
-            return None;
+        let mut rewriter = CatalogBooleanPredicateRewriter {
+            scopes: Vec::new(),
+            changed: false,
         };
-        let mut relations = TargetRelationCollector { found: false };
-        let _ = Visit::visit(&*query_ast, &mut relations);
-        if !relations.found {
+        let _ = VisitMut::visit(&mut statements[0], &mut rewriter);
+        if !rewriter.changed {
             return None;
         }
-
-        let before = query_ast.to_string();
-        rewrite_query(query_ast);
-        let mut expressions = BoolExpressionRewriter;
-        let _ = query_ast.visit(&mut expressions);
-        let after = query_ast.to_string();
-        (after != before).then_some(after)
-    }
-}
-
-struct TargetRelationCollector {
-    found: bool,
-}
-
-impl Visitor for TargetRelationCollector {
-    type Break = ();
-
-    fn pre_visit_relation(&mut self, relation: &ObjectName) -> ControlFlow<Self::Break> {
-        let base = relation
-            .0
-            .last()
-            .and_then(ObjectNamePart::as_ident)
-            .map(|ident| ident.value.to_ascii_lowercase());
-        if base.as_deref().is_some_and(|name| TARGET_RELATIONS.contains(&name)) {
-            self.found = true;
-        }
-        ControlFlow::Continue(())
+        Some(statements[0].to_string())
     }
 }
 
@@ -97,174 +71,255 @@ fn is_target_boolean_column(name: &str) -> bool {
     )
 }
 
-fn boolean_column_name(expr: &Expr) -> Option<String> {
+fn relation_base_name(name: &ObjectName) -> Option<String> {
+    name.0
+        .last()
+        .and_then(ObjectNamePart::as_ident)
+        .map(|ident| ident.value.to_ascii_lowercase())
+}
+
+struct TargetRelationCollector {
+    found: bool,
+}
+
+impl Visitor for TargetRelationCollector {
+    type Break = ();
+
+    fn pre_visit_relation(&mut self, relation: &ObjectName) -> ControlFlow<Self::Break> {
+        if relation_base_name(relation)
+            .as_deref()
+            .is_some_and(|name| TARGET_RELATIONS.contains(&name))
+        {
+            self.found = true;
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+fn query_references_target(query: &Query) -> bool {
+    let mut collector = TargetRelationCollector { found: false };
+    let _ = Visit::visit(query, &mut collector);
+    collector.found
+}
+
+#[derive(Default)]
+struct Scope {
+    has_relations: bool,
+    has_target: bool,
+    target_aliases: HashSet<String>,
+    non_target_aliases: HashSet<String>,
+}
+
+fn collect_table_factor(
+    factor: &TableFactor,
+    ctes: &HashMap<String, bool>,
+    scope: &mut Scope,
+) {
+    match factor {
+        TableFactor::Table { name, alias, .. } => {
+            scope.has_relations = true;
+            let base = relation_base_name(name).unwrap_or_default();
+            let is_target = ctes
+                .get(&base)
+                .copied()
+                .unwrap_or_else(|| TARGET_RELATIONS.contains(&base.as_str()));
+            if is_target {
+                scope.has_target = true;
+                if !base.is_empty() {
+                    scope.target_aliases.insert(base);
+                }
+                if let Some(alias) = alias {
+                    scope
+                        .target_aliases
+                        .insert(alias.name.value.to_ascii_lowercase());
+                }
+            } else if let Some(alias) = alias {
+                scope
+                    .non_target_aliases
+                    .insert(alias.name.value.to_ascii_lowercase());
+            } else if !base.is_empty() {
+                scope.non_target_aliases.insert(base);
+            }
+        }
+        TableFactor::Derived {
+            subquery, alias, ..
+        } => {
+            scope.has_relations = true;
+            if query_references_target(subquery) {
+                scope.has_target = true;
+                if let Some(alias) = alias {
+                    scope
+                        .target_aliases
+                        .insert(alias.name.value.to_ascii_lowercase());
+                }
+            } else if let Some(alias) = alias {
+                scope
+                    .non_target_aliases
+                    .insert(alias.name.value.to_ascii_lowercase());
+            }
+        }
+        TableFactor::NestedJoin {
+            table_with_joins, ..
+        } => collect_table_with_joins(table_with_joins, ctes, scope),
+        _ => {
+            scope.has_relations = true;
+        }
+    }
+}
+
+fn collect_table_with_joins(
+    table: &TableWithJoins,
+    ctes: &HashMap<String, bool>,
+    scope: &mut Scope,
+) {
+    collect_table_factor(&table.relation, ctes, scope);
+    for join in &table.joins {
+        collect_table_factor(&join.relation, ctes, scope);
+    }
+}
+
+fn collect_select_scope(select: &Select, ctes: &HashMap<String, bool>, scope: &mut Scope) {
+    for table in &select.from {
+        collect_table_with_joins(table, ctes, scope);
+    }
+}
+
+fn collect_set_expr_scope(expr: &SetExpr, ctes: &HashMap<String, bool>, scope: &mut Scope) {
     match expr {
-        Expr::Identifier(ident) => Some(ident.value.to_ascii_lowercase()),
-        Expr::CompoundIdentifier(idents) => idents.last().map(|ident| ident.value.to_ascii_lowercase()),
+        SetExpr::Select(select) => collect_select_scope(select, ctes, scope),
+        SetExpr::Query(query) => {
+            if query_references_target(query) {
+                scope.has_target = true;
+            }
+        }
+        SetExpr::SetOperation { left, right, .. } => {
+            collect_set_expr_scope(left, ctes, scope);
+            collect_set_expr_scope(right, ctes, scope);
+        }
+        _ => {}
+    }
+}
+
+fn expression_boolean_column(expr: &Expr) -> Option<(Option<String>, String)> {
+    match expr {
+        Expr::Identifier(ident) => Some((None, ident.value.to_ascii_lowercase())),
+        Expr::CompoundIdentifier(idents) => {
+            let column = idents.last()?.value.to_ascii_lowercase();
+            let qualifier = if idents.len() >= 2 {
+                Some(idents[idents.len() - 2].value.to_ascii_lowercase())
+            } else {
+                None
+            };
+            Some((qualifier, column))
+        }
         _ => None,
     }
 }
 
-fn is_boolean_column(expr: &Expr) -> bool {
-    boolean_column_name(expr).is_some_and(|name| is_target_boolean_column(&name))
+fn resolves_to_target_boolean_column(expr: &Expr, scopes: &[Scope]) -> bool {
+    let Some((qualifier, column)) = expression_boolean_column(expr) else {
+        return false;
+    };
+    if !is_target_boolean_column(&column) {
+        return false;
+    }
+    if let Some(qualifier) = qualifier {
+        for scope in scopes.iter().rev() {
+            if scope.target_aliases.contains(&qualifier) {
+                return true;
+            }
+            if scope.non_target_aliases.contains(&qualifier) {
+                return false;
+            }
+        }
+        return false;
+    }
+    for scope in scopes.iter().rev() {
+        if scope.has_relations {
+            return scope.has_target;
+        }
+    }
+    false
 }
 
-fn text_literal(text: &str) -> Expr {
-    Expr::Value(ValueWithSpan {
-        value: Value::SingleQuotedString(text.to_string()),
-        span: Span::empty(),
-    })
-}
-
-fn boolean_literal_text(expr: &Expr) -> Option<&'static str> {
+fn literal_boolean_int(expr: &Expr) -> Option<&'static str> {
     let Expr::Value(ValueWithSpan { value, .. }) = expr else {
         return None;
     };
     match value {
-        Value::Boolean(true) => Some("t"),
-        Value::Boolean(false) => Some("f"),
-        Value::SingleQuotedString(text) if text.eq_ignore_ascii_case("true") || text.eq_ignore_ascii_case("t") => Some("t"),
-        Value::SingleQuotedString(text) if text.eq_ignore_ascii_case("false") || text.eq_ignore_ascii_case("f") => Some("f"),
-        _ => None,
-    }
-}
-
-fn normalize_boolean_operands(left: &mut Expr, right: &mut Expr) {
-    if is_boolean_column(left)
-        && let Some(text) = boolean_literal_text(right)
-    {
-        *right = text_literal(text);
-    } else if is_boolean_column(right)
-        && let Some(text) = boolean_literal_text(left)
-    {
-        *left = text_literal(text);
-    }
-}
-
-fn rewrite_query(query: &mut Query) {
-    if let Some(with) = &mut query.with {
-        for cte in &mut with.cte_tables {
-            rewrite_query(&mut cte.query);
-        }
-    }
-    rewrite_set_expr(&mut query.body);
-}
-
-fn rewrite_set_expr(expr: &mut SetExpr) {
-    match expr {
-        SetExpr::Select(select) => {
-            for item in &mut select.projection {
-                if let SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } = item {
-                    rewrite_projection_expr(expr);
-                }
-            }
-            for table in &mut select.from {
-                rewrite_table_with_joins(table);
-            }
-            if let Some(selection) = &mut select.selection {
-                rewrite_predicate(selection);
-            }
-            if let Some(prewhere) = &mut select.prewhere {
-                rewrite_predicate(prewhere);
-            }
-            if let Some(having) = &mut select.having {
-                rewrite_predicate(having);
-            }
-            if let Some(qualify) = &mut select.qualify {
-                rewrite_predicate(qualify);
-            }
-            if let Some(connect_by) = &mut select.connect_by {
-                rewrite_predicate(&mut connect_by.condition);
-                for relationship in &mut connect_by.relationships {
-                    rewrite_predicate(relationship);
-                }
-            }
-        }
-        SetExpr::Query(query) => rewrite_query(query),
-        SetExpr::SetOperation { left, right, .. } => {
-            rewrite_set_expr(left);
-            rewrite_set_expr(right);
-        }
-        _ => {}
-    }
-}
-
-fn rewrite_projection_expr(expr: &mut Expr) {
-    if let Expr::Subquery(query) = expr {
-        rewrite_query(query);
-    }
-}
-
-fn rewrite_table_with_joins(table: &mut TableWithJoins) {
-    rewrite_table_factor(&mut table.relation);
-    for join in &mut table.joins {
-        rewrite_table_factor(&mut join.relation);
-        if let Some(constraint) = join_constraint_mut(&mut join.join_operator)
-            && let JoinConstraint::On(expr) = constraint
+        Value::Boolean(true) => Some("1"),
+        Value::Boolean(false) => Some("0"),
+        Value::SingleQuotedString(text)
+            if text.eq_ignore_ascii_case("true") || text.eq_ignore_ascii_case("t") =>
         {
-            rewrite_predicate(expr);
+            Some("1")
         }
-    }
-}
-
-fn rewrite_table_factor(table: &mut TableFactor) {
-    match table {
-        TableFactor::Derived { subquery, .. } => rewrite_query(subquery),
-        TableFactor::NestedJoin { table_with_joins, .. } => rewrite_table_with_joins(table_with_joins),
-        _ => {}
-    }
-}
-
-fn join_constraint_mut(operator: &mut JoinOperator) -> Option<&mut JoinConstraint> {
-    match operator {
-        JoinOperator::Join(constraint)
-        | JoinOperator::Inner(constraint)
-        | JoinOperator::Left(constraint)
-        | JoinOperator::LeftOuter(constraint)
-        | JoinOperator::Right(constraint)
-        | JoinOperator::RightOuter(constraint)
-        | JoinOperator::FullOuter(constraint)
-        | JoinOperator::Semi(constraint)
-        | JoinOperator::LeftSemi(constraint)
-        | JoinOperator::RightSemi(constraint)
-        | JoinOperator::Anti(constraint)
-        | JoinOperator::LeftAnti(constraint)
-        | JoinOperator::RightAnti(constraint) => Some(constraint),
+        Value::SingleQuotedString(text)
+            if text.eq_ignore_ascii_case("false") || text.eq_ignore_ascii_case("f") =>
+        {
+            Some("0")
+        }
         _ => None,
     }
 }
 
-fn rewrite_predicate(expr: &mut Expr) {
-    match expr {
-        Expr::Nested(inner) => rewrite_predicate(inner),
-        Expr::UnaryOp {
-            op: UnaryOperator::Not,
-            expr: inner,
-        } => rewrite_predicate(inner),
-        Expr::BinaryOp {
-            left,
-            op: BinaryOperator::And | BinaryOperator::Or,
-            right,
-        } => {
-            rewrite_predicate(left);
-            rewrite_predicate(right);
-        }
-        _ if is_boolean_column(expr) => {
-            let column = expr.clone();
-            *expr = Expr::BinaryOp {
-                left: Box::new(column),
-                op: BinaryOperator::Eq,
-                right: Box::new(text_literal("t")),
-            };
-        }
-        _ => {}
-    }
+fn integer_expr(value: &str) -> Expr {
+    Expr::Value(ValueWithSpan {
+        value: Value::Number(value.to_string(), false),
+        span: Span::empty(),
+    })
 }
 
-struct BoolExpressionRewriter;
+struct CatalogBooleanPredicateRewriter {
+    scopes: Vec<Scope>,
+    changed: bool,
+}
 
-impl VisitorMut for BoolExpressionRewriter {
+impl CatalogBooleanPredicateRewriter {
+    fn rewrite_other_operand(&mut self, column: &Expr, other: &mut Expr) {
+        if !resolves_to_target_boolean_column(column, &self.scopes) {
+            return;
+        }
+        let Some(value) = literal_boolean_int(other) else {
+            return;
+        };
+        if let Expr::Value(ValueWithSpan {
+            value: Value::Number(existing, _),
+            ..
+        }) = other
+            && existing == value
+        {
+            return;
+        }
+        *other = integer_expr(value);
+        self.changed = true;
+    }
+
+}
+
+impl VisitorMut for CatalogBooleanPredicateRewriter {
     type Break = ();
+
+    fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
+        let mut ctes = HashMap::new();
+        if let Some(with) = &query.with {
+            for cte in &with.cte_tables {
+                ctes.insert(
+                    cte.alias.name.value.to_ascii_lowercase(),
+                    query_references_target(&cte.query),
+                );
+            }
+        }
+        let mut scope = Scope::default();
+        collect_set_expr_scope(&query.body, &ctes, &mut scope);
+        self.scopes.push(scope);
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _query: &mut Query) -> ControlFlow<Self::Break> {
+        self.scopes.pop();
+        ControlFlow::Continue(())
+    }
 
     fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<Self::Break> {
         match expr {
@@ -279,46 +334,76 @@ impl VisitorMut for BoolExpressionRewriter {
                     | BinaryOperator::GtEq,
                 right,
             } => {
-                normalize_boolean_operands(left, right);
+                self.rewrite_other_operand(left, right);
+                self.rewrite_other_operand(right, left);
             }
-            Expr::InList { expr: target, list, .. } if is_boolean_column(target) => {
-                for item in list {
-                    if let Some(text) = boolean_literal_text(item) {
-                        *item = text_literal(text);
+            Expr::InList {
+                expr: target, list, ..
+            } => {
+                if resolves_to_target_boolean_column(target, &self.scopes) {
+                    for item in list {
+                        if let Some(value) = literal_boolean_int(item)
+                            && !matches!(
+                                item,
+                                Expr::Value(ValueWithSpan {
+                                    value: Value::Number(existing, _),
+                                    ..
+                                }) if existing == value
+                            )
+                        {
+                            *item = integer_expr(value);
+                            self.changed = true;
+                        }
                     }
                 }
             }
-            Expr::IsTrue(inner) if is_boolean_column(inner) => {
-                let column = inner.as_ref().clone();
-                *expr = Expr::BinaryOp {
-                    left: Box::new(column),
-                    op: BinaryOperator::Eq,
-                    right: Box::new(text_literal("t")),
-                };
+            Expr::IsTrue(inner) => {
+                let column = resolves_to_target_boolean_column(inner, &self.scopes)
+                    .then(|| inner.as_ref().clone());
+                if let Some(column) = column {
+                    *expr = Expr::BinaryOp {
+                        left: Box::new(column),
+                        op: BinaryOperator::Eq,
+                        right: Box::new(integer_expr("1")),
+                    };
+                    self.changed = true;
+                }
             }
-            Expr::IsNotTrue(inner) if is_boolean_column(inner) => {
-                let column = inner.as_ref().clone();
-                *expr = Expr::BinaryOp {
-                    left: Box::new(column),
-                    op: BinaryOperator::NotEq,
-                    right: Box::new(text_literal("t")),
-                };
+            Expr::IsNotTrue(inner) => {
+                let column = resolves_to_target_boolean_column(inner, &self.scopes)
+                    .then(|| inner.as_ref().clone());
+                if let Some(column) = column {
+                    *expr = Expr::BinaryOp {
+                        left: Box::new(column),
+                        op: BinaryOperator::NotEq,
+                        right: Box::new(integer_expr("1")),
+                    };
+                    self.changed = true;
+                }
             }
-            Expr::IsFalse(inner) if is_boolean_column(inner) => {
-                let column = inner.as_ref().clone();
-                *expr = Expr::BinaryOp {
-                    left: Box::new(column),
-                    op: BinaryOperator::Eq,
-                    right: Box::new(text_literal("f")),
-                };
+            Expr::IsFalse(inner) => {
+                let column = resolves_to_target_boolean_column(inner, &self.scopes)
+                    .then(|| inner.as_ref().clone());
+                if let Some(column) = column {
+                    *expr = Expr::BinaryOp {
+                        left: Box::new(column),
+                        op: BinaryOperator::Eq,
+                        right: Box::new(integer_expr("0")),
+                    };
+                    self.changed = true;
+                }
             }
-            Expr::IsNotFalse(inner) if is_boolean_column(inner) => {
-                let column = inner.as_ref().clone();
-                *expr = Expr::BinaryOp {
-                    left: Box::new(column),
-                    op: BinaryOperator::NotEq,
-                    right: Box::new(text_literal("f")),
-                };
+            Expr::IsNotFalse(inner) => {
+                let column = resolves_to_target_boolean_column(inner, &self.scopes)
+                    .then(|| inner.as_ref().clone());
+                if let Some(column) = column {
+                    *expr = Expr::BinaryOp {
+                        left: Box::new(column),
+                        op: BinaryOperator::NotEq,
+                        right: Box::new(integer_expr("0")),
+                    };
+                    self.changed = true;
+                }
             }
             _ => {}
         }
@@ -337,6 +422,38 @@ pub fn normalize_catalog_boolean_predicates(query: &str) -> Cow<'_, str> {
     }
 }
 
+pub fn convert_catalog_boolean_response(
+    query: &str,
+    response: &mut crate::session::db_handler::DbResponse,
+) {
+    let lower = query.to_ascii_lowercase();
+    if !TARGET_RELATIONS.iter().any(|name| lower.contains(name)) {
+        return;
+    }
+    let indices: Vec<usize> = response
+        .columns
+        .iter()
+        .enumerate()
+        .filter_map(|(index, column)| {
+            is_target_boolean_column(&column.to_ascii_lowercase()).then_some(index)
+        })
+        .collect();
+    if indices.is_empty() {
+        return;
+    }
+    for row in &mut response.rows {
+        for &index in &indices {
+            if let Some(Some(value)) = row.get_mut(index) {
+                if value.as_slice() == b"0" {
+                    *value = b"f".to_vec();
+                } else if value.as_slice() == b"1" {
+                    *value = b"t".to_vec();
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::CatalogBooleanTranslator;
@@ -346,48 +463,68 @@ mod tests {
     }
 
     #[test]
-    fn rewrites_boolean_literals_and_bare_predicates() {
+    fn normalizes_boolean_literals_for_target_columns() {
         assert_eq!(
             translate("SELECT attname FROM pg_attribute WHERE attnotnull = true"),
-            "SELECT attname FROM pg_attribute WHERE attnotnull = 't'"
+            "SELECT attname FROM pg_attribute WHERE attnotnull = 1"
         );
         assert_eq!(
-            translate("SELECT attname FROM pg_attribute WHERE attnotnull = false"),
-            "SELECT attname FROM pg_attribute WHERE attnotnull = 'f'"
+            translate("SELECT attname FROM pg_attribute WHERE attnotnull = 't'"),
+            "SELECT attname FROM pg_attribute WHERE attnotnull = 1"
         );
         assert_eq!(
-            translate("SELECT attname FROM pg_attribute WHERE NOT attnotnull"),
-            "SELECT attname FROM pg_attribute WHERE NOT attnotnull = 't'"
-        );
-        assert_eq!(
-            translate("SELECT attname FROM pg_attribute WHERE attisdropped = 'f' AND attislocal"),
-            "SELECT attname FROM pg_attribute WHERE attisdropped = 'f' AND attislocal = 't'"
+            translate("SELECT attname FROM pg_attribute WHERE attisdropped = 'f'"),
+            "SELECT attname FROM pg_attribute WHERE attisdropped = 0"
         );
         assert_eq!(
             translate("SELECT attname FROM pg_attribute WHERE attnotnull IS TRUE"),
-            "SELECT attname FROM pg_attribute WHERE attnotnull = 't'"
+            "SELECT attname FROM pg_attribute WHERE attnotnull = 1"
+        );
+        assert_eq!(
+            translate("SELECT attname FROM pg_attribute WHERE attnotnull IN ('t', false)"),
+            "SELECT attname FROM pg_attribute WHERE attnotnull IN (1, 0)"
         );
     }
 
     #[test]
-    fn leaves_projection_text_and_non_catalog_queries_unchanged() {
+    fn leaves_numeric_boolean_contexts_untouched() {
         assert_eq!(
-            translate("SELECT attnotnull FROM pg_attribute"),
-            "SELECT attnotnull FROM pg_attribute"
+            translate("SELECT attname FROM pg_attribute WHERE attnotnull"),
+            "SELECT attname FROM pg_attribute WHERE attnotnull"
         );
-        let query = "SELECT 'pg_attribute' AS label FROM users WHERE attnotnull = true";
+        assert_eq!(
+            translate("SELECT attname FROM pg_attribute WHERE NOT attnotnull"),
+            "SELECT attname FROM pg_attribute WHERE NOT attnotnull"
+        );
+        assert_eq!(
+            translate("SELECT CASE WHEN attnotnull THEN 1 ELSE 0 END FROM pg_attribute"),
+            "SELECT CASE WHEN attnotnull THEN 1 ELSE 0 END FROM pg_attribute"
+        );
+    }
+
+    #[test]
+    fn scopes_qualified_columns_to_target_aliases() {
+        let query = "SELECT s.inherited FROM pg_stats s JOIN events e ON e.inherited = true WHERE e.inherited = 't'";
         assert!(CatalogBooleanTranslator::translate(query).is_none());
+        assert_eq!(
+            translate(
+                "SELECT s.inherited FROM pg_stats s JOIN events e ON e.inherited = true WHERE s.inherited = 't'"
+            ),
+            "SELECT s.inherited FROM pg_stats AS s JOIN events AS e ON e.inherited = true WHERE s.inherited = 1"
+        );
     }
 
     #[test]
     fn rewrites_migrated_relation_boolean_columns() {
         assert_eq!(
             translate("SELECT rolname FROM pg_roles WHERE rolcanlogin = true"),
-            "SELECT rolname FROM pg_roles WHERE rolcanlogin = 't'"
+            "SELECT rolname FROM pg_roles WHERE rolcanlogin = 1"
         );
         assert_eq!(
             translate("SELECT attname FROM pg_stats WHERE inherited = false"),
-            "SELECT attname FROM pg_stats WHERE inherited = 'f'"
+            "SELECT attname FROM pg_stats WHERE inherited = 0"
         );
+        let literal_query = "SELECT 'pg_attribute' AS label FROM users WHERE attnotnull = true";
+        assert!(CatalogBooleanTranslator::translate(literal_query).is_none());
     }
 }

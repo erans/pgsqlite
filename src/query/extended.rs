@@ -3920,6 +3920,28 @@ impl ExtendedQueryHandler {
                 "attalign" | "attstorage" | "attcompression" | "attidentity" | "attgenerated" => PgType::Char.to_oid(),
                 _ => PgType::Text.to_oid(),
             }
+        } else if query.contains("pg_proc") {
+            match column_name {
+                "prosecdef" | "proleakproof" | "proisstrict" | "proretset" => PgType::Bool.to_oid(),
+                _ => PgType::Text.to_oid(),
+            }
+        } else if query.contains("pg_roles") {
+            match column_name {
+                "rolsuper" | "rolinherit" | "rolcreaterole" | "rolcreatedb" | "rolcanlogin" |
+                "rolreplication" | "rolbypassrls" => PgType::Bool.to_oid(),
+                _ => PgType::Text.to_oid(),
+            }
+        } else if query.contains("pg_user") {
+            match column_name {
+                "usecreatedb" | "usesuper" | "userepl" | "usebypassrls" => PgType::Bool.to_oid(),
+                _ => PgType::Text.to_oid(),
+            }
+        } else if query.contains("pg_stats") {
+            match column_name {
+                "inherited" => PgType::Bool.to_oid(),
+                "null_frac" | "n_distinct" | "correlation" => PgType::Float4.to_oid(),
+                _ => PgType::Text.to_oid(),
+            }
         } else if query.contains("pg_class") {
             match column_name {
                 "oid" | "relnamespace" | "reltype" | "reloftype" | "relowner" | "relam" | "relfilenode" | 

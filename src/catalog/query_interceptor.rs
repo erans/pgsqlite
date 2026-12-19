@@ -3762,11 +3762,13 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
                     .collect();
                 let rows = rows_result?;
                 let rows_affected = rows.len();
-                Ok(DbResponse {
+                let mut response = DbResponse {
                     columns,
                     rows,
                     rows_affected,
-                })
+                };
+                crate::translator::convert_catalog_boolean_response(&sql_owned, &mut response);
+                Ok(response)
             })
             .await
         } else {
