@@ -209,6 +209,7 @@ impl ExtendedQueryHandler {
                 if existing.query == query && existing.param_types == param_types {
                     // Already parsed, just send ParseComplete
                     info!("PARSE: Using cached statement '{}' with {} field_descriptions", name, existing.field_descriptions.len());
+                    session.portal_manager.clear_statement_described(&name);
                     drop(statements);
                     framed.send(BackendMessage::ParseComplete).await
                         .map_err(PgSqliteError::Io)?;
@@ -6452,11 +6453,8 @@ impl ExtendedQueryHandler {
             
             let field_types: Vec<i32> = fields.iter().map(|field| field.type_oid).collect();
             if send_row_desc {
-                let field_types: Vec<i32> = fields.iter().map(|field| field.type_oid).collect();
-            if send_row_desc {
-                    framed.send(BackendMessage::RowDescription(fields)).await
-                        .map_err(PgSqliteError::Io)?;
-                }
+                framed.send(BackendMessage::RowDescription(fields)).await
+                    .map_err(PgSqliteError::Io)?;
             }
             
             // Convert timestamps and send data rows
@@ -6585,11 +6583,8 @@ impl ExtendedQueryHandler {
             
             let field_types: Vec<i32> = fields.iter().map(|field| field.type_oid).collect();
             if send_row_desc {
-                let field_types: Vec<i32> = fields.iter().map(|field| field.type_oid).collect();
-            if send_row_desc {
-                    framed.send(BackendMessage::RowDescription(fields)).await
-                        .map_err(PgSqliteError::Io)?;
-                }
+                framed.send(BackendMessage::RowDescription(fields)).await
+                    .map_err(PgSqliteError::Io)?;
             }
             
             // Convert timestamps in captured rows (skip rowid column)
