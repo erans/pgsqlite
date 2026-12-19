@@ -1,5 +1,5 @@
 use super::{Migration, MigrationAction};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use lazy_static::lazy_static;
 use std::collections::BTreeMap;
 
@@ -5178,6 +5178,11 @@ CREATE VIEW pg_proc AS
                 UNION ALL SELECT 'to_tsvector', 'f', 't', 'f', 'i', 3614     -- tsvector
                 UNION ALL SELECT 'to_tsquery', 'f', 't', 'f', 'i', 3615      -- tsquery
                 UNION ALL SELECT 'plainto_tsquery', 'f', 't', 'f', 'i', 3615 -- tsquery
+
+                -- System introspection functions
+                UNION ALL SELECT 'pg_table_is_visible', 'f', 't', 'f', 's', 16  -- bool
+                UNION ALL SELECT 'format_type', 'f', 't', 'f', 'i', 25    -- text
+                UNION ALL SELECT 'pg_get_constraintdef', 'f', 't', 'f', 's', 25  -- text
             );
 "#;
 

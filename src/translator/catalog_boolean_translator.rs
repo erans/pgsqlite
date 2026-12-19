@@ -3,8 +3,9 @@ use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{
-    BinaryOperator, Expr, ObjectName, ObjectNamePart, Query, Select, SetExpr, TableFactor,
-    TableWithJoins, Value, ValueWithSpan, Visit, VisitMut, Visitor, VisitorMut,
+    BinaryOperator, Expr, ObjectName, ObjectNamePart, Query, Select, SelectItem, SetExpr,
+    Statement, TableFactor, TableWithJoins, Value, ValueWithSpan, Visit, VisitMut, Visitor,
+    VisitorMut,
 };
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
@@ -337,6 +338,10 @@ impl VisitorMut for CatalogBooleanPredicateRewriter {
                 self.rewrite_other_operand(left, right);
                 self.rewrite_other_operand(right, left);
             }
+            Expr::IsDistinctFrom(left, right) | Expr::IsNotDistinctFrom(left, right) => {
+                self.rewrite_other_operand(left, right);
+                self.rewrite_other_operand(right, left);
+            }
             Expr::InList {
                 expr: target, list, ..
             } => {
@@ -422,6 +427,47 @@ pub fn normalize_catalog_boolean_predicates(query: &str) -> Cow<'_, str> {
     }
 }
 
+fn projected_boolean_outputs(query: &str) -> Option<HashSet<String>> {
+    let statements = Parser::parse_sql(&PostgreSqlDialect {}, query).ok()?;
+    let Statement::Query(query_ast) = statements.first()? else {
+        return None;
+    };
+    let SetExpr::Select(select) = &*query_ast.body else {
+        return None;
+    };
+    let mut ctes = HashMap::new();
+    if let Some(with) = &query_ast.with {
+        for cte in &with.cte_tables {
+            ctes.insert(
+                cte.alias.name.value.to_ascii_lowercase(),
+                query_references_target(&cte.query),
+            );
+        }
+    }
+    let mut scope = Scope::default();
+    collect_select_scope(select, &ctes, &mut scope);
+    let scopes = std::slice::from_ref(&scope);
+    let mut outputs = HashSet::new();
+    for item in &select.projection {
+        match item {
+            SelectItem::UnnamedExpr(expr) => {
+                if resolves_to_target_boolean_column(expr, scopes)
+                    && let Some((_, column)) = expression_boolean_column(expr)
+                {
+                    outputs.insert(column);
+                }
+            }
+            SelectItem::ExprWithAlias { expr, alias } => {
+                if resolves_to_target_boolean_column(expr, scopes) {
+                    outputs.insert(alias.value.to_ascii_lowercase());
+                }
+            }
+            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _) => return None,
+        }
+    }
+    Some(outputs)
+}
+
 pub fn convert_catalog_boolean_response(
     query: &str,
     response: &mut crate::session::db_handler::DbResponse,
@@ -430,12 +476,18 @@ pub fn convert_catalog_boolean_response(
     if !TARGET_RELATIONS.iter().any(|name| lower.contains(name)) {
         return;
     }
+    let projected = projected_boolean_outputs(query);
     let indices: Vec<usize> = response
         .columns
         .iter()
         .enumerate()
         .filter_map(|(index, column)| {
-            is_target_boolean_column(&column.to_ascii_lowercase()).then_some(index)
+            let name = column.to_ascii_lowercase();
+            let is_boolean = match &projected {
+                Some(outputs) => outputs.contains(&name),
+                None => is_target_boolean_column(&name),
+            };
+            is_boolean.then_some(index)
         })
         .collect();
     if indices.is_empty() {
@@ -484,6 +536,14 @@ mod tests {
             translate("SELECT attname FROM pg_attribute WHERE attnotnull IN ('t', false)"),
             "SELECT attname FROM pg_attribute WHERE attnotnull IN (1, 0)"
         );
+        assert_eq!(
+            translate("SELECT attname FROM pg_attribute WHERE attnotnull IS DISTINCT FROM 't'"),
+            "SELECT attname FROM pg_attribute WHERE attnotnull IS DISTINCT FROM 1"
+        );
+        assert_eq!(
+            translate("SELECT attname FROM pg_attribute WHERE 'f' IS NOT DISTINCT FROM attnotnull"),
+            "SELECT attname FROM pg_attribute WHERE 0 IS NOT DISTINCT FROM attnotnull"
+        );
     }
 
     #[test]
@@ -512,6 +572,26 @@ mod tests {
             ),
             "SELECT s.inherited FROM pg_stats AS s JOIN events AS e ON e.inherited = true WHERE s.inherited = 1"
         );
+    }
+
+    #[test]
+    fn derives_boolean_response_columns_from_projection() {
+        use super::projected_boolean_outputs;
+        assert_eq!(
+            projected_boolean_outputs("SELECT 1 AS rolcanlogin FROM pg_roles"),
+            Some(std::collections::HashSet::new())
+        );
+        assert_eq!(
+            projected_boolean_outputs("SELECT rolcanlogin AS can_login FROM pg_roles"),
+            Some(std::collections::HashSet::from(["can_login".to_string()]))
+        );
+        assert_eq!(
+            projected_boolean_outputs(
+                "SELECT s.inherited AS target, e.inherited AS other FROM pg_stats s JOIN events e ON true"
+            ),
+            Some(std::collections::HashSet::from(["target".to_string()]))
+        );
+        assert!(projected_boolean_outputs("SELECT * FROM pg_roles").is_none());
     }
 
     #[test]
