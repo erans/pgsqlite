@@ -37,6 +37,7 @@ pub const INTERNAL_PG_CATALOG_RELATIONS: &[&str] = &[
     "pg_stat_database",
     "pg_stat_user_indexes",
     "pg_stat_user_tables",
+    "pg_stats",
     "pg_type",
     "pg_user",
     // Indexes on __pgsqlite_* tables. Not named __pgsqlite_*, so no prefix

@@ -426,18 +426,14 @@ async fn test_system_function_in_join_constraint_is_detected() {
 }
 
 #[tokio::test]
-async fn test_pg_table_is_visible_processed_join_does_not_fall_through_to_handler() {
+async fn test_pg_table_is_visible_processed_join_executes_in_sqlite() {
     let server = setup().await;
-    let result = server.client.query(
+    let rows = server.client.query(
         "SELECT a.attname FROM pg_attribute a JOIN pg_stats s ON 1 = 0 \
          WHERE pg_table_is_visible(a.attrelid)",
         &[],
-    ).await;
-    let err = result.expect_err("unbacked join must not fall through to per-table handler");
-    assert!(
-        err.to_string().contains("unsupported catalog JOIN"),
-        "expected explicit unsupported error, got: {err}"
-    );
+    ).await.expect("SQLite-backed catalog join should execute");
+    assert!(rows.is_empty());
 }
 
 #[tokio::test]

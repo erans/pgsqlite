@@ -34,10 +34,12 @@ mod escape_string_translator;
 mod ilike_translator;
 mod limit_translator;
 mod query_normalizer;
+mod catalog_boolean_translator;
 pub use escape_string_translator::EscapeStringTranslator;
 pub use ilike_translator::IlikeTranslator;
 pub use limit_translator::LimitTranslator;
 pub use query_normalizer::normalize_query;
+pub use catalog_boolean_translator::{convert_catalog_boolean_response, is_projected_catalog_boolean, normalize_catalog_boolean_predicates};
 
 pub use json_translator::JsonTranslator;
 pub use json_value_translator::JsonValueTranslator;

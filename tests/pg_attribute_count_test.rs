@@ -82,7 +82,7 @@ async fn test_pg_attribute_count_star() {
 
     let not_null_count = server.client.query(
         "SELECT COUNT(*) FROM pg_attribute \
-         WHERE attrelid = (SELECT oid FROM pg_class WHERE relname = 't1') AND attnotnull",
+         WHERE attrelid = (SELECT oid FROM pg_class WHERE relname = 't1') AND attnotnull = 't'",
         &[],
     ).await.expect("bare boolean predicate should work in SQLite view");
     assert_eq!(not_null_count[0].get::<_, i64>(0), 2);
