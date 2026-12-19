@@ -1136,6 +1136,8 @@ impl ExtendedQueryHandler {
                     }
                 }
             }
+        } else if ReturningTranslator::has_returning_clause(&cleaned_query) {
+            Self::parse_returning_field_descriptions(db, session, &cleaned_query).await
         } else {
             Vec::new()
         };
@@ -5834,7 +5836,15 @@ impl ExtendedQueryHandler {
                 let portal = portals.get(portal_name).unwrap();
                 portal.result_formats.clone()
             };
-            return Self::execute_dml_with_returning(framed, db, session, query, &result_formats).await;
+            return Self::execute_dml_with_returning(
+                framed,
+                db,
+                session,
+                portal_name,
+                query,
+                &result_formats,
+            )
+            .await;
         }
         
         // Validation is now done in handle_execute before parameter substitution
@@ -5843,14 +5853,11 @@ impl ExtendedQueryHandler {
         let cached_conn = Self::get_or_cache_connection(session, db).await;
         let response = db.execute_with_session_cached(query, &session.id, cached_conn.as_ref()).await?;
         
-        let tag = if query_starts_with_ignore_case(query, "INSERT") {
-            format!("INSERT 0 {}", response.rows_affected)
-        } else if query_starts_with_ignore_case(query, "UPDATE") {
-            format!("UPDATE {}", response.rows_affected)
-        } else if query_starts_with_ignore_case(query, "DELETE") {
-            format!("DELETE {}", response.rows_affected)
-        } else {
-            format!("OK {}", response.rows_affected)
+        let tag = match extended_statement_kind(query) {
+            ExtendedStatementKind::Insert => format!("INSERT 0 {}", response.rows_affected),
+            ExtendedStatementKind::Update => format!("UPDATE {}", response.rows_affected),
+            ExtendedStatementKind::Delete => format!("DELETE {}", response.rows_affected),
+            _ => format!("OK {}", response.rows_affected),
         };
         
         framed.send(BackendMessage::CommandComplete { tag }).await
@@ -5973,10 +5980,73 @@ impl ExtendedQueryHandler {
         Ok(converted_rows)
     }
 
+    async fn parse_returning_field_descriptions(
+        db: &Arc<DbHandler>,
+        session: &Arc<SessionState>,
+        query: &str,
+    ) -> Vec<FieldDescription> {
+        let Some((base_query, returning_clause)) =
+            ReturningTranslator::extract_returning_clause(query)
+        else {
+            return Vec::new();
+        };
+        let kind = extended_statement_kind(&base_query);
+        let table_name = match kind {
+            ExtendedStatementKind::Insert => {
+                ReturningTranslator::extract_table_from_insert(&base_query)
+            }
+            ExtendedStatementKind::Update => {
+                ReturningTranslator::extract_table_from_update(&base_query)
+            }
+            ExtendedStatementKind::Delete => {
+                ReturningTranslator::extract_table_from_delete(&base_query)
+            }
+            _ => None,
+        };
+        let columns: Vec<String> = if returning_clause.trim() == "*" {
+            if let Some(table) = table_name.as_deref() {
+                let table = table.to_string();
+                db.with_session_connection(&session.id, |conn| {
+                    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+                    let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+                    let mut columns = Vec::new();
+                    for row in rows {
+                        columns.push(row?);
+                    }
+                    Ok(columns)
+                })
+                .await
+                .unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        } else {
+            returning_clause
+                .split(',')
+                .filter_map(|item| {
+                    let item = item.trim();
+                    let item = item.rsplit('.').next().unwrap_or(item);
+                    let name = item.split_whitespace().next()?.trim_matches('"');
+                    (!name.is_empty()).then(|| name.to_string())
+                })
+                .collect()
+        };
+        Self::build_returning_field_descriptions(
+            db,
+            session,
+            table_name.as_deref().unwrap_or(""),
+            &columns,
+            &[],
+            &returning_clause,
+        )
+        .await
+    }
+
     async fn execute_dml_with_returning<T>(
         framed: &mut Framed<T, crate::protocol::PostgresCodec>,
         db: &Arc<DbHandler>,
         session: &Arc<SessionState>,
+        portal_name: &str,
         query: &str,
         result_formats: &[i16],
     ) -> Result<(), PgSqliteError>
@@ -5985,7 +6055,83 @@ impl ExtendedQueryHandler {
     {
         let (base_query, returning_clause) = ReturningTranslator::extract_returning_clause(query)
             .ok_or_else(|| PgSqliteError::Protocol("Failed to parse RETURNING clause".to_string()))?;
-        
+        let send_row_desc = {
+            let portals = session.portals.read().await;
+            let statements = session.prepared_statements.read().await;
+            portals
+                .get(portal_name)
+                .and_then(|portal| statements.get(&portal.statement_name))
+                .map_or(true, |stmt| stmt.field_descriptions.is_empty())
+        };
+
+        if query_starts_with_ignore_case(query, "WITH") {
+            let kind = extended_statement_kind(&base_query);
+            let table_name = match kind {
+                ExtendedStatementKind::Insert => {
+                    ReturningTranslator::extract_table_from_insert(&base_query)
+                }
+                ExtendedStatementKind::Update => {
+                    ReturningTranslator::extract_table_from_update(&base_query)
+                }
+                ExtendedStatementKind::Delete => {
+                    ReturningTranslator::extract_table_from_delete(&base_query)
+                }
+                _ => None,
+            };
+            let cached_conn = Self::get_or_cache_connection(session, db).await;
+            let response = db
+                .query_with_session_cached(query, &session.id, cached_conn.as_ref())
+                .await?;
+            let fields = Self::build_returning_field_descriptions(
+                db,
+                session,
+                table_name.as_deref().unwrap_or(""),
+                &response.columns,
+                result_formats,
+                &returning_clause,
+            )
+            .await;
+            let field_types: Vec<i32> = fields.iter().map(|field| field.type_oid).collect();
+            let field_types: Vec<i32> = fields.iter().map(|field| field.type_oid).collect();
+            if send_row_desc {
+                framed
+                    .send(BackendMessage::RowDescription(fields))
+                    .await
+                    .map_err(PgSqliteError::Io)?;
+            }
+            let affected = response.rows.len();
+            let rows = if let Some(table_name) = table_name.as_deref() {
+                Self::convert_returning_timestamps(
+                    db,
+                    session,
+                    table_name,
+                    &response.columns,
+                    response.rows,
+                )
+                .await?
+            } else {
+                response.rows
+            };
+            for row in rows {
+                let encoded_row = Self::encode_row(&row, result_formats, &field_types)?;
+                framed
+                    .send(BackendMessage::DataRow(encoded_row))
+                    .await
+                    .map_err(PgSqliteError::Io)?;
+            }
+            let tag = match kind {
+                ExtendedStatementKind::Insert => format!("INSERT 0 {affected}"),
+                ExtendedStatementKind::Update => format!("UPDATE {affected}"),
+                ExtendedStatementKind::Delete => format!("DELETE {affected}"),
+                _ => format!("OK {affected}"),
+            };
+            framed
+                .send(BackendMessage::CommandComplete { tag })
+                .await
+                .map_err(PgSqliteError::Io)?;
+            return Ok(());
+        }
+
         if query_starts_with_ignore_case(&base_query, "INSERT") {
             // For INSERT, execute the insert and then query by last_insert_rowid
             let table_name = ReturningTranslator::extract_table_from_insert(&base_query)
@@ -6048,8 +6194,14 @@ impl ExtendedQueryHandler {
                 &returning_clause,
             ).await;
             
-            framed.send(BackendMessage::RowDescription(fields)).await
-                .map_err(PgSqliteError::Io)?;
+            let field_types: Vec<i32> = fields.iter().map(|field| field.type_oid).collect();
+            if send_row_desc {
+                let field_types: Vec<i32> = fields.iter().map(|field| field.type_oid).collect();
+            if send_row_desc {
+                    framed.send(BackendMessage::RowDescription(fields)).await
+                        .map_err(PgSqliteError::Io)?;
+                }
+            }
             
             // Convert timestamps and send data rows
             let converted_rows = Self::convert_returning_timestamps(
@@ -6061,7 +6213,8 @@ impl ExtendedQueryHandler {
             ).await?;
             
             for row in converted_rows {
-                framed.send(BackendMessage::DataRow(row)).await
+                let encoded_row = Self::encode_row(&row, result_formats, &field_types)?;
+                framed.send(BackendMessage::DataRow(encoded_row)).await
                     .map_err(PgSqliteError::Io)?;
             }
             
@@ -6110,8 +6263,11 @@ impl ExtendedQueryHandler {
                     &returning_clause,
                 ).await;
                 
-                framed.send(BackendMessage::RowDescription(fields)).await
-                    .map_err(PgSqliteError::Io)?;
+                let field_types: Vec<i32> = fields.iter().map(|field| field.type_oid).collect();
+            if send_row_desc {
+                    framed.send(BackendMessage::RowDescription(fields)).await
+                        .map_err(PgSqliteError::Io)?;
+                }
                 
                 // Convert timestamps and send data rows
                 let converted_rows = Self::convert_returning_timestamps(
@@ -6123,7 +6279,8 @@ impl ExtendedQueryHandler {
                 ).await?;
                 
                 for row in converted_rows {
-                    framed.send(BackendMessage::DataRow(row)).await
+                    let encoded_row = Self::encode_row(&row, result_formats, &field_types)?;
+                    framed.send(BackendMessage::DataRow(encoded_row)).await
                         .map_err(PgSqliteError::Io)?;
                 }
             }
@@ -6166,8 +6323,14 @@ impl ExtendedQueryHandler {
                 &returning_clause,
             ).await;
             
-            framed.send(BackendMessage::RowDescription(fields)).await
-                .map_err(PgSqliteError::Io)?;
+            let field_types: Vec<i32> = fields.iter().map(|field| field.type_oid).collect();
+            if send_row_desc {
+                let field_types: Vec<i32> = fields.iter().map(|field| field.type_oid).collect();
+            if send_row_desc {
+                    framed.send(BackendMessage::RowDescription(fields)).await
+                        .map_err(PgSqliteError::Io)?;
+                }
+            }
             
             // Convert timestamps in captured rows (skip rowid column)
             let rows_without_rowid: Vec<Vec<Option<Vec<u8>>>> = captured_rows.rows.into_iter()
@@ -6184,7 +6347,8 @@ impl ExtendedQueryHandler {
             
             // Send converted rows
             for row in converted_rows {
-                framed.send(BackendMessage::DataRow(row)).await
+                let encoded_row = Self::encode_row(&row, result_formats, &field_types)?;
+                framed.send(BackendMessage::DataRow(encoded_row)).await
                     .map_err(PgSqliteError::Io)?;
             }
             

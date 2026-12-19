@@ -87,5 +87,47 @@ async fn top_level_cte_executes_in_extended_protocol() {
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].get::<_, i32>(0), 2);
 
+    let returning_update = client
+        .query(
+            "WITH picked(id) AS (VALUES (2)) \
+             UPDATE cte_items SET label = 'returning' WHERE id IN (SELECT id FROM picked) RETURNING id",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(returning_update.len(), 1);
+    assert_eq!(returning_update[0].get::<_, i32>(0), 2);
+    let returned_label = client
+        .query("SELECT label FROM cte_items WHERE id = 2", &[])
+        .await
+        .unwrap();
+    assert_eq!(returned_label[0].get::<_, String>(0), "returning");
+
+    let normal_returning = client
+        .query(
+            "UPDATE cte_items SET label = 'normal' WHERE id = 2 RETURNING id",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(normal_returning.len(), 1);
+    assert_eq!(normal_returning[0].get::<_, i32>(0), 2);
+
+    let returning_delete = client
+        .query(
+            "WITH picked(id) AS (VALUES (2)) \
+             DELETE FROM cte_items WHERE id IN (SELECT id FROM picked) RETURNING id",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(returning_delete.len(), 1);
+    assert_eq!(returning_delete[0].get::<_, i32>(0), 2);
+    let after_returning_delete = client
+        .query("SELECT COUNT(*) FROM cte_items", &[])
+        .await
+        .unwrap();
+    assert_eq!(after_returning_delete[0].get::<_, i64>(0), 0);
+
     server.abort();
 }
