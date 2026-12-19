@@ -161,6 +161,23 @@ async fn migrated_catalog_views_support_queries_aggregates_and_joins() {
         .await
         .unwrap();
     assert!(role_bool[0].get::<_, bool>(0));
+    let bound_true = client
+        .query(
+            "SELECT rolname FROM pg_roles WHERE rolcanlogin = $1 ORDER BY rolname",
+            &[&"t"],
+        )
+        .await
+        .unwrap();
+    assert_eq!(bound_true.len(), 2);
+    let bound_false = client
+        .query(
+            "SELECT rolname FROM pg_roles WHERE rolcanlogin = $1 ORDER BY rolname",
+            &[&"f"],
+        )
+        .await
+        .unwrap();
+    assert_eq!(bound_false.len(), 1);
+    assert_eq!(bound_false[0].get::<_, String>(0), "public");
 
     let users = client
         .query("SELECT usename FROM pg_user ORDER BY usename", &[])

@@ -271,6 +271,31 @@ fn integer_expr(value: &str) -> Expr {
     })
 }
 
+fn boolean_placeholder_expr(expr: &Expr) -> Option<Expr> {
+    let Expr::Value(ValueWithSpan {
+        value: Value::Placeholder(placeholder),
+        ..
+    }) = expr
+    else {
+        return None;
+    };
+    let sql = format!(
+        "SELECT CASE WHEN {placeholder} IS NULL THEN NULL \
+         WHEN lower({placeholder}) IN ('t', 'true', '1') THEN 1 ELSE 0 END"
+    );
+    let mut statements = Parser::parse_sql(&PostgreSqlDialect {}, &sql).ok()?;
+    let Statement::Query(query) = statements.pop()? else {
+        return None;
+    };
+    let SetExpr::Select(select) = *query.body else {
+        return None;
+    };
+    match select.projection.into_iter().next() {
+        Some(SelectItem::UnnamedExpr(expr)) => Some(expr),
+        _ => None,
+    }
+}
+
 struct CatalogBooleanPredicateRewriter {
     scopes: Vec<Scope>,
     changed: bool,
@@ -281,19 +306,23 @@ impl CatalogBooleanPredicateRewriter {
         if !resolves_to_target_boolean_column(column, &self.scopes) {
             return;
         }
-        let Some(value) = literal_boolean_int(other) else {
-            return;
-        };
-        if let Expr::Value(ValueWithSpan {
-            value: Value::Number(existing, _),
-            ..
-        }) = other
-            && existing == value
-        {
+        if let Some(value) = literal_boolean_int(other) {
+            if let Expr::Value(ValueWithSpan {
+                value: Value::Number(existing, _),
+                ..
+            }) = other
+                && existing == value
+            {
+                return;
+            }
+            *other = integer_expr(value);
+            self.changed = true;
             return;
         }
-        *other = integer_expr(value);
-        self.changed = true;
+        if let Some(coerced) = boolean_placeholder_expr(other) {
+            *other = coerced;
+            self.changed = true;
+        }
     }
 
 }
@@ -347,16 +376,19 @@ impl VisitorMut for CatalogBooleanPredicateRewriter {
             } => {
                 if resolves_to_target_boolean_column(target, &self.scopes) {
                     for item in list {
-                        if let Some(value) = literal_boolean_int(item)
-                            && !matches!(
+                        if let Some(value) = literal_boolean_int(item) {
+                            if !matches!(
                                 item,
                                 Expr::Value(ValueWithSpan {
                                     value: Value::Number(existing, _),
                                     ..
                                 }) if existing == value
-                            )
-                        {
-                            *item = integer_expr(value);
+                            ) {
+                                *item = integer_expr(value);
+                                self.changed = true;
+                            }
+                        } else if let Some(coerced) = boolean_placeholder_expr(item) {
+                            *item = coerced;
                             self.changed = true;
                         }
                     }
@@ -427,11 +459,29 @@ pub fn normalize_catalog_boolean_predicates(query: &str) -> Cow<'_, str> {
     }
 }
 
-fn projected_boolean_outputs(query: &str) -> Option<HashSet<String>> {
+struct BooleanOutputMapping {
+    explicit: HashSet<String>,
+    wildcard_target: bool,
+    excluded: HashSet<String>,
+}
+
+impl BooleanOutputMapping {
+    fn matches(&self, column: &str) -> bool {
+        self.explicit.contains(column)
+            || (self.wildcard_target
+                && is_target_boolean_column(column)
+                && !self.excluded.contains(column))
+    }
+}
+
+fn projected_boolean_outputs(query: &str) -> Option<BooleanOutputMapping> {
     let statements = Parser::parse_sql(&PostgreSqlDialect {}, query).ok()?;
     let Statement::Query(query_ast) = statements.first()? else {
         return None;
     };
+    if !query_references_target(query_ast) {
+        return None;
+    }
     let SetExpr::Select(select) = &*query_ast.body else {
         return None;
     };
@@ -447,47 +497,67 @@ fn projected_boolean_outputs(query: &str) -> Option<HashSet<String>> {
     let mut scope = Scope::default();
     collect_select_scope(select, &ctes, &mut scope);
     let scopes = std::slice::from_ref(&scope);
-    let mut outputs = HashSet::new();
+    let mut explicit = HashSet::new();
+    let mut excluded = HashSet::new();
+    let mut wildcard_target = false;
+    let unqualified_wildcard_safe = scope.has_relations && scope.non_target_aliases.is_empty();
     for item in &select.projection {
         match item {
             SelectItem::UnnamedExpr(expr) => {
                 if resolves_to_target_boolean_column(expr, scopes)
                     && let Some((_, column)) = expression_boolean_column(expr)
                 {
-                    outputs.insert(column);
+                    explicit.insert(column);
                 }
             }
             SelectItem::ExprWithAlias { expr, alias } => {
+                let output = alias.value.to_ascii_lowercase();
                 if resolves_to_target_boolean_column(expr, scopes) {
-                    outputs.insert(alias.value.to_ascii_lowercase());
+                    explicit.insert(output);
+                } else {
+                    excluded.insert(output);
                 }
             }
-            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _) => return None,
+            SelectItem::Wildcard(_) => {
+                wildcard_target = unqualified_wildcard_safe;
+            }
+            SelectItem::QualifiedWildcard(kind, _) => {
+                let target = match kind {
+                    sqlparser::ast::SelectItemQualifiedWildcardKind::ObjectName(name) => {
+                        relation_base_name(name).is_some_and(|qualifier| {
+                            scope.target_aliases.contains(&qualifier)
+                        })
+                    }
+                    sqlparser::ast::SelectItemQualifiedWildcardKind::Expr(expr) => {
+                        expression_boolean_column(expr)
+                            .and_then(|(qualifier, _)| qualifier)
+                            .is_some_and(|qualifier| scope.target_aliases.contains(&qualifier))
+                    }
+                };
+                wildcard_target = target;
+            }
         }
     }
-    Some(outputs)
+    Some(BooleanOutputMapping {
+        explicit,
+        wildcard_target,
+        excluded,
+    })
 }
 
 pub fn convert_catalog_boolean_response(
     query: &str,
     response: &mut crate::session::db_handler::DbResponse,
 ) {
-    let lower = query.to_ascii_lowercase();
-    if !TARGET_RELATIONS.iter().any(|name| lower.contains(name)) {
+    let Some(projected) = projected_boolean_outputs(query) else {
         return;
-    }
-    let projected = projected_boolean_outputs(query);
+    };
     let indices: Vec<usize> = response
         .columns
         .iter()
         .enumerate()
         .filter_map(|(index, column)| {
-            let name = column.to_ascii_lowercase();
-            let is_boolean = match &projected {
-                Some(outputs) => outputs.contains(&name),
-                None => is_target_boolean_column(&name),
-            };
-            is_boolean.then_some(index)
+            projected.matches(&column.to_ascii_lowercase()).then_some(index)
         })
         .collect();
     if indices.is_empty() {
@@ -544,6 +614,9 @@ mod tests {
             translate("SELECT attname FROM pg_attribute WHERE 'f' IS NOT DISTINCT FROM attnotnull"),
             "SELECT attname FROM pg_attribute WHERE 0 IS NOT DISTINCT FROM attnotnull"
         );
+        let placeholder = translate("SELECT rolname FROM pg_roles WHERE rolcanlogin = $1");
+        assert!(placeholder.contains("CASE WHEN $1 IS NULL"), "{placeholder}");
+        assert!(placeholder.contains("lower($1) IN ('t', 'true', '1')"), "{placeholder}");
     }
 
     #[test]
@@ -577,21 +650,25 @@ mod tests {
     #[test]
     fn derives_boolean_response_columns_from_projection() {
         use super::projected_boolean_outputs;
-        assert_eq!(
-            projected_boolean_outputs("SELECT 1 AS rolcanlogin FROM pg_roles"),
-            Some(std::collections::HashSet::new())
-        );
-        assert_eq!(
-            projected_boolean_outputs("SELECT rolcanlogin AS can_login FROM pg_roles"),
-            Some(std::collections::HashSet::from(["can_login".to_string()]))
-        );
-        assert_eq!(
-            projected_boolean_outputs(
-                "SELECT s.inherited AS target, e.inherited AS other FROM pg_stats s JOIN events e ON true"
-            ),
-            Some(std::collections::HashSet::from(["target".to_string()]))
-        );
-        assert!(projected_boolean_outputs("SELECT * FROM pg_roles").is_none());
+        let literal = projected_boolean_outputs("SELECT 1 AS rolcanlogin FROM pg_roles").unwrap();
+        assert!(!literal.matches("rolcanlogin"));
+        let alias = projected_boolean_outputs("SELECT rolcanlogin AS can_login FROM pg_roles").unwrap();
+        assert!(alias.matches("can_login"));
+        assert!(!alias.matches("rolcanlogin"));
+        let join = projected_boolean_outputs(
+            "SELECT s.inherited AS target, e.inherited AS other FROM pg_stats s JOIN events e ON true",
+        )
+        .unwrap();
+        assert!(join.matches("target"));
+        assert!(!join.matches("other"));
+        let wildcard = projected_boolean_outputs("SELECT * FROM pg_roles").unwrap();
+        assert!(wildcard.matches("rolcanlogin"));
+        assert!(projected_boolean_outputs("SELECT *, 'pg_stats' FROM user_table").is_none());
+        assert!(!projected_boolean_outputs(
+            "SELECT * FROM pg_roles JOIN user_table ON true"
+        )
+        .unwrap()
+        .wildcard_target);
     }
 
     #[test]
