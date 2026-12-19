@@ -270,6 +270,15 @@ async fn top_level_cte_executes_in_extended_protocol() {
         .await
         .unwrap();
     assert_eq!(typed_value[0].get::<_, i32>(0), 7);
+    let literal_placeholder = client
+        .execute(
+            "WITH picked(id) AS (SELECT 1) \
+             UPDATE cte_typed SET n = 9 WHERE id IN (SELECT id FROM picked) AND '$1' <> ''",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(literal_placeholder, 1);
     let cte_value_param = client
         .execute(
             "WITH ids(id) AS (VALUES ($1)) \

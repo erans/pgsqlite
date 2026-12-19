@@ -1220,20 +1220,16 @@ impl ExtendedQueryHandler {
         };
         
         // If param_types is empty but query has parameters, infer basic types
-        if actual_param_types.is_empty() && cleaned_query.contains('$') {
-            // Count parameters in the query
-            let mut max_param = 0;
-            for i in 1..=99 {
-                if cleaned_query.contains(&format!("${i}")) {
-                    max_param = i;
-                } else if max_param > 0 {
-                    break;
-                }
+        if actual_param_types.is_empty() {
+            let max_param = ParameterParser::find_parameters(&cleaned_query)
+                .last()
+                .copied()
+                .unwrap_or(0);
+            if max_param > 0 {
+                info!("Query has {} parameters, defaulting all to text", max_param);
+                // Default all to text - we'll handle type conversion during execution
+                actual_param_types = vec![PgType::Text.to_oid(); max_param];
             }
-            
-            info!("Query has {} parameters, defaulting all to text", max_param);
-            // Default all to text - we'll handle type conversion during execution
-            actual_param_types = vec![PgType::Text.to_oid(); max_param];
         }
         
         info!("Final param_types for statement: {:?}", actual_param_types);
@@ -7078,18 +7074,17 @@ impl ExtendedQueryHandler {
             None
         };
         let query_lower = query.to_lowercase();
-        let mut param_types = Vec::new();
-        for i in 1..=99 {
+        let params = ParameterParser::find_parameters(query);
+        let param_count = params.iter().copied().max().unwrap_or(0);
+        let mut param_types = vec![PgType::Text.to_oid(); param_count];
+        for i in params {
             let param = format!("${i}");
-            if !query.contains(&param) {
-                break;
-            }
             let cast_pattern = format!(r"\${i}::\s*(\w+)");
             if let Ok(cast_regex) = regex::Regex::new(&cast_pattern)
                 && let Some(captures) = cast_regex.captures(query)
                 && let Some(type_match) = captures.get(1)
             {
-                param_types.push(Self::pg_type_name_to_oid(type_match.as_str()));
+                param_types[i - 1] = Self::pg_type_name_to_oid(type_match.as_str());
                 continue;
             }
             let mut type_oid = None;
@@ -7130,7 +7125,7 @@ impl ExtendedQueryHandler {
                         Some(crate::types::SchemaTypeMapper::pg_type_string_to_oid(&pg_type));
                 }
             }
-            param_types.push(type_oid.unwrap_or(PgType::Text.to_oid()));
+            param_types[i - 1] = type_oid.unwrap_or(PgType::Text.to_oid());
         }
         Ok(param_types)
     }
