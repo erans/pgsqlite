@@ -459,13 +459,8 @@ fn register_layout_in_scope(
     if !layout.is_empty() {
         scope.layouts.insert(key.clone(), layout);
     }
-    if boolean_columns.is_empty() {
-        scope.has_non_target = true;
-        scope.non_target_aliases.insert(key);
-    } else {
-        scope.target_aliases.insert(key, boolean_columns.clone());
-        scope.unqualified_target_columns.extend(boolean_columns);
-    }
+    scope.target_aliases.insert(key, boolean_columns.clone());
+    scope.unqualified_target_columns.extend(boolean_columns);
 }
 
 fn collect_table_factor(factor: &TableFactor, ctes: &CteLineage, scope: &mut Scope) {
@@ -1113,6 +1108,19 @@ mod tests {
             );
             assert!(is_projected_catalog_boolean(null_union, "rolcanlogin"));
         }
+    }
+
+    #[test]
+    fn resolves_unqualified_boolean_with_non_boolean_catalog_join() {
+        use super::{is_projected_catalog_boolean, projected_boolean_outputs};
+        let query = "SELECT rolcanlogin FROM pg_roles CROSS JOIN pg_description \
+                     WHERE rolcanlogin = 't'";
+        assert_eq!(
+            translate(query),
+            "SELECT rolcanlogin FROM pg_roles CROSS JOIN pg_description WHERE rolcanlogin = 1"
+        );
+        assert!(projected_boolean_outputs(query).unwrap().contains(&0));
+        assert!(is_projected_catalog_boolean(query, "rolcanlogin"));
     }
 
     #[test]
