@@ -35,6 +35,11 @@ fn query_starts_with_ignore_case(query: &str, prefix: &str) -> bool {
     }
 }
 
+#[inline]
+fn is_select_like_query(query: &str) -> bool {
+    query_starts_with_ignore_case(query, "SELECT") || query_starts_with_ignore_case(query, "WITH")
+}
+
 /// Find position of a keyword in query text (case-insensitive)
 #[inline]
 fn find_keyword_position(query: &str, keyword: &str) -> Option<usize> {
@@ -375,7 +380,9 @@ impl ExtendedQueryHandler {
                                 (types.clone(), Some(types), None, Vec::new())
                             }
                         }
-                    } else if query_starts_with_ignore_case(&query, "SELECT") {
+                    } else if query_starts_with_ignore_case(&query, "SELECT")
+                        || query_starts_with_ignore_case(&query, "WITH")
+                    {
                         let types = Self::analyze_select_params(&query, db, session).await.unwrap_or_else(|_| {
                             // If we can't determine types, default to text
                             let param_count = ParameterParser::count_parameters(&query);
@@ -591,7 +598,9 @@ impl ExtendedQueryHandler {
         info!("PARSE: Analyzing query '{}' for field descriptions", translated_for_analysis);
         info!("PARSE: Original query: {}", cleaned_query);
         info!("PARSE: Is simple param select: {}", is_simple_param_select);
-        let field_descriptions = if query_starts_with_ignore_case(&cleaned_query, "SELECT") {
+        let field_descriptions = if query_starts_with_ignore_case(&cleaned_query, "SELECT")
+            || query_starts_with_ignore_case(&cleaned_query, "WITH")
+        {
             // Don't try to get field descriptions if this is a catalog query
             // These queries are handled specially and don't need real field info
             if CatalogInterceptor::is_catalog_query(&cleaned_query) {
@@ -2017,7 +2026,9 @@ impl ExtendedQueryHandler {
         }
         
         // Execute based on query type
-        if query_starts_with_ignore_case(&final_query, "SELECT") {
+        if query_starts_with_ignore_case(&final_query, "SELECT")
+            || query_starts_with_ignore_case(&final_query, "WITH")
+        {
             Self::execute_select(framed, db, session, &portal, &final_query, max_rows).await?;
         } else if query_starts_with_ignore_case(&final_query, "INSERT") 
             || query_starts_with_ignore_case(&final_query, "UPDATE") 
@@ -2339,7 +2350,7 @@ impl ExtendedQueryHandler {
             // with Describe and Execute disagreeing, which clients report as
             // "unexpected message from server" (DataGrip: empty table list).
             // Ask the interceptor up-front for the real column list.
-            if query_starts_with_ignore_case(&query_text, "SELECT")
+            if is_select_like_query(&query_text)
                 && CatalogInterceptor::is_catalog_query(&query_text)
             {
                 if let Some(cols) = Self::v29i_probe_catalog_columns(session, &query_text).await {
@@ -2408,7 +2419,7 @@ impl ExtendedQueryHandler {
                 }
                 framed.send(BackendMessage::RowDescription(corrected_fields)).await
                     .map_err(PgSqliteError::Io)?;
-            } else if is_catalog_query && query_starts_with_ignore_case(query, "SELECT") {
+            } else if is_catalog_query && is_select_like_query(query) {
                 // For catalog SELECT queries, we need to provide field descriptions
                 // even though we skipped them during Parse
                 info!("Catalog query detected in Describe, generating field descriptions for: {}", query);
@@ -2915,7 +2926,7 @@ impl ExtendedQueryHandler {
                         .ok_or_else(|| PgSqliteError::Protocol(format!("Unknown statement: {}", portal.statement_name)))?;
                     (stmt.query.clone(), stmt.field_descriptions.len(), portal.statement_name.clone())
                 };
-                let is_catalog = query_starts_with_ignore_case(&q, "SELECT")
+                let is_catalog = is_select_like_query(&q)
                     && CatalogInterceptor::is_catalog_query(&q);
                 if is_catalog && fd_len > 0 {
                     if let Some(cols) = Self::v29i_probe_catalog_columns(session, &q).await {
@@ -3020,7 +3031,7 @@ impl ExtendedQueryHandler {
                 let statement_name = portal.statement_name.clone();
                 drop(portals);
                 drop(statements);
-                let is_catalog = query_starts_with_ignore_case(&query_text, "SELECT")
+                let is_catalog = is_select_like_query(&query_text)
                     && CatalogInterceptor::is_catalog_query(&query_text);
                 if is_catalog {
                     if let Some(cols) = Self::v29i_probe_catalog_columns(session, &query_text).await {
