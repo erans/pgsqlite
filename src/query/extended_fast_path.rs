@@ -283,6 +283,13 @@ impl ExtendedFastPath {
         } else {
             // Binary format
             match param_type {
+                t if t == PgType::Bool.to_oid() => {
+                    if bytes.len() == 1 {
+                        Ok(rusqlite::types::Value::Integer(if bytes[0] == 0 { 0 } else { 1 }))
+                    } else {
+                        Err(PgSqliteError::Protocol("Invalid BOOL binary format".to_string()))
+                    }
+                }
                 t if t == PgType::Int2.to_oid() => {
                     // INT2 - accept 2, 4, or 8 byte integers with appropriate conversion
                     match bytes.len() {

@@ -4859,42 +4859,163 @@ fn migrate_v38_pg_stats_view(conn: &Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn is_pgsqlite_pg_attribute_view(sql: &str) -> bool {
-    let normalized = sql
+#[derive(Clone, Copy)]
+enum MigratedViewKind {
+    Attribute,
+    Proc,
+    Roles,
+    User,
+}
+
+fn normalize_view_sql(sql: &str) -> String {
+    let mut without_comments = String::with_capacity(sql.len());
+    let mut chars = sql.chars().peekable();
+    let mut in_block_comment = false;
+    while let Some(ch) = chars.next() {
+        if in_block_comment {
+            if ch == '*' && chars.peek() == Some(&'/') {
+                chars.next();
+                in_block_comment = false;
+            }
+            without_comments.push(' ');
+            continue;
+        }
+        if ch == '/' && chars.peek() == Some(&'*') {
+            chars.next();
+            in_block_comment = true;
+            without_comments.push(' ');
+            continue;
+        }
+        if ch == '-' && chars.peek() == Some(&'-') {
+            chars.next();
+            for next in chars.by_ref() {
+                if next == '\n' {
+                    break;
+                }
+            }
+            without_comments.push(' ');
+            continue;
+        }
+        without_comments.push(ch);
+    }
+    let mut normalized = without_comments
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
         .to_ascii_lowercase();
-    normalized.contains("__pgsqlite_table_oid")
-        && normalized.contains("as attnotnull")
-        && normalized.contains("as adsrc")
+    while normalized.ends_with(';') {
+        normalized.pop();
+        normalized = normalized.trim_end().to_string();
+    }
+    normalized
+}
+
+fn canonical_view_sql(sql: &str) -> String {
+    let lower = sql.to_ascii_lowercase();
+    let start = lower.find("create view").unwrap_or(0);
+    normalize_view_sql(&sql[start..])
+}
+
+fn current_view_sql(kind: MigratedViewKind) -> &'static str {
+    match kind {
+        MigratedViewKind::Attribute => V38_PG_ATTRIBUTE_VIEW_SQL,
+        MigratedViewKind::Proc => V38_PG_PROC_VIEW_SQL,
+        MigratedViewKind::Roles => V38_PG_ROLES_VIEW_SQL,
+        MigratedViewKind::User => V38_PG_USER_VIEW_SQL,
+    }
+}
+
+fn view_body_sql(sql: &str) -> &str {
+    let lower = sql.to_ascii_lowercase();
+    let start = lower.find("create view").unwrap_or(0);
+    &sql[start..]
+}
+
+fn expected_old_view_sql(kind: MigratedViewKind) -> String {
+    let current = view_body_sql(current_view_sql(kind));
+    match kind {
+        MigratedViewKind::Attribute => canonical_view_sql(current),
+        MigratedViewKind::Proc => {
+            let filtered = current
+                .lines()
+                .filter(|line| {
+                    let lower = line.to_ascii_lowercase();
+                    !(lower.contains("'pg_table_is_visible'")
+                        || lower.contains("'format_type'")
+                        || lower.contains("'pg_get_constraintdef'"))
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let old = filtered
+                .replace("0 as prosecdef", "CAST('f' AS TEXT) as prosecdef")
+                .replace("0 as proleakproof", "CAST('f' AS TEXT) as proleakproof")
+                .replace(
+                    "CASE WHEN func_strict = 't' THEN 1 ELSE 0 END as proisstrict",
+                    "CAST(func_strict AS TEXT) as proisstrict",
+                )
+                .replace(
+                    "CASE WHEN func_retset = 't' THEN 1 ELSE 0 END as proretset",
+                    "CAST(func_retset AS TEXT) as proretset",
+                );
+            canonical_view_sql(&old)
+        }
+        MigratedViewKind::Roles | MigratedViewKind::User => {
+            let columns: &[&str] = if matches!(kind, MigratedViewKind::Roles) {
+                &[
+                    "rolsuper",
+                    "rolinherit",
+                    "rolcreaterole",
+                    "rolcreatedb",
+                    "rolcanlogin",
+                    "rolreplication",
+                    "rolbypassrls",
+                ]
+            } else {
+                &["usecreatedb", "usesuper", "userepl", "usebypassrls"]
+            };
+            let old = current
+                .lines()
+                .map(|line| {
+                    let indent_len = line.len() - line.trim_start().len();
+                    let indent = &line[..indent_len];
+                    let trimmed = line.trim_start();
+                    for column in columns {
+                        if trimmed.starts_with(&format!("1 as {column},")) {
+                            return format!("{indent}'t' as {}", &trimmed[5..]);
+                        }
+                        if trimmed.starts_with(&format!("0 as {column},")) {
+                            return format!("{indent}'f' as {}", &trimmed[5..]);
+                        }
+                    }
+                    line.to_string()
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            canonical_view_sql(&old)
+        }
+    }
+}
+
+fn matches_known_migrated_view(kind: MigratedViewKind, sql: &str) -> bool {
+    let normalized = canonical_view_sql(sql);
+    normalized == expected_old_view_sql(kind)
+        || normalized == canonical_view_sql(current_view_sql(kind))
+}
+
+fn is_pgsqlite_pg_attribute_view(sql: &str) -> bool {
+    matches_known_migrated_view(MigratedViewKind::Attribute, sql)
 }
 
 fn is_pgsqlite_pg_proc_view(sql: &str) -> bool {
-    let normalized = sql
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_ascii_lowercase();
-    normalized.contains("func_name as proname") && normalized.contains("as proacl")
+    matches_known_migrated_view(MigratedViewKind::Proc, sql)
 }
 
 fn is_pgsqlite_pg_roles_view(sql: &str) -> bool {
-    let normalized = sql
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_ascii_lowercase();
-    normalized.contains("'postgres' as rolname") && normalized.contains("as rolpassword")
+    matches_known_migrated_view(MigratedViewKind::Roles, sql)
 }
 
 fn is_pgsqlite_pg_user_view(sql: &str) -> bool {
-    let normalized = sql
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_ascii_lowercase();
-    normalized.contains("'postgres' as usename") && normalized.contains("as passwd")
+    matches_known_migrated_view(MigratedViewKind::User, sql)
 }
 
 const V38_PG_ATTRIBUTE_VIEW_SQL: &str = r#"DROP VIEW IF EXISTS pg_attribute;
@@ -5291,7 +5412,10 @@ mod tests {
         for (relation, create) in [
             ("pg_attribute", "CREATE VIEW pg_attribute AS SELECT 1 AS x"),
             ("pg_proc", "CREATE VIEW pg_proc AS SELECT 1 AS x"),
-            ("pg_roles", "CREATE VIEW pg_roles AS SELECT 1 AS x"),
+            (
+                "pg_roles",
+                "CREATE VIEW pg_roles AS SELECT 'postgres' AS rolname, NULL AS rolpassword",
+            ),
             ("pg_user", "CREATE VIEW pg_user AS SELECT 1 AS x"),
         ] {
             let conn = Connection::open_in_memory().unwrap();

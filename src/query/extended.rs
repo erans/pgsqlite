@@ -3451,6 +3451,13 @@ impl ExtendedQueryHandler {
                                     format!("X'{}'", hex::encode(bytes))
                                 }
                             }
+                            t if t == PgType::Bool.to_oid() => {
+                                if bytes.len() == 1 {
+                                    if bytes[0] == 0 { "0" } else { "1" }.to_string()
+                                } else {
+                                    format!("X'{}'", hex::encode(bytes))
+                                }
+                            }
                             t if t == PgType::Int4.to_oid() => {
                                 // int4 - but sometimes PostgreSQL sends int2 with int4 type OID
                                 if bytes.len() == 4 {

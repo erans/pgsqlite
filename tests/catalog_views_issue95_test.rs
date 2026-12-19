@@ -186,6 +186,23 @@ async fn migrated_catalog_views_support_queries_aggregates_and_joins() {
         .unwrap();
     assert_eq!(bound_false.len(), 1);
     assert_eq!(bound_false[0].get::<_, String>(0), "public");
+    let cast_bound = client
+        .query(
+            "SELECT rolname FROM pg_roles WHERE rolcanlogin = $1::boolean ORDER BY rolname",
+            &[&true],
+        )
+        .await
+        .unwrap();
+    let cast_bound_names: Vec<String> = cast_bound.iter().map(|r| r.get::<_, String>(0)).collect();
+    assert_eq!(cast_bound_names, vec!["pgsqlite_user", "postgres"]);
+    let cast_literal = client
+        .query(
+            "SELECT rolname FROM pg_roles WHERE rolcanlogin = 't'::boolean ORDER BY rolname",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(cast_literal.len(), 2);
 
     let users = client
         .query("SELECT usename FROM pg_user ORDER BY usename", &[])
