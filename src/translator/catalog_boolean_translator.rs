@@ -215,6 +215,7 @@ fn query_references_target(query: &Query) -> bool {
 struct ColumnLineage {
     name: String,
     is_boolean: bool,
+    is_unknown: bool,
 }
 
 #[derive(Default)]
@@ -238,6 +239,7 @@ fn target_relation_layout(relation: &str) -> Option<Vec<ColumnLineage>> {
             .map(|column| ColumnLineage {
                 name: (*column).to_string(),
                 is_boolean: boolean_columns.contains(column),
+                is_unknown: false,
             })
             .collect(),
     )
@@ -286,10 +288,17 @@ fn project_set_expr_columns(
             Some(
                 left.into_iter()
                     .enumerate()
-                    .map(|(index, column)| ColumnLineage {
-                        is_boolean: column.is_boolean
-                            && right.get(index).is_some_and(|other| other.is_boolean),
-                        ..column
+                    .map(|(index, column)| {
+                        let other = right.get(index);
+                        let other_boolean = other.is_some_and(|other| other.is_boolean);
+                        let other_unknown = other.is_some_and(|other| other.is_unknown);
+                        let is_boolean = (column.is_boolean && (other_boolean || other_unknown))
+                            || (column.is_unknown && other_boolean);
+                        ColumnLineage {
+                            is_boolean,
+                            is_unknown: !is_boolean && column.is_unknown && other_unknown,
+                            ..column
+                        }
                     })
                     .collect(),
             )
@@ -365,6 +374,16 @@ fn qualified_wildcard_layout(
     scope.layouts.get(&qualifier).cloned()
 }
 
+fn is_untyped_null_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Value(ValueWithSpan {
+            value: Value::Null, ..
+        }) => true,
+        Expr::Nested(inner) => is_untyped_null_expr(inner),
+        _ => false,
+    }
+}
+
 fn project_select_columns(
     select: &Select,
     ctes: &CteLineage,
@@ -379,15 +398,19 @@ fn project_select_columns(
                 let name = expression_boolean_column(expr)
                     .map(|(_, column)| column)
                     .unwrap_or_else(|| expr.to_string().to_ascii_lowercase());
+                let is_boolean = resolves_to_target_boolean_column(expr, scopes);
                 outputs.push(ColumnLineage {
                     name,
-                    is_boolean: resolves_to_target_boolean_column(expr, scopes),
+                    is_boolean,
+                    is_unknown: !is_boolean && is_untyped_null_expr(expr),
                 });
             }
             SelectItem::ExprWithAlias { expr, alias } => {
+                let is_boolean = resolves_to_target_boolean_column(expr, scopes);
                 outputs.push(ColumnLineage {
                     name: alias.value.to_ascii_lowercase(),
-                    is_boolean: resolves_to_target_boolean_column(expr, scopes),
+                    is_boolean,
+                    is_unknown: !is_boolean && is_untyped_null_expr(expr),
                 });
             }
             SelectItem::Wildcard(_) => {
@@ -1039,6 +1062,10 @@ mod tests {
         let mixed_union =
             "SELECT rolcanlogin FROM pg_roles UNION ALL SELECT 0 AS rolcanlogin";
         assert!(!projected_boolean_outputs(mixed_union).unwrap().contains(&0));
+        let null_union =
+            "SELECT rolcanlogin FROM pg_roles UNION ALL SELECT NULL";
+        assert!(projected_boolean_outputs(null_union).unwrap().contains(&0));
+        assert!(is_projected_catalog_boolean(null_union, "rolcanlogin"));
     }
 
     #[test]

@@ -3922,6 +3922,10 @@ impl ExtendedQueryHandler {
         const TEXT_ARRAY_TYPE: i32 = 1009;
         const PG_NODE_TREE_TYPE: i32 = 194;
         
+        if crate::translator::is_projected_catalog_boolean(original_query, column_name) {
+            return PgType::Bool.to_oid();
+        }
+
         // Determine which catalog table based on column name patterns first, then query content
         // First check if this is a pg_attribute column (regardless of what tables are in the query)
         if column_name.starts_with("att") ||
