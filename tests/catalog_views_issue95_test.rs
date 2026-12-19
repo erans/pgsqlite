@@ -161,6 +161,14 @@ async fn migrated_catalog_views_support_queries_aggregates_and_joins() {
         .await
         .unwrap();
     assert!(role_bool[0].get::<_, bool>(0));
+    let role_bool_param = client
+        .query(
+            "SELECT rolcanlogin FROM pg_roles WHERE rolname = $1",
+            &[&"postgres"],
+        )
+        .await
+        .unwrap();
+    assert!(role_bool_param[0].get::<_, bool>(0));
     let bound_true = client
         .query(
             "SELECT rolname FROM pg_roles WHERE rolcanlogin = $1 ORDER BY rolname",

@@ -598,7 +598,7 @@ impl DbHandler {
             let query_type = QueryTypeDetector::detect_query_type(query);
             let ddl_query = crate::catalog::oid_registry::is_ddl_query(query);
             
-            let result = match query_type {
+            let mut result = match query_type {
                 QueryType::Select => {
                     let column_count = stmt.column_count();
                     let columns: Vec<String> = resolve_columns_with_legacy(
@@ -667,6 +667,7 @@ impl DbHandler {
                 }
             };
             
+            crate::translator::convert_catalog_boolean_response(query, &mut result);
             // After a successful DML operation, check if we need to trigger WAL refresh
             // This is needed for autocommit mode where no explicit COMMIT is sent
             if query_type != QueryType::Select && result.rows_affected > 0 {
@@ -2150,7 +2151,9 @@ impl DbHandler {
                 }
             };
             
-            Ok(Some(response?))
+            let mut response = response?;
+            crate::translator::convert_catalog_boolean_response(query, &mut response);
+            Ok(Some(response))
         })?;
         
         // After a successful DML operation, check if we need to trigger WAL refresh

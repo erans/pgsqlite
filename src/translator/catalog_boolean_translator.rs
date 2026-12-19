@@ -142,18 +142,11 @@ fn collect_table_factor(
                 scope.non_target_aliases.insert(base);
             }
         }
-        TableFactor::Derived {
-            subquery, alias, ..
-        } => {
+        TableFactor::Derived { alias, .. } => {
+            // Conservative: derived-table columns are not traced back to catalog
+            // relations, so never treat the derived alias as a catalog relation.
             scope.has_relations = true;
-            if query_references_target(subquery) {
-                scope.has_target = true;
-                if let Some(alias) = alias {
-                    scope
-                        .target_aliases
-                        .insert(alias.name.value.to_ascii_lowercase());
-                }
-            } else if let Some(alias) = alias {
+            if let Some(alias) = alias {
                 scope
                     .non_target_aliases
                     .insert(alias.name.value.to_ascii_lowercase());
@@ -188,10 +181,8 @@ fn collect_select_scope(select: &Select, ctes: &HashMap<String, bool>, scope: &m
 fn collect_set_expr_scope(expr: &SetExpr, ctes: &HashMap<String, bool>, scope: &mut Scope) {
     match expr {
         SetExpr::Select(select) => collect_select_scope(select, ctes, scope),
-        SetExpr::Query(query) => {
-            if query_references_target(query) {
-                scope.has_target = true;
-            }
+        SetExpr::Query(_) => {
+            scope.has_relations = true;
         }
         SetExpr::SetOperation { left, right, .. } => {
             collect_set_expr_scope(left, ctes, scope);
@@ -334,10 +325,7 @@ impl VisitorMut for CatalogBooleanPredicateRewriter {
         let mut ctes = HashMap::new();
         if let Some(with) = &query.with {
             for cte in &with.cte_tables {
-                ctes.insert(
-                    cte.alias.name.value.to_ascii_lowercase(),
-                    query_references_target(&cte.query),
-                );
+                ctes.insert(cte.alias.name.value.to_ascii_lowercase(), false);
             }
         }
         let mut scope = Scope::default();
@@ -488,10 +476,7 @@ fn projected_boolean_outputs(query: &str) -> Option<BooleanOutputMapping> {
     let mut ctes = HashMap::new();
     if let Some(with) = &query_ast.with {
         for cte in &with.cte_tables {
-            ctes.insert(
-                cte.alias.name.value.to_ascii_lowercase(),
-                query_references_target(&cte.query),
-            );
+            ctes.insert(cte.alias.name.value.to_ascii_lowercase(), false);
         }
     }
     let mut scope = Scope::default();
@@ -669,6 +654,17 @@ mod tests {
         )
         .unwrap()
         .wildcard_target);
+    }
+
+    #[test]
+    fn does_not_treat_cte_or_derived_columns_as_catalog_columns() {
+        let query = "WITH c AS (SELECT e.rolcanlogin FROM events e CROSS JOIN pg_roles r) \
+                     SELECT rolcanlogin FROM c WHERE rolcanlogin = 't'";
+        assert!(CatalogBooleanTranslator::translate(query).is_none());
+        let mapping = super::projected_boolean_outputs(query).unwrap();
+        assert!(!mapping.matches("rolcanlogin"));
+        let derived = "SELECT inherited FROM (SELECT inherited FROM user_events CROSS JOIN pg_stats) s WHERE inherited = true";
+        assert!(CatalogBooleanTranslator::translate(derived).is_none());
     }
 
     #[test]
