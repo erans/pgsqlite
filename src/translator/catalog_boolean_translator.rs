@@ -296,26 +296,58 @@ fn project_set_expr_columns(
         SetExpr::SetOperation { left, right, .. } => {
             let left = project_set_expr_columns(left, ctes)?;
             let right = project_set_expr_columns(right, ctes)?;
-            Some(
-                left.into_iter()
+            Some(merge_column_lineages(left, &right))
+        }
+        SetExpr::Values(values) => {
+            let mut rows = values.rows.iter();
+            let first = rows.next()?;
+            let mut layout: Vec<ColumnLineage> = first
+                .iter()
+                .enumerate()
+                .map(|(index, expr)| values_column_lineage(index, expr))
+                .collect();
+            for row in rows {
+                let next: Vec<ColumnLineage> = row
+                    .iter()
                     .enumerate()
-                    .map(|(index, column)| {
-                        let other = right.get(index);
-                        let other_boolean = other.is_some_and(|other| other.is_boolean);
-                        let other_unknown = other.is_some_and(|other| other.is_unknown);
-                        let is_boolean = (column.is_boolean && (other_boolean || other_unknown))
-                            || (column.is_unknown && other_boolean);
-                        ColumnLineage {
-                            is_boolean,
-                            is_unknown: !is_boolean && column.is_unknown && other_unknown,
-                            ..column
-                        }
-                    })
-                    .collect(),
-            )
+                    .map(|(index, expr)| values_column_lineage(index, expr))
+                    .collect();
+                layout = merge_column_lineages(layout, &next);
+            }
+            Some(layout)
         }
         _ => None,
     }
+}
+
+fn values_column_lineage(index: usize, expr: &Expr) -> ColumnLineage {
+    let is_boolean = is_boolean_literal_expr(expr);
+    ColumnLineage {
+        name: format!("column{}", index + 1),
+        is_boolean,
+        is_unknown: !is_boolean && is_untyped_null_expr(expr),
+    }
+}
+
+fn merge_column_lineages(
+    left: Vec<ColumnLineage>,
+    right: &[ColumnLineage],
+) -> Vec<ColumnLineage> {
+    left.into_iter()
+        .enumerate()
+        .map(|(index, column)| {
+            let other = right.get(index);
+            let other_boolean = other.is_some_and(|other| other.is_boolean);
+            let other_unknown = other.is_some_and(|other| other.is_unknown);
+            let is_boolean = (column.is_boolean && (other_boolean || other_unknown))
+                || (column.is_unknown && other_boolean);
+            ColumnLineage {
+                is_boolean,
+                is_unknown: !is_boolean && column.is_unknown && other_unknown,
+                ..column
+            }
+        })
+        .collect()
 }
 
 fn table_factor_layout(
@@ -1099,6 +1131,9 @@ mod tests {
         let mixed_union =
             "SELECT rolcanlogin FROM pg_roles UNION ALL SELECT 0 AS rolcanlogin";
         assert!(!projected_boolean_outputs(mixed_union).unwrap().contains(&0));
+        let values_null_union = "SELECT rolcanlogin FROM pg_roles UNION ALL VALUES (NULL)";
+        assert!(projected_boolean_outputs(values_null_union).unwrap().contains(&0));
+        assert!(is_projected_catalog_boolean(values_null_union, "rolcanlogin"));
         let null_union =
             "SELECT rolcanlogin FROM pg_roles UNION ALL SELECT NULL";
         assert!(projected_boolean_outputs(null_union).unwrap().contains(&0));
