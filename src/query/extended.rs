@@ -2061,43 +2061,46 @@ impl ExtendedQueryHandler {
     /// pg_attribute boolean/char columns so existing clients do not regress.
     fn v29i_fields_from_columns_for_query(cols: &[String], query: &str) -> Vec<FieldDescription> {
         let mut fields = Self::v29i_fields_from_columns(cols);
-        let Ok(parsed) = sqlparser::parser::Parser::parse_sql(
+        if let Ok(parsed) = sqlparser::parser::Parser::parse_sql(
             &sqlparser::dialect::PostgreSqlDialect {},
             query,
-        ) else {
-            return fields;
-        };
-        let Some(sqlparser::ast::Statement::Query(query_stmt)) = parsed.first() else {
-            return fields;
-        };
-        if let sqlparser::ast::SetExpr::Select(select) = &*query_stmt.body {
-            if select.projection.len() == fields.len() {
-                for (field, projection) in fields.iter_mut().zip(select.projection.iter()) {
-                    let expr = match projection {
-                        sqlparser::ast::SelectItem::UnnamedExpr(expr) => expr,
-                        sqlparser::ast::SelectItem::ExprWithAlias { expr, .. } => expr,
+        ) && let Some(sqlparser::ast::Statement::Query(query_stmt)) = parsed.first()
+        {
+            if let sqlparser::ast::SetExpr::Select(select) = &*query_stmt.body {
+                if select.projection.len() == fields.len() {
+                    for (field, projection) in fields.iter_mut().zip(select.projection.iter()) {
+                        let expr = match projection {
+                            sqlparser::ast::SelectItem::UnnamedExpr(expr) => expr,
+                            sqlparser::ast::SelectItem::ExprWithAlias { expr, .. } => expr,
+                            sqlparser::ast::SelectItem::Wildcard(_)
+                            | sqlparser::ast::SelectItem::QualifiedWildcard(_, _) => continue,
+                        };
+                        field.type_oid = Self::v29i_expression_oid(expr, query);
+                    }
+                } else if select.projection.iter().all(|projection| {
+                    matches!(
+                        projection,
                         sqlparser::ast::SelectItem::Wildcard(_)
-                        | sqlparser::ast::SelectItem::QualifiedWildcard(_, _) => continue,
-                    };
-                    field.type_oid = Self::v29i_expression_oid(expr, query);
+                            | sqlparser::ast::SelectItem::QualifiedWildcard(_, _)
+                    )
+                }) {
+                    for field in &mut fields {
+                        field.type_oid =
+                            Self::get_catalog_column_type(&field.name.to_lowercase(), query);
+                    }
                 }
-                return fields;
-            }
-            if select.projection.iter().all(|projection| {
-                matches!(
-                    projection,
-                    sqlparser::ast::SelectItem::Wildcard(_)
-                        | sqlparser::ast::SelectItem::QualifiedWildcard(_, _)
-                )
-            }) {
+            } else {
                 for field in &mut fields {
                     field.type_oid =
                         Self::get_catalog_column_type(&field.name.to_lowercase(), query);
                 }
             }
-        } else {
-            for field in &mut fields {
-                field.type_oid = Self::get_catalog_column_type(&field.name.to_lowercase(), query);
+        }
+        if let Some(indices) = crate::translator::projected_catalog_boolean_indices(query) {
+            for index in indices {
+                if let Some(field) = fields.get_mut(index) {
+                    field.type_oid = PgType::Bool.to_oid();
+                }
             }
         }
         fields

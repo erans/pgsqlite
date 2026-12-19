@@ -375,12 +375,20 @@ fn qualified_wildcard_layout(
 }
 
 fn is_untyped_null_expr(expr: &Expr) -> bool {
-    match expr {
-        Expr::Value(ValueWithSpan {
-            value: Value::Null, ..
-        }) => true,
-        Expr::Nested(inner) => is_untyped_null_expr(inner),
-        _ => false,
+    let mut current = expr;
+    loop {
+        match current {
+            Expr::Value(ValueWithSpan {
+                value: Value::Null, ..
+            }) => return true,
+            Expr::Nested(inner) => current = inner,
+            Expr::Cast {
+                expr: inner,
+                data_type,
+                ..
+            } if is_boolean_data_type(data_type) => current = inner,
+            _ => return false,
+        }
     }
 }
 
@@ -825,6 +833,10 @@ fn projected_boolean_outputs(query: &str) -> Option<HashSet<usize>> {
     )
 }
 
+pub fn projected_catalog_boolean_indices(query: &str) -> Option<HashSet<usize>> {
+    projected_boolean_outputs(query)
+}
+
 pub fn convert_catalog_boolean_response(
     query: &str,
     response: &mut crate::session::db_handler::DbResponse,
@@ -1066,6 +1078,17 @@ mod tests {
             "SELECT rolcanlogin FROM pg_roles UNION ALL SELECT NULL";
         assert!(projected_boolean_outputs(null_union).unwrap().contains(&0));
         assert!(is_projected_catalog_boolean(null_union, "rolcanlogin"));
+        for null_union in [
+            "SELECT rolcanlogin FROM pg_roles UNION ALL SELECT CAST(NULL AS BOOLEAN)",
+            "SELECT rolcanlogin FROM pg_roles UNION ALL SELECT NULL::boolean",
+            "SELECT rolcanlogin FROM pg_roles UNION ALL SELECT CAST(CAST(NULL AS BOOLEAN) AS BOOL)",
+        ] {
+            assert!(
+                projected_boolean_outputs(null_union).unwrap().contains(&0),
+                "{null_union}"
+            );
+            assert!(is_projected_catalog_boolean(null_union, "rolcanlogin"));
+        }
     }
 
     #[test]

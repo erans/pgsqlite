@@ -39,7 +39,7 @@ pub use escape_string_translator::EscapeStringTranslator;
 pub use ilike_translator::IlikeTranslator;
 pub use limit_translator::LimitTranslator;
 pub use query_normalizer::normalize_query;
-pub use catalog_boolean_translator::{convert_catalog_boolean_response, is_projected_catalog_boolean, normalize_catalog_boolean_predicates};
+pub use catalog_boolean_translator::{convert_catalog_boolean_response, is_projected_catalog_boolean, normalize_catalog_boolean_predicates, projected_catalog_boolean_indices};
 
 pub use json_translator::JsonTranslator;
 pub use json_value_translator::JsonValueTranslator;

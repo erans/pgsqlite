@@ -216,6 +216,32 @@ async fn migrated_catalog_views_support_queries_aggregates_and_joins() {
             .count(),
         2
     );
+    let cast_null_union = client
+        .query(
+            "SELECT rolcanlogin FROM pg_roles UNION ALL SELECT CAST(NULL AS BOOLEAN)",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(cast_null_union.len(), 4);
+    assert_eq!(
+        cast_null_union
+            .iter()
+            .filter(|row| row.get::<_, Option<bool>>(0) == Some(true))
+            .count(),
+        2
+    );
+    let alias_bool = client
+        .query("SELECT rolcanlogin AS can_login FROM pg_roles", &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        alias_bool
+            .iter()
+            .filter(|row| row.get::<_, bool>(0))
+            .count(),
+        2
+    );
     let role_bool_param = client
         .query(
             "SELECT rolcanlogin FROM pg_roles WHERE rolname = $1",
