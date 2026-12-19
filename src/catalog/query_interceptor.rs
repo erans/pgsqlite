@@ -3720,7 +3720,7 @@ pub async fn intercept_query(query: &str, db: Arc<DbHandler>, session: Option<Ar
     ) -> Result<DbResponse, PgSqliteError> {
         if let Some(session) = session {
             let session_id = session.id;
-            let sql_owned = sql.to_string();
+            let sql_owned = crate::translator::normalize_catalog_boolean_predicates(sql).into_owned();
             let db_for_query = db.clone();
             db.with_session_connection(&session_id, move |conn| {
                 let processed = crate::query::process_query(

@@ -3904,6 +3904,7 @@ impl ExtendedQueryHandler {
     
     // Helper function to get the PostgreSQL type OID for a catalog column
     fn get_catalog_column_type(column_name: &str, query: &str) -> i32 {
+        let original_query = query;
         let query = crate::catalog::query_interceptor::mask_string_literals(query).to_lowercase();
         let query = query.as_str();
         // OID type constant (not in PgType enum)
@@ -3929,23 +3930,47 @@ impl ExtendedQueryHandler {
             }
         } else if query.contains("pg_proc") {
             match column_name {
-                "prosecdef" | "proleakproof" | "proisstrict" | "proretset" => PgType::Bool.to_oid(),
+                "prosecdef" | "proleakproof" | "proisstrict" | "proretset" => {
+                    if crate::translator::is_projected_catalog_boolean(original_query, column_name) {
+                        PgType::Bool.to_oid()
+                    } else {
+                        PgType::Text.to_oid()
+                    }
+                }
                 _ => PgType::Text.to_oid(),
             }
         } else if query.contains("pg_roles") {
             match column_name {
                 "rolsuper" | "rolinherit" | "rolcreaterole" | "rolcreatedb" | "rolcanlogin" |
-                "rolreplication" | "rolbypassrls" => PgType::Bool.to_oid(),
+                "rolreplication" | "rolbypassrls" => {
+                    if crate::translator::is_projected_catalog_boolean(original_query, column_name) {
+                        PgType::Bool.to_oid()
+                    } else {
+                        PgType::Text.to_oid()
+                    }
+                }
                 _ => PgType::Text.to_oid(),
             }
         } else if query.contains("pg_user") {
             match column_name {
-                "usecreatedb" | "usesuper" | "userepl" | "usebypassrls" => PgType::Bool.to_oid(),
+                "usecreatedb" | "usesuper" | "userepl" | "usebypassrls" => {
+                    if crate::translator::is_projected_catalog_boolean(original_query, column_name) {
+                        PgType::Bool.to_oid()
+                    } else {
+                        PgType::Text.to_oid()
+                    }
+                }
                 _ => PgType::Text.to_oid(),
             }
         } else if query.contains("pg_stats") {
             match column_name {
-                "inherited" => PgType::Bool.to_oid(),
+                "inherited" => {
+                    if crate::translator::is_projected_catalog_boolean(original_query, column_name) {
+                        PgType::Bool.to_oid()
+                    } else {
+                        PgType::Text.to_oid()
+                    }
+                }
                 "null_frac" | "n_distinct" | "correlation" => PgType::Float4.to_oid(),
                 _ => PgType::Text.to_oid(),
             }

@@ -8,6 +8,8 @@ async fn migrated_catalog_views_support_queries_aggregates_and_joins() {
             db.execute("CREATE TABLE docs (id INTEGER PRIMARY KEY, title TEXT NOT NULL)").await?;
             db.execute("COMMENT ON TABLE docs IS 'documentation table'").await?;
             db.execute("COMMENT ON COLUMN docs.title IS 'documentation title'").await?;
+            db.execute("CREATE TABLE events (rolcanlogin TEXT)").await?;
+            db.execute("INSERT INTO events (rolcanlogin) VALUES ('secret')").await?;
             Ok(())
         })
     })
@@ -161,6 +163,23 @@ async fn migrated_catalog_views_support_queries_aggregates_and_joins() {
         .await
         .unwrap();
     assert!(role_bool[0].get::<_, bool>(0));
+    let qualified_roles = client
+        .query(
+            "SELECT rolname FROM pg_catalog.pg_roles \
+             WHERE rolcanlogin = 't' ORDER BY rolname",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(qualified_roles.len(), 2);
+    let user_join_col = client
+        .query(
+            "SELECT e.rolcanlogin FROM events e JOIN pg_roles r ON true LIMIT 1",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(user_join_col[0].get::<_, String>(0), "secret");
     let role_bool_param = client
         .query(
             "SELECT rolcanlogin FROM pg_roles WHERE rolname = $1",
