@@ -343,6 +343,49 @@ async fn top_level_cte_executes_in_extended_protocol() {
     assert_eq!(selected_row[0].get::<_, i32>(0), 20);
     assert_eq!(selected_row[0].get::<_, String>(1), "selected");
 
+    let cte_alias_values_param = client
+        .execute(
+            "WITH src(id) AS (VALUES ($1)) \
+             INSERT INTO cte_items (id, label) SELECT id, 'alias-values' FROM src",
+            &[&21i32],
+        )
+        .await
+        .unwrap();
+    assert_eq!(cte_alias_values_param, 1);
+    let two_cte_param = client
+        .execute(
+            "WITH a AS (SELECT $1 AS id), b AS (SELECT $2 AS id) \
+             INSERT INTO cte_items (id, label) SELECT id, 'two-ctes' FROM a",
+            &[&22i32, &"unused"],
+        )
+        .await
+        .unwrap();
+    assert_eq!(two_cte_param, 1);
+    let two_cte_row = client
+        .query("SELECT id FROM cte_items WHERE label = 'two-ctes'", &[])
+        .await
+        .unwrap();
+    assert_eq!(two_cte_row[0].get::<_, i32>(0), 22);
+
+    client
+        .simple_query("CREATE TABLE cte_mixed (\"Amount\" INTEGER)")
+        .await
+        .unwrap();
+    let quoted_target_param = client
+        .execute(
+            "WITH src AS (SELECT $1 AS amount) \
+             INSERT INTO cte_mixed (\"Amount\") SELECT amount FROM src",
+            &[&24i32],
+        )
+        .await
+        .unwrap();
+    assert_eq!(quoted_target_param, 1);
+    let mixed_row = client
+        .query("SELECT \"Amount\" FROM cte_mixed", &[])
+        .await
+        .unwrap();
+    assert_eq!(mixed_row[0].get::<_, i32>(0), 24);
+
     let cte_insert_returning = client
         .query(
             "WITH new_row(id, label) AS (VALUES (3, 'inserted')) \

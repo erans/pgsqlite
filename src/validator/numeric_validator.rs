@@ -539,32 +539,63 @@ fn parse_update_statement(sql: &str) -> Option<Vec<(String, String)>> {
     use sqlparser::dialect::PostgreSqlDialect;
     use sqlparser::parser::Parser;
 
-    let parsed = Parser::parse_sql(&PostgreSqlDialect {}, sql).ok()?;
-    let statement = parsed.first()?;
-    let assignments = match statement {
-        Statement::Update { assignments, .. } => assignments,
-        Statement::Query(query) => match &*query.body {
-            SetExpr::Update(Statement::Update { assignments, .. }) => assignments,
-            _ => return None,
-        },
-        _ => return None,
-    };
-    let mut result = Vec::new();
-    for assignment in assignments {
-        let AssignmentTarget::ColumnName(column) = &assignment.target else {
-            continue;
+    if let Ok(parsed) = Parser::parse_sql(&PostgreSqlDialect {}, sql)
+        && let Some(statement) = parsed.first()
+    {
+        let assignments = match statement {
+            Statement::Update { assignments, .. } => Some(assignments),
+            Statement::Query(query) => match &*query.body {
+                SetExpr::Update(Statement::Update { assignments, .. }) => Some(assignments),
+                _ => None,
+            },
+            _ => None,
         };
-        let col_name = column
-            .0
-            .last()
-            .and_then(sqlparser::ast::ObjectNamePart::as_ident)
-            .map(|ident| ident.value.clone())?;
-        let value_with_quotes = assignment.value.to_string();
-        if is_computed_expression(&value_with_quotes) {
-            continue;
+        if let Some(assignments) = assignments {
+            let mut result = Vec::new();
+            for assignment in assignments {
+                let AssignmentTarget::ColumnName(column) = &assignment.target else {
+                    continue;
+                };
+                let Some(col_name) = column
+                    .0
+                    .last()
+                    .and_then(sqlparser::ast::ObjectNamePart::as_ident)
+                    .map(|ident| ident.value.clone())
+                else {
+                    continue;
+                };
+                let value_with_quotes = assignment.value.to_string();
+                if is_computed_expression(&value_with_quotes) {
+                    continue;
+                }
+                let value = value_with_quotes.trim_matches('\'').to_string();
+                result.push((col_name, value));
+            }
+            return Some(result);
         }
-        let value = value_with_quotes.trim_matches('\'').to_string();
-        result.push((col_name, value));
+    }
+
+    // Fallback for dialects/keywords sqlparser rejects (e.g. unquoted reserved table names).
+    static UPDATE_REGEX: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r#"(?i)UPDATE\s+(?:\w+|"[^"]+")\s+SET\s+(.+?)(?:\s+WHERE|$)"#).unwrap()
+    });
+    let caps = UPDATE_REGEX.captures(sql)?;
+    let assignments_str = caps.get(1)?.as_str();
+    let mut result = Vec::new();
+    for assignment in split_assignments(assignments_str) {
+        let parts: Vec<&str> = assignment.splitn(2, '=').collect();
+        if parts.len() == 2 {
+            let col_name = parts[0]
+                .trim()
+                .trim_matches('"')
+                .replace("\"\"", "\"");
+            let value_with_quotes = parts[1].trim().to_string();
+            if is_computed_expression(&value_with_quotes) {
+                continue;
+            }
+            let value = value_with_quotes.trim_matches('\'').to_string();
+            result.push((col_name, value));
+        }
     }
     Some(result)
 }

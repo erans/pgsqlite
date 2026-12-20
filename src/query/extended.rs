@@ -7041,40 +7041,94 @@ impl ExtendedQueryHandler {
         }
     }
 
-    fn projection_placeholder_map(
-        select: &sqlparser::ast::Select,
-        cte_placeholders: &std::collections::HashMap<String, usize>,
-    ) -> Vec<(usize, Option<usize>)> {
-        select
-            .projection
-            .iter()
-            .enumerate()
-            .map(|(index, item)| {
-                let (expr, output_name) = match item {
-                    sqlparser::ast::SelectItem::UnnamedExpr(expr) => (expr, None),
-                    sqlparser::ast::SelectItem::ExprWithAlias { expr, alias } => {
-                        (expr, Some(alias.value.to_lowercase()))
-                    }
-                    _ => return (index, None),
+    fn normalize_insert_param_type(oid: i32) -> i32 {
+        match oid {
+            t if t == PgType::Macaddr8.to_oid()
+                || t == PgType::Macaddr.to_oid()
+                || t == PgType::Inet.to_oid()
+                || t == PgType::Cidr.to_oid()
+                || t == PgType::Money.to_oid()
+                || t == PgType::Int4range.to_oid()
+                || t == PgType::Int8range.to_oid()
+                || t == PgType::Numrange.to_oid()
+                || t == PgType::Bit.to_oid()
+                || t == PgType::Varbit.to_oid() =>
+            {
+                PgType::Text.to_oid()
+            }
+            _ => oid,
+        }
+    }
+
+    fn column_reference(expr: &sqlparser::ast::Expr) -> Option<(Option<String>, String)> {
+        match expr {
+            sqlparser::ast::Expr::Identifier(ident) => {
+                Some((None, ident.value.to_ascii_lowercase()))
+            }
+            sqlparser::ast::Expr::CompoundIdentifier(parts) => {
+                let column = parts.last()?.value.to_ascii_lowercase();
+                let qualifier = if parts.len() >= 2 {
+                    Some(parts[parts.len() - 2].value.to_ascii_lowercase())
+                } else {
+                    None
                 };
-                let placeholder = Self::placeholder_index(expr).or_else(|| {
-                    let column = match expr {
-                        sqlparser::ast::Expr::Identifier(ident) => {
-                            Some(ident.value.to_lowercase())
+                Some((qualifier, column))
+            }
+            sqlparser::ast::Expr::Nested(inner) => Self::column_reference(inner),
+            _ => None,
+        }
+    }
+
+    fn cte_projection_placeholders(
+        cte: &sqlparser::ast::Cte,
+    ) -> std::collections::HashMap<String, usize> {
+        let mut columns = std::collections::HashMap::new();
+        match &*cte.query.body {
+            sqlparser::ast::SetExpr::Select(select) => {
+                for (index, item) in select.projection.iter().enumerate() {
+                    let (expr, alias) = match item {
+                        sqlparser::ast::SelectItem::UnnamedExpr(expr) => (expr, None),
+                        sqlparser::ast::SelectItem::ExprWithAlias { expr, alias } => {
+                            (expr, Some(alias.value.clone()))
                         }
-                        sqlparser::ast::Expr::CompoundIdentifier(parts) => {
-                            parts.last().map(|part| part.value.to_lowercase())
-                        }
-                        sqlparser::ast::Expr::Nested(inner) => {
-                            Self::returning_source_column(inner).map(|name| name.to_lowercase())
-                        }
-                        _ => None,
+                        _ => continue,
                     };
-                    column.and_then(|name| cte_placeholders.get(&name).copied())
-                });
-                (index, placeholder)
-            })
-            .collect()
+                    let Some(placeholder) = Self::placeholder_index(expr) else {
+                        continue;
+                    };
+                    let output = cte
+                        .alias
+                        .columns
+                        .get(index)
+                        .map(|column| column.name.value.to_ascii_lowercase())
+                        .or_else(|| alias.map(|name| name.to_ascii_lowercase()))
+                        .or_else(|| {
+                            Self::returning_source_column(expr)
+                                .map(|name| name.to_ascii_lowercase())
+                        })
+                        .unwrap_or_else(|| format!("column{}", index + 1));
+                    columns.insert(output, placeholder);
+                }
+            }
+            sqlparser::ast::SetExpr::Values(values) => {
+                if let Some(first) = values.rows.first() {
+                    for (index, expr) in first.iter().enumerate() {
+                        let Some(placeholder) = Self::placeholder_index(expr) else {
+                            continue;
+                        };
+                        let output = cte
+                            .alias
+                            .columns
+                            .get(index)
+                            .map(|column| column.name.value.to_ascii_lowercase())
+                            .unwrap_or_else(|| format!("column{}", index + 1));
+                        columns.insert(output, placeholder);
+                    }
+                }
+            }
+            _ => {}
+        }
+        columns
     }
 
     async fn infer_insert_select_param_types(
@@ -7104,31 +7158,16 @@ impl ExtendedQueryHandler {
             }
             _ => return inferred,
         };
-        let mut cte_placeholders = std::collections::HashMap::new();
+        let mut cte_placeholders: std::collections::HashMap<
+            String,
+            std::collections::HashMap<String, usize>,
+        > = std::collections::HashMap::new();
         if let Some(with) = outer_ctes {
             for cte in &with.cte_tables {
-                if let SetExpr::Select(select) = &*cte.query.body {
-                    for (index, placeholder) in
-                        Self::projection_placeholder_map(select, &cte_placeholders)
-                    {
-                        if let Some(placeholder) = placeholder {
-                            let name = select
-                                .projection
-                                .get(index)
-                                .and_then(|item| match item {
-                                    sqlparser::ast::SelectItem::ExprWithAlias {
-                                        alias, ..
-                                    } => Some(alias.value.to_lowercase()),
-                                    sqlparser::ast::SelectItem::UnnamedExpr(
-                                        sqlparser::ast::Expr::Identifier(ident),
-                                    ) => Some(ident.value.to_lowercase()),
-                                    _ => None,
-                                });
-                            if let Some(name) = name {
-                                cte_placeholders.insert(name, placeholder);
-                            }
-                        }
-                    }
+                let name = cte.alias.name.value.to_ascii_lowercase();
+                let columns = Self::cte_projection_placeholders(cte);
+                if !columns.is_empty() {
+                    cte_placeholders.insert(name, columns);
                 }
             }
         }
@@ -7138,7 +7177,7 @@ impl ExtendedQueryHandler {
             insert
                 .columns
                 .iter()
-                .map(|column| column.value.to_lowercase())
+                .map(|column| column.value.clone())
                 .collect()
         };
         let Some(source) = insert.source.as_deref() else {
@@ -7147,28 +7186,55 @@ impl ExtendedQueryHandler {
         let SetExpr::Select(select) = &*source.body else {
             return inferred;
         };
-        for (index, placeholder) in Self::projection_placeholder_map(select, &cte_placeholders) {
+        let source_relation = select.from.first().and_then(|table_with_joins| {
+            match &table_with_joins.relation {
+                sqlparser::ast::TableFactor::Table { name, .. } => name
+                    .0
+                    .last()
+                    .and_then(sqlparser::ast::ObjectNamePart::as_ident)
+                    .map(|ident| ident.value.to_ascii_lowercase()),
+                _ => None,
+            }
+        });
+        for (index, item) in select.projection.iter().enumerate() {
+            let expr = match item {
+                sqlparser::ast::SelectItem::UnnamedExpr(expr) => expr,
+                sqlparser::ast::SelectItem::ExprWithAlias { expr, .. } => expr,
+                _ => continue,
+            };
+            let placeholder = Self::placeholder_index(expr).or_else(|| {
+                let (qualifier, column) = Self::column_reference(expr)?;
+                if let Some(qualifier) = qualifier {
+                    cte_placeholders.get(&qualifier)?.get(&column).copied()
+                } else if let Some(relation) = source_relation.as_deref() {
+                    cte_placeholders.get(relation)?.get(&column).copied()
+                } else {
+                    cte_placeholders
+                        .values()
+                        .find_map(|columns| columns.get(&column).copied())
+                }
+            });
             let Some(placeholder) = placeholder else {
                 continue;
             };
             let Some(column) = target_columns.get(index) else {
                 continue;
             };
-            let mut candidates = vec![column.clone(), format!("\"{column}\"")];
-            let upper = column.to_uppercase();
-            if upper != *column {
-                candidates.push(upper.clone());
-                candidates.push(format!("\"{upper}\""));
-            }
+            let lower = column.to_ascii_lowercase();
+            let mut candidates = vec![
+                column.clone(),
+                format!("\"{column}\""),
+                lower.clone(),
+                format!("\"{lower}\""),
+            ];
+            candidates.dedup();
             for candidate in candidates {
                 if let Ok(Some(pg_type)) = db
                     .get_schema_type_with_session(&session.id, table, &candidate)
                     .await
                 {
-                    inferred.insert(
-                        placeholder,
-                        crate::types::SchemaTypeMapper::pg_type_string_to_oid(&pg_type),
-                    );
+                    let oid = crate::types::SchemaTypeMapper::pg_type_string_to_oid(&pg_type);
+                    inferred.insert(placeholder, Self::normalize_insert_param_type(oid));
                     break;
                 }
             }
