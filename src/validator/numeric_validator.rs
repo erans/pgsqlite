@@ -535,43 +535,39 @@ fn parse_multi_row_values(values_str: &str) -> Vec<Vec<String>> {
 
 /// Parse UPDATE statement to extract column assignments
 fn parse_update_statement(sql: &str) -> Option<Vec<(String, String)>> {
-    // Simple regex-based parser for UPDATE statements
-    // This handles: UPDATE table SET col1 = val1, col2 = val2
-    static UPDATE_REGEX: Lazy<Regex> = Lazy::new(|| {
-        Regex::new(r#"(?i)UPDATE\s+(?:\w+|"[^"]+")\s+SET\s+(.+?)(?:\s+WHERE|$)"#).unwrap()
-    });
-    
-    let caps = UPDATE_REGEX.captures(sql)?;
-    let assignments_str = caps.get(1)?.as_str();
-    
+    use sqlparser::ast::{AssignmentTarget, SetExpr, Statement};
+    use sqlparser::dialect::PostgreSqlDialect;
+    use sqlparser::parser::Parser;
+
+    let parsed = Parser::parse_sql(&PostgreSqlDialect {}, sql).ok()?;
+    let statement = parsed.first()?;
+    let assignments = match statement {
+        Statement::Update { assignments, .. } => assignments,
+        Statement::Query(query) => match &*query.body {
+            SetExpr::Update(Statement::Update { assignments, .. }) => assignments,
+            _ => return None,
+        },
+        _ => return None,
+    };
     let mut result = Vec::new();
-    
-    // Split by comma but handle values that might contain commas
-    let assignments = split_assignments(assignments_str);
-    
     for assignment in assignments {
-        let parts: Vec<&str> = assignment.splitn(2, '=').collect();
-        if parts.len() == 2 {
-            let col_name = parts[0]
-                .trim()
-                .trim_matches('"')
-                .replace("\"\"", "\"");
-            let value_with_quotes = parts[1].trim().to_string();
-            
-            // Skip validation for computed expressions or column references
-            if is_computed_expression(&value_with_quotes) {
-                continue; // Don't validate computed expressions
-            }
-            
-            // Only remove quotes after validation check
-            let value = value_with_quotes.trim_matches('\'').to_string();
-            result.push((col_name, value));
+        let AssignmentTarget::ColumnName(column) = &assignment.target else {
+            continue;
+        };
+        let col_name = column
+            .0
+            .last()
+            .and_then(sqlparser::ast::ObjectNamePart::as_ident)
+            .map(|ident| ident.value.clone())?;
+        let value_with_quotes = assignment.value.to_string();
+        if is_computed_expression(&value_with_quotes) {
+            continue;
         }
+        let value = value_with_quotes.trim_matches('\'').to_string();
+        result.push((col_name, value));
     }
-    
     Some(result)
 }
-
 
 /// Check if a value is a computed expression that shouldn't be validated
 fn is_computed_expression(value: &str) -> bool {

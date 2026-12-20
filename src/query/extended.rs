@@ -7028,6 +7028,154 @@ impl ExtendedQueryHandler {
     }
 
     /// Analyze SELECT query to determine parameter types from WHERE clause
+    fn placeholder_index(expr: &sqlparser::ast::Expr) -> Option<usize> {
+        match expr {
+            sqlparser::ast::Expr::Value(sqlparser::ast::ValueWithSpan {
+                value: sqlparser::ast::Value::Placeholder(placeholder),
+                ..
+            }) => placeholder
+                .strip_prefix('$')
+                .and_then(|index| index.parse::<usize>().ok()),
+            sqlparser::ast::Expr::Nested(inner) => Self::placeholder_index(inner),
+            _ => None,
+        }
+    }
+
+    fn projection_placeholder_map(
+        select: &sqlparser::ast::Select,
+        cte_placeholders: &std::collections::HashMap<String, usize>,
+    ) -> Vec<(usize, Option<usize>)> {
+        select
+            .projection
+            .iter()
+            .enumerate()
+            .map(|(index, item)| {
+                let (expr, output_name) = match item {
+                    sqlparser::ast::SelectItem::UnnamedExpr(expr) => (expr, None),
+                    sqlparser::ast::SelectItem::ExprWithAlias { expr, alias } => {
+                        (expr, Some(alias.value.to_lowercase()))
+                    }
+                    _ => return (index, None),
+                };
+                let placeholder = Self::placeholder_index(expr).or_else(|| {
+                    let column = match expr {
+                        sqlparser::ast::Expr::Identifier(ident) => {
+                            Some(ident.value.to_lowercase())
+                        }
+                        sqlparser::ast::Expr::CompoundIdentifier(parts) => {
+                            parts.last().map(|part| part.value.to_lowercase())
+                        }
+                        sqlparser::ast::Expr::Nested(inner) => {
+                            Self::returning_source_column(inner).map(|name| name.to_lowercase())
+                        }
+                        _ => None,
+                    };
+                    column.and_then(|name| cte_placeholders.get(&name).copied())
+                });
+                (index, placeholder)
+            })
+            .collect()
+    }
+
+    async fn infer_insert_select_param_types(
+        query: &str,
+        table: &str,
+        db: &Arc<DbHandler>,
+        session: &Arc<SessionState>,
+    ) -> std::collections::HashMap<usize, i32> {
+        use sqlparser::ast::{SetExpr, Statement};
+        use sqlparser::dialect::PostgreSqlDialect;
+        use sqlparser::parser::Parser;
+
+        let mut inferred = std::collections::HashMap::new();
+        let Ok(parsed) = Parser::parse_sql(&PostgreSqlDialect {}, query) else {
+            return inferred;
+        };
+        let Some(statement) = parsed.first() else {
+            return inferred;
+        };
+        let (outer_ctes, insert) = match statement {
+            Statement::Insert(insert) => (None, insert),
+            Statement::Query(query_ast) => {
+                let SetExpr::Insert(Statement::Insert(insert)) = &*query_ast.body else {
+                    return inferred;
+                };
+                (query_ast.with.as_ref(), insert)
+            }
+            _ => return inferred,
+        };
+        let mut cte_placeholders = std::collections::HashMap::new();
+        if let Some(with) = outer_ctes {
+            for cte in &with.cte_tables {
+                if let SetExpr::Select(select) = &*cte.query.body {
+                    for (index, placeholder) in
+                        Self::projection_placeholder_map(select, &cte_placeholders)
+                    {
+                        if let Some(placeholder) = placeholder {
+                            let name = select
+                                .projection
+                                .get(index)
+                                .and_then(|item| match item {
+                                    sqlparser::ast::SelectItem::ExprWithAlias {
+                                        alias, ..
+                                    } => Some(alias.value.to_lowercase()),
+                                    sqlparser::ast::SelectItem::UnnamedExpr(
+                                        sqlparser::ast::Expr::Identifier(ident),
+                                    ) => Some(ident.value.to_lowercase()),
+                                    _ => None,
+                                });
+                            if let Some(name) = name {
+                                cte_placeholders.insert(name, placeholder);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let target_columns: Vec<String> = if insert.columns.is_empty() {
+            Self::returning_table_columns(db, session, table).await
+        } else {
+            insert
+                .columns
+                .iter()
+                .map(|column| column.value.to_lowercase())
+                .collect()
+        };
+        let Some(source) = insert.source.as_deref() else {
+            return inferred;
+        };
+        let SetExpr::Select(select) = &*source.body else {
+            return inferred;
+        };
+        for (index, placeholder) in Self::projection_placeholder_map(select, &cte_placeholders) {
+            let Some(placeholder) = placeholder else {
+                continue;
+            };
+            let Some(column) = target_columns.get(index) else {
+                continue;
+            };
+            let mut candidates = vec![column.clone(), format!("\"{column}\"")];
+            let upper = column.to_uppercase();
+            if upper != *column {
+                candidates.push(upper.clone());
+                candidates.push(format!("\"{upper}\""));
+            }
+            for candidate in candidates {
+                if let Ok(Some(pg_type)) = db
+                    .get_schema_type_with_session(&session.id, table, &candidate)
+                    .await
+                {
+                    inferred.insert(
+                        placeholder,
+                        crate::types::SchemaTypeMapper::pg_type_string_to_oid(&pg_type),
+                    );
+                    break;
+                }
+            }
+        }
+        inferred
+    }
+
     async fn analyze_dml_params(
         query: &str,
         db: &Arc<DbHandler>,
@@ -7089,6 +7237,13 @@ impl ExtendedQueryHandler {
         } else {
             None
         };
+        let insert_select_types = if matches!(kind, ExtendedStatementKind::Insert)
+            && let Some(table) = table_name.as_deref()
+        {
+            Self::infer_insert_select_param_types(query, table, db, session).await
+        } else {
+            std::collections::HashMap::new()
+        };
         let query_lower = query.to_lowercase();
         let params = ParameterParser::find_parameters(query);
         let param_count = params.iter().copied().max().unwrap_or(0);
@@ -7103,8 +7258,8 @@ impl ExtendedQueryHandler {
                 param_types[i - 1] = Self::pg_type_name_to_oid(type_match.as_str());
                 continue;
             }
-            let mut type_oid = None;
-            if let Some(table) = table_name.as_deref() {
+            let mut type_oid = insert_select_types.get(&i).copied();
+            if type_oid.is_none() && let Some(table) = table_name.as_deref() {
                 let param_escaped = regex::escape(&param);
                 let column_pattern = r#"(?:"([^"]+)"|(\w+))"#;
                 let patterns = [
